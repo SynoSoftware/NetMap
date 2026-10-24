@@ -821,10 +821,6 @@ unsafe extern "system" fn main_proc(
                     }
                     return LRESULT(0);
                 }
-                if id == ids::IDM_CITY_DATA {
-                    host.app.download_city();
-                    return LRESULT(0);
-                }
                 if id == ids::IDM_CANCEL_CITY {
                     host.app.cancel_city();
                     return LRESULT(0);
@@ -847,34 +843,6 @@ unsafe extern "system" fn main_proc(
                 host.update_hosting_menu(menu);
                 host.update_exploration_menu(menu);
                 host.update_navigation_menu(menu);
-                let download = host.app.can_download_city();
-                let cancel = host.app.can_cancel_city();
-                let available = host.app.city_available();
-                // SAFETY: Refresh this native menu from owned model values;
-                // command handlers recheck those values before execution.
-                unsafe {
-                    let _ = ModifyMenuW(
-                        menu,
-                        u32::from(ids::IDM_CITY_DATA),
-                        MF_BYCOMMAND | MF_STRING,
-                        usize::from(ids::IDM_CITY_DATA),
-                        if available {
-                            w!("Update &city data")
-                        } else {
-                            w!("Download &city data")
-                        },
-                    );
-                    let _ = EnableMenuItem(
-                        menu,
-                        u32::from(ids::IDM_CITY_DATA),
-                        MF_BYCOMMAND | if download { MF_ENABLED } else { MF_GRAYED },
-                    );
-                    let _ = EnableMenuItem(
-                        menu,
-                        u32::from(ids::IDM_CANCEL_CITY),
-                        MF_BYCOMMAND | if cancel { MF_ENABLED } else { MF_GRAYED },
-                    );
-                }
                 return LRESULT(0);
             }
             WM_SETFOCUS => {
@@ -949,6 +917,7 @@ unsafe extern "system" fn main_proc(
             }
             REFRESH_MESSAGE => {
                 host.restore_window();
+                host.refresh_native_appearance();
                 host.apply_hosting_preferences();
                 host.accept_desktop();
                 host.refresh_exploration();

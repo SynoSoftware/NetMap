@@ -1,18 +1,34 @@
 use super::*;
 use crate::app::status::{Capture, Progress};
+use crate::units::rate;
 use windows::Win32::{
     Foundation::{POINT, SIZE},
     Graphics::Gdi::{GetDC, GetTextExtentPoint32W, MapWindowPoints, ReleaseDC, SelectObject},
-    UI::Controls::*,
+    UI::{Controls::*, HiDpi::GetSystemMetricsForDpi},
 };
 
 pub(super) struct Controls {
     progress: HWND,
     cancel: HWND,
-    information: Cell<HICON>,
-    warning: Cell<HICON>,
+    information: RefCell<Icon>,
+    warning: RefCell<Icon>,
     marquee: Cell<bool>,
     detail: RefCell<String>,
+}
+
+#[derive(Default)]
+struct Icon(HICON);
+
+impl Drop for Icon {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: These non-shared icons belong to Controls. The status
+            // parts release them before replacement; windows die before Host.
+            unsafe {
+                let _ = DestroyIcon(self.0);
+            }
+        }
+    }
 }
 
 impl Host {
@@ -23,8 +39,7 @@ impl Host {
         status: HWND,
     ) -> Result<()> {
         // SAFETY: These native controls share the Host's UI thread and parent
-        // lifetime. The button is a main-window child so its command follows
-        // the same route as the Location menu's Cancel command.
+        // lifetime. The main-window button invokes the application operation.
         unsafe {
             let progress = CreateWindowExW(
                 Default::default(),
@@ -66,8 +81,8 @@ impl Host {
             let _ = self.status_controls.set(Controls {
                 progress,
                 cancel,
-                information: Cell::new(HICON::default()),
-                warning: Cell::new(HICON::default()),
+                information: RefCell::default(),
+                warning: RefCell::default(),
                 marquee: Cell::new(false),
                 detail: RefCell::new(String::new()),
             });
@@ -85,15 +100,23 @@ impl Host {
         // SAFETY: Query only the Host's live UI-thread window.
         let dpi = unsafe { GetDpiForWindow(self.window.get()) }.max(96) as i32;
         let size = 16 * dpi / 96;
-        // SAFETY: Shared system icons need no destruction. All controls have
-        // switched fonts before Host frees the previous font.
+        // SAFETY: Shared icon loading can return a cached icon of another size.
+        // Own exact-size copies and detach old icons before releasing them.
         unsafe {
-            controls.information.set(HICON(
-                LoadImageW(None, IDI_INFORMATION, IMAGE_ICON, size, size, LR_SHARED)?.0,
-            ));
-            controls.warning.set(HICON(
-                LoadImageW(None, IDI_WARNING, IMAGE_ICON, size, size, LR_SHARED)?.0,
-            ));
+            let information = Icon(LoadIconWithScaleDown(None, IDI_INFORMATION, size, size)?);
+            let warning = Icon(LoadIconWithScaleDown(None, IDI_WARNING, size, size)?);
+            let status = self.status.get();
+            let count = SendMessageW(status, SB_GETPARTS, None, None).0;
+            for index in 0..count {
+                SendMessageW(
+                    status,
+                    SB_SETICON,
+                    Some(WPARAM(index as usize)),
+                    Some(LPARAM(0)),
+                );
+            }
+            controls.information.replace(information);
+            controls.warning.replace(warning);
             for window in [controls.progress, controls.cancel] {
                 SendMessageW(
                     window,
@@ -187,14 +210,23 @@ impl Host {
             GetClientRect(status, &mut client)?;
             let dpi = GetDpiForWindow(self.window.get()).max(96) as i32;
             let px = |value: i32| value * dpi / 96;
-            let width = (client.right - px(4)).max(0);
+            let mut borders = [0i32; 3];
+            SendMessageW(
+                status,
+                SB_GETBORDERS,
+                None,
+                Some(LPARAM(borders.as_mut_ptr() as isize)),
+            );
+            // A resizable parent's status bar reserves a native sizing grip.
+            let grip = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi as u32);
+            let width = (client.right - grip - borders[0] * 2).max(0);
             let icon = if warning {
-                controls.warning.get()
+                controls.warning.borrow().0
             } else {
-                controls.information.get()
+                controls.information.borrow().0
             };
             let capture_width = text_width(status, capture) + px(32);
-            let mut parts = Vec::with_capacity(4);
+            let mut parts = Vec::with_capacity(5);
             let operation = summary.operation.as_ref();
             let progress = operation.and_then(|operation| operation.progress.as_ref());
             let cancel = operation.is_some_and(|operation| operation.cancellable);
@@ -224,7 +256,7 @@ impl Host {
                     0,
                     (
                         operation.text.clone(),
-                        remaining - reserved,
+                        (remaining - reserved).max(0),
                         HICON::default(),
                     ),
                 );
@@ -243,6 +275,10 @@ impl Host {
                     }
                 }
             }
+            for (text, part_width, icon) in &mut parts {
+                let padding = px(if icon.is_invalid() { 18 } else { 32 });
+                *text = fit_text(status, text, (*part_width - padding).max(0));
+            }
             let mut right = 0;
             let mut edges: Vec<i32> = parts
                 .iter()
@@ -251,10 +287,13 @@ impl Host {
                     right
                 })
                 .collect();
-            if let Some(last) = edges.last_mut() {
-                *last = -1;
+            // Leave unused width in an empty final part, away from the grip.
+            // Stretching the last text part to -1 can put text under that grip.
+            if right < client.right {
+                parts.push((String::new(), client.right - right, HICON::default()));
+                edges.push(-1);
             }
-            let mut current = [0i32; 4];
+            let mut current = [0i32; 5];
             let count = SendMessageW(
                 status,
                 SB_GETPARTS,
@@ -262,7 +301,7 @@ impl Host {
                 Some(LPARAM(current.as_mut_ptr() as isize)),
             )
             .0 as usize;
-            let parts_changed = count != edges.len() || current[..count.min(4)] != edges[..];
+            let parts_changed = count != edges.len() || current[..count.min(5)] != edges[..];
             if parts_changed {
                 SendMessageW(
                     status,
@@ -400,19 +439,16 @@ fn text_width(window: HWND, text: &str) -> i32 {
     size.cx
 }
 
-fn rate(bytes: f64) -> String {
-    let (value, unit) = if bytes >= 1_073_741_824.0 {
-        (bytes / 1_073_741_824.0, "GiB/s")
-    } else if bytes >= 1_048_576.0 {
-        (bytes / 1_048_576.0, "MiB/s")
-    } else if bytes >= 1024.0 {
-        (bytes / 1024.0, "KiB/s")
-    } else {
-        (bytes, "B/s")
-    };
-    if value < 10.0 {
-        format!("{value:.1} {unit}")
-    } else {
-        format!("{value:.0} {unit}")
+fn fit_text(window: HWND, text: &str, width: i32) -> String {
+    if text_width(window, text) <= width {
+        return text.to_owned();
     }
+    let mut shortened = text.to_owned();
+    while shortened.pop().is_some() {
+        let value = format!("{shortened}…");
+        if text_width(window, &value) <= width {
+            return value;
+        }
+    }
+    String::new()
 }

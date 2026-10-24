@@ -1,0 +1,60 @@
+# Connection exploration prototype
+
+Question: how should NetMap expose temporary filters, process grouping and
+traffic volume without filling the map with text or repeating process totals?
+
+The interactive primary source is on branch
+`prototype/connection-filters-20261024`, at
+`src/host/connection-filters.prototype.html`. The working preview is the ignored
+`artifacts/prototypes/connection-filters.html`; double-click it, or serve that
+folder with `python -m http.server 8766 --bind 127.0.0.1`. It contains illustrative
+facts and memory-only interactions. The user selected **B for F4 Table mode**.
+F2 remains Map and F3 remains Map + Table. Implement its native process tree and
+connection table with Gozler-style hide/reveal/menu behavior, rather than adding
+a sidebar to every map mode.
+
+- **A — Compact toolbar:** flexible search, Filter and a small grouping combo.
+  Active criteria appear only when needed, with Clear. Ordinary program rows
+  drill into endpoint and connection lists with Back; no custom group headers.
+- **B — Process tree:** optional native tree beside map/table; selecting a process
+  can include descendants. A real tree requires validated parent process
+  instances, not matching names or a reused parent PID.
+- **C — Traffic investigation:** task presets and a narrow filter pane for more
+  detailed exploration.
+
+All variants keep map and table membership consistent. Criteria are visible and
+individually removable; Clear all remains reachable for an empty result. Hidden
+software is a separate saved exclusion with an explicit restoration list.
+Grouping and sorting change presentation, never connection identity or totals.
+Separate local ports are distinct connections even when executable and remote
+endpoint match. Process totals appear once in the process summary; expanded
+connection rows show their own totals. Traffic columns follow Program immediately
+so they remain visible in a narrow window. Search `Codex` in the prototype to inspect
+the repeated-endpoint example.
+
+Menus hold current-view commands and immediate actions. Settings holds persistent
+preferences and occasional maintenance. Location discovery is automatic; manual
+coordinates are a fallback, and city-data maintenance belongs on that page.
+The prototype keeps advanced origin fields out of the default flow.
+
+Traffic scale proposal: a shared maximum dot count, constant pixel size and a
+power-of-two byte quantum with a meaningful floor. Raise the quantum when the
+budget would be exceeded; lower it only after sustained low traffic for the
+connection fade interval. A small legend shows the approximate current value.
+Existing dots retain their original meaning; zero measured bytes earn no dots.
+Sub-dot byte remainders accumulate, but suspended views do not replay a backlog.
+Settings > Connections contains the proposed maximum-dot preference. The preview
+offers load scenarios and an accelerated clock to judge scale stability.
+
+Implementation remains native Win32: edit/combo/toolbar controls, the existing
+virtual connection list and an optional TreeView. Prototype HTML is not shipped
+as the application's UI. Grouping must respect native virtual-list limitations
+and the existing observation/process authorities; the prototype does not decide
+that implementation mechanism.
+
+The initial wrapping toolbar and expandable group-row mockup were rejected.
+The revised layout removes the empty-criteria/result bands, keeps counts in the
+status bar, moves software restoration into Settings and uses plain native-list
+drilldown. Checked at 1440 and 760 pixel viewports; the Impeccable layout detector
+reported no findings. The selected B implementation remains pending; the browser
+toolbar is not evidence that its native counterpart already exists.

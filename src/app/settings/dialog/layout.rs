@@ -7,37 +7,39 @@ impl Dialog<'_> {
             if window.is_invalid() {
                 continue;
             }
-            // Showing/hiding the native scrollbar can change the wrapping width
-            // once. Measure that resulting client area before placing children.
-            for _ in 0..2 {
-                let mut client = RECT::default();
-                // SAFETY: Only this shell's retained child pages are laid out.
-                if unsafe { GetClientRect(window, &mut client) }.is_err() {
-                    break;
-                }
-                let (mut positions, height) = self.page_positions(page, client.right);
-                control::scroll_range(window, height, client.bottom as u32);
-                let mut after = RECT::default();
-                let mut scroll = SCROLLINFO {
-                    cbSize: size_of::<SCROLLINFO>() as u32,
-                    fMask: SIF_POS,
-                    ..Default::default()
-                };
-                // SAFETY: Native scroll position remains the interaction owner.
-                // Apply content coordinates relative to that accepted position.
-                unsafe {
-                    let _ = GetClientRect(window, &mut after);
-                    let _ = GetScrollInfo(window, SB_VERT, &mut scroll);
-                }
-                for (_, rect) in &mut positions {
-                    rect.top -= scroll.nPos;
-                    rect.bottom -= scroll.nPos;
-                }
-                control::place(window, &positions);
-                if after.right == client.right {
-                    break;
-                }
+            let mut client = RECT::default();
+            // SAFETY: Only this shell's retained child pages are laid out.
+            if unsafe { GetClientRect(window, &mut client) }.is_err() {
+                continue;
             }
+            let (mut positions, height) = self.page_positions(page, client.right);
+            control::scroll_range(window, height, client.bottom as u32);
+            let mut after = RECT::default();
+            // SAFETY: Showing/hiding the native scrollbar can change the
+            // wrapping width once. Settle it before moving any children.
+            unsafe {
+                let _ = GetClientRect(window, &mut after);
+            }
+            if after.right != client.right {
+                let (wrapped, height) = self.page_positions(page, after.right);
+                positions = wrapped;
+                control::scroll_range(window, height, after.bottom as u32);
+            }
+            let mut scroll = SCROLLINFO {
+                cbSize: size_of::<SCROLLINFO>() as u32,
+                fMask: SIF_POS,
+                ..Default::default()
+            };
+            // SAFETY: Native scroll position remains the interaction owner.
+            // Apply content coordinates relative to that accepted position.
+            unsafe {
+                let _ = GetScrollInfo(window, SB_VERT, &mut scroll);
+            }
+            for (_, rect) in &mut positions {
+                rect.top -= scroll.nPos;
+                rect.bottom -= scroll.nPos;
+            }
+            control::place(window, &positions);
         }
     }
 
@@ -46,6 +48,7 @@ impl Dialog<'_> {
         let shell = self.window.get();
         let x = |du| native::units(shell, du, 0, 0, 0).left;
         let y = |du| native::units(shell, 0, du, 0, 0).top;
+        let button_height = y(native::BUTTON_HEIGHT);
         let narrow = width < x(280);
         let inset = x(7);
         let content_width = (width - 2 * inset).max(1);
@@ -117,18 +120,6 @@ impl Dialog<'_> {
                     ) + x(14)
                 });
                 let button_width = button_width.max(x(126)).min(content_width);
-                let button_height = actions
-                    .iter()
-                    .map(|id| {
-                        native::wrapped_height(
-                            control::item(window, *id),
-                            (button_width - x(14)).max(1),
-                        )
-                    })
-                    .max()
-                    .unwrap_or(0)
-                    .max(y(10))
-                    + y(8);
                 for id in actions {
                     place(id, inset, top, button_width, button_height);
                     top += button_height + y(6);
@@ -235,7 +226,7 @@ impl Dialog<'_> {
                 let height = text_height(IDC_NOTE, 10);
                 place(IDC_NOTE, inset, top, content_width, height);
                 top += height + y(8);
-                place(IDC_LOCATION_SETTINGS, inset, top, x(90), y(16));
+                place(IDC_LOCATION_SETTINGS, inset, top, x(90), button_height);
                 top += y(24);
                 place(IDC_STATUS_SECTION, 0, top, width, y(12));
                 top += y(20);
@@ -262,7 +253,7 @@ impl Dialog<'_> {
                     inset,
                     top,
                     x(110).min(content_width),
-                    y(18),
+                    button_height,
                 );
                 top += y(26);
             }
@@ -278,12 +269,12 @@ impl Dialog<'_> {
                 let height = text_height(IDC_DATA_STATUS, 10);
                 place(IDC_DATA_STATUS, inset, top, content_width, height);
                 top += height + y(4);
-                place(IDC_GET_CITY, inset, top, x(90), y(16));
+                place(IDC_GET_CITY, inset, top, x(90), button_height);
                 if width < x(208) {
                     top += y(23);
-                    place(IDC_CANCEL_CITY_DATA, inset, top, x(90), y(16));
+                    place(IDC_CANCEL_CITY_DATA, inset, top, x(90), button_height);
                 } else {
-                    place(IDC_CANCEL_CITY_DATA, x(104), top, x(90), y(16));
+                    place(IDC_CANCEL_CITY_DATA, x(104), top, x(90), button_height);
                 }
                 top += y(22);
                 let height = text_height(IDC_IMMEDIATE, 10);

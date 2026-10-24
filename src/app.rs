@@ -57,6 +57,7 @@ pub struct Application {
     process_action: RefCell<Option<String>>,
     usage: Cell<work::resources::Usage>,
     connection_source: Cell<Option<work::Source>>,
+    connection_generation: Cell<u64>,
     source_reset: Cell<bool>,
     work: RefCell<work::Work>,
     status: RefCell<String>,
@@ -248,6 +249,7 @@ impl Application {
             process_action: RefCell::new(None),
             usage: Cell::new(work::resources::Usage::default()),
             connection_source: Cell::new(None),
+            connection_generation: Cell::new(0),
             source_reset: Cell::new(false),
             work: RefCell::new(work::Work::new()),
             status: RefCell::new("Preparing the map and connection collection…".into()),
@@ -359,6 +361,8 @@ impl Application {
                     self.capture.replace(CaptureRequest::Idle);
                 }
                 if self.connection_source.replace(Some(update.source)) != Some(update.source) {
+                    self.connection_generation
+                        .set(self.connection_generation.get() + 1);
                     self.scene.set(None);
                     self.presented_scene.set(None);
                     self.exploration_filter.take();
@@ -647,6 +651,7 @@ impl Application {
         let result = self.work.borrow_mut().prepare_scene(
             work::scene::Request {
                 id,
+                source: self.connection_generation.get(),
                 world,
                 snapshot,
                 sampled,

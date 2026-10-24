@@ -22,6 +22,7 @@ mod device;
 mod outlines;
 mod routes;
 mod speeds;
+mod traffic;
 
 #[derive(Default)]
 pub struct Renderer {

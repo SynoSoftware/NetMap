@@ -14,11 +14,12 @@ use crate::{
     connections::{Process, ProcessId, Snapshot},
     geography::World,
     geolocation::{Geolocation, Location},
-    map::model::{Located, Model},
+    map::model::{Located, Model, TrafficSample},
 };
 
 pub(crate) struct Request {
     pub id: u64,
+    pub source: u64,
     pub world: Arc<World>,
     pub snapshot: Arc<Snapshot>,
     pub processes: Arc<HashMap<ProcessId, Process>>,
@@ -57,12 +58,14 @@ pub(super) fn run(
             super::filter::visible(&request.snapshot, &request.processes, &request.excluded);
         let changed = previous.as_ref().is_none_or(|old| {
             !Arc::ptr_eq(&old.world, &request.world)
+                || old.source != request.source
                 || old.cities != request.cities
                 || old.meridian != request.meridian
                 || old.scale != request.scale
                 || old.version != request.version
                 || old.excluded != request.excluded
                 || old.processes != request.processes
+                || old.snapshot.interval != request.snapshot.interval
                 || old.snapshot.observations != request.snapshot.observations
         });
         if changed {
@@ -98,7 +101,7 @@ pub(super) fn run(
                 });
             }
             drop(geo);
-            prepared = Arc::new(Model::arrange(
+            let mut model = Model::arrange(
                 &request.world,
                 visible.observations.iter().map(|observation| Located {
                     observation,
@@ -109,7 +112,13 @@ pub(super) fn run(
                 request.cities,
                 request.meridian,
                 request.scale,
-            ));
+            );
+            model.traffic = Some(TrafficSample {
+                source: request.source,
+                window: request.snapshot.interval,
+                sampled: request.sampled,
+            });
+            prepared = Arc::new(model);
         }
         if !reporter.send(Reply::Scene {
             traffic: super::traffic::describe(&visible, &request.processes, &cache),

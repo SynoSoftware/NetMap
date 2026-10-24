@@ -104,7 +104,7 @@ impl Page {
                 ("detail", "&Detail:"),
                 ("countries", "Countries"),
                 ("cities", "Cities"),
-                ("map_theme", "Map &theme:"),
+                ("map_theme", "&Theme:"),
                 ("system", "Windows default"),
                 ("light", "Light"),
                 ("dark", "Dark"),
@@ -115,7 +115,7 @@ impl Page {
                 ("bottom_right", "Bottom-right"),
                 (
                     "appearance",
-                    "Theme applies to the map. Native controls keep their Windows appearance. Windows contrast and motion settings apply.",
+                    "Theme applies to the map, title bar and connection rows. Other native controls keep their Windows appearance. Windows contrast and motion settings apply.",
                 ),
                 (
                     "cities_unavailable",

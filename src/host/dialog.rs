@@ -12,6 +12,9 @@ use windows::{
     core::{Error, PCWSTR, Result},
 };
 
+/// Standard push-button height in dialog units, shared by shell and pages.
+pub const BUTTON_HEIGHT: i32 = 14;
+
 pub fn modal(owner: HWND, template: u16, procedure: DLGPROC, context: LPARAM) -> Result<()> {
     // SAFETY: The feature owns the pointed-to state across this native modal
     // loop, on the same thread as its owner. Workers use the application endpoint.

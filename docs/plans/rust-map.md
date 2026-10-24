@@ -1193,7 +1193,8 @@ not the completed whole-PC stage.
 Open directly on the fitted world map, initially in Countries detail as in
 TinyTorrent2. The normal title bar moves/resizes the window. Keep the current
 map's compact Fit/zoom controls and speed placement; native menu commands expose
-Countries/Cities, city-data installation/update, origin, Settings and Exit.
+Countries/Cities, Settings and Exit. Dataset maintenance and origin fallback
+belong to Settings > Location, rather than a separate Location menu.
 Keep normal Win32 chrome and common controls. The native
 [Settings dialog](settings.md) includes Map, Connections and Location pages,
 search, page/global reset and OK/Cancel/Apply with a status bar. Commands that
@@ -1236,14 +1237,19 @@ introduces a UDP flow. Traffic, close events, polling, lookup completion,
 selection and redraw do not restart the establishment clock. An unlocatable
 observation remains represented in the summary, without a fabricated map point.
 
-Actual measured receive/send activity produces a subtle directional pulse on
-the existing guide: send moves toward the destination, receive toward the origin.
-Bidirectional traffic shows both directions. The pulse follows the current
-measured interval and existing bounded activity interpolation; unavailable or
-zero activity produces no traffic pulse. Establishment brightness alone never
-claims bytes transferred. The establishment highlight may finish while a busy
-connection continues to pulse; a live but idle TCP connection remains in the
-observation model and stage 2's All connections even when its map trace is hidden.
+Measured bytes earn finite directional dots on the existing guide: send moves
+toward the destination, receive toward the origin. Bidirectional traffic shows
+both directions. Heavier measured traffic has thicker guides and more dots,
+within one shared presentation budget. Dots represent byte batches, not packets.
+Zero measured bytes earn no dots, and an unchanged sample cannot repeat them.
+Partial collection may still show the bytes actually observed without claiming
+complete rates or attribution. Sub-dot remainders accumulate; expired samples
+and suspended views do not create a catch-up animation. Establishment brightness
+alone never claims transferred bytes. The establishment highlight may finish
+while measured traffic continues; idle TCP facts remain available in All
+connections even when their map trace is hidden. The
+[exploration prototype](connection-filters.md) records the proposed adaptive
+legend and configurable budget; those controls are not yet a selected design.
 
 Destinations still aggregate observations. The establishment visibility of a
 group is the maximum of its contributing highlights; directional activity uses
@@ -1369,8 +1375,15 @@ lock/sign-in behavior.
 
 ### Click-to-explore connections
 
-In the ordinary window, clicking a destination marker or route opens the
-connections represented there.
+In the ordinary window, clicking a destination marker or route opens a program
+summary for that location: one row per full executable path, with its connection
+count, combined receive/send rates and connection totals. Deduplicate capture-wide
+process totals by process instance. Missing paths fall back to known process
+instances; unidentified owners form an explicitly unidentified group. Do not
+invent software identity from an endpoint or a matching executable name.
+Show connections explicitly drills into that program's sockets; Back to programs
+returns to the location summary, even when the drilled result has become empty.
+The unfiltered All connections view still exposes individual observations.
 The table has a persistent destination caption and an **All connections** button
 above its rows. Clear remains reachable when the filter has no rows. Escape first
 clears row/destination selection, then returns to Map; F2, F3 and F4 select Map,
@@ -1417,15 +1430,14 @@ Under partial coverage, positive captured rates are lower bounds and are labeled
 accordingly; absent measurements remain unavailable. Byte conservation includes
 unknown-owner activity exactly once, separately from process totals.
 
-The map's traffic readout ranks the largest current receive sources and send
-destinations, with rate, remote IP, available city/country and application. Show
-received traffic moving toward this PC and sent traffic toward the destination;
-the legend and numeric labels explain the direction. Aggregate repeated sockets
-for the same endpoint/application and avoid double-counting the map's country and
-coordinate group representations. The table defaults to highest received rate,
-supports native rate-column sorting, and keeps those numeric columns visible
-before secondary diagnostics. A user receiving 13 MiB/s can identify contributing
-remote endpoints even when their owning application cannot be established.
+The map shows traffic through route thickness and finite measured-byte dots:
+received traffic moves toward this PC, sent traffic toward the destination. Keep
+numeric receive/send totals compact, with any partial-measurement warning.
+Detailed source rankings belong to exploration and accessible descriptions,
+rather than permanent text covering the map. Avoid double-counting country and
+coordinate representations. The table defaults to highest received rate and
+supports native rate-column sorting. A user receiving 13 MiB/s can see the
+contributing routes, then inspect the programs involved.
 
 Event ingestion and identity settlement must keep pace independently of the
 two-second presentation cadence. Draining native events or resolving a partial
@@ -1455,10 +1467,11 @@ The connection-menu addition saves through the same preference owner.
 
 The map has a native Maximize/Restore button. F11 toggles borderless full screen
 on the same window; leaving it restores the previous style, placement and view.
-The zoom/Fit overlay expires three seconds after the last zoom; feed updates do
-not renew it. Speed readouts support all four corners. System/Light/Dark changes
-the map palette only; native controls retain their supported Windows appearance,
-and High Contrast remains authoritative.
+Zoom/Fit and Maximize/Restore share a three-second expiry; hovering the bottom
+control area reveals them again. Feed updates do not renew the expiry. Speed
+readouts support all four corners. System/Light/Dark changes the map palette,
+supported native title-bar attribute and connection-list colors. Other controls
+retain their native Windows appearance; High Contrast remains authoritative.
 
 The main status bar groups capture health, compact network rates/counts and active
 operation state. City downloads expose native progress and Cancel, distinguish

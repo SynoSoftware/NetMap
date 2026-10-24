@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     app::native_checks as facts,
-    connections::{Life, ObservationId},
+    connections::{Life, ObservationId, ProcessId},
     map::model::{Model, Place},
 };
 use std::time::{Duration, Instant};
@@ -202,7 +202,7 @@ fn expect_rows(host: &Host, ids: &[u64]) -> Result<()> {
     Ok(())
 }
 
-fn select(host: &Host, index: usize, id: u64) -> Result<()> {
+fn select_index(host: &Host, index: usize) -> Result<()> {
     let item = LVITEMW {
         stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
         state: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
@@ -218,7 +218,11 @@ fn select(host: &Host, index: usize, id: u64) -> Result<()> {
             Some(LPARAM(&item as *const _ as isize)),
         );
     }
-    pump(host)?;
+    pump(host)
+}
+
+fn select(host: &Host, index: usize, id: u64) -> Result<()> {
+    select_index(host, index)?;
     require(
         table(host)?.selected() == Some(ObservationId(id)),
         "Native selection did not resolve to its exact observation",
@@ -231,6 +235,64 @@ fn select(host: &Host, index: usize, id: u64) -> Result<()> {
                 .and_then(|rows| rows.place(ObservationId(id))),
         "Row-to-map selection disagrees with the accepted row location",
     )
+}
+
+fn expect_programs(host: &Host, programs: &[(u32, usize)]) -> Result<()> {
+    // SAFETY: Read only this fixture's same-thread virtual ListView.
+    let count = unsafe { SendMessageW(table(host)?.window(), LVM_GETITEMCOUNT, None, None) }.0;
+    require(
+        count == programs.len() as isize,
+        "Map selection did not show one row per program",
+    )?;
+    require(
+        !table(host)?.showing_connections(),
+        "Program list retained socket drill state",
+    )?;
+    for (row, &(pid, count)) in programs.iter().enumerate() {
+        require(
+            text(host, row, 0)? == format!("fixture-{pid}.exe")
+                && text(host, row, 1)? == pid.to_string(),
+            "Program row did not preserve the known process instance",
+        )?;
+        require(
+            text(host, row, 3)? == "—" && text(host, row, 4)? == format!("{count} connections"),
+            "Program row presented a single socket instead of its combined count",
+        )?;
+    }
+    Ok(())
+}
+
+fn show_connections(host: &Host, pid: u32) -> Result<()> {
+    // Use the same production transition as the Show connections menu result.
+    // A modal popup would require displaying this otherwise hidden fixture.
+    if let Some(retired) =
+        table(host)?.show_connections(Some(crate::app::exploration::Program::Process(ProcessId {
+            pid,
+            generation: 1,
+        })))
+    {
+        host.app.retire_rows(retired);
+    }
+    host.layout(false)?;
+    host.refresh_exploration();
+    pump(host)?;
+    require(
+        table(host)?.showing_connections(),
+        "Show connections did not enter socket detail",
+    )
+}
+
+fn prepare_map(host: &Host) -> Result<()> {
+    let mut client = RECT::default();
+    // SAFETY: Queries only this fixture's owned map HWND. Preparing through the
+    // production application owner keeps the top-level window hidden.
+    let dpi = unsafe {
+        GetClientRect(host.map_window.get(), &mut client)?;
+        GetDpiForWindow(host.map_window.get())
+    };
+    host.app
+        .paint_map(client.right.max(0) as u32, client.bottom.max(0) as u32, dpi)
+        .map(|_| ())
 }
 
 fn click(host: &Host, point: Vector2) -> Result<()> {
@@ -274,7 +336,7 @@ fn settle(host: &Host, model: &Model) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         pump(host)?;
-        host.paint(host.map_window.get());
+        prepare_map(host)?;
         let view = host.app.map.viewport();
         if model
             .destinations
@@ -297,7 +359,7 @@ fn guide_point(
 ) -> Result<Vector2> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        host.paint(host.map_window.get());
+        prepare_map(host)?;
         let view = host.app.map.viewport();
         for y in (12..view.size.Y.max(12.0) as usize).step_by(6) {
             require(
@@ -331,22 +393,16 @@ fn guide_point(
     }
 }
 
-fn expect_filter(host: &Host, place: &Place, members: &[u64]) -> Result<()> {
+fn expect_filter(host: &Host, place: &Place, programs: &[(u32, usize)]) -> Result<()> {
     require(
         host.app.exploration_filter().as_ref() == Some(place)
             && host.app.selected_place().as_ref() == Some(place),
         "Map click did not commit the authoritative place/filter",
     )?;
-    expect_rows(host, members)
+    expect_programs(host, programs)
 }
 
 fn journey(host: &Host) -> Result<()> {
-    // SAFETY: Explicitly show only the owned fixture window; two calls handle
-    // a hidden STARTUPINFO launch without foreground or physical input changes.
-    unsafe {
-        let _ = ShowWindow(host.window.get(), SW_SHOWNA);
-        let _ = ShowWindow(host.window.get(), SW_SHOWNA);
-    }
     command(host, ids::IDM_MAP_TABLE)?;
     let snapshot = facts::facts(&host.app, facts::observations(), 100, 1, None);
     let model = facts::scene(&host.app, &snapshot, false);
@@ -365,15 +421,30 @@ fn journey(host: &Host) -> Result<()> {
         "Country fixture membership changed",
     )?;
     click(host, host.app.map.viewport().screen(country.point))?;
-    expect_filter(host, &place, &members)?;
+    expect_filter(host, &place, &[(101, 2), (202, 1)])?;
+    select_index(host, 0)?;
+    require(
+        table(host)?.has_selection() && table(host)?.selected().is_none(),
+        "Program selection borrowed a socket identity",
+    )?;
+    require(
+        table(host)?.selected_place().as_ref() == Some(&place),
+        "Program selection lost its authoritative place",
+    )?;
+    show_connections(host, 101)?;
+    expect_rows(host, &[10, 11])?;
+    command(host, ids::IDM_BACK_PROGRAMS)?;
+    expect_filter(host, &place, &[(101, 2), (202, 1)])?;
+    eprintln!("native-exploration check=program-summary-show-connections-back");
     command(host, ids::IDM_ALL_CONNECTIONS)?;
     settle(host, &model)?;
     click(host, guide_point(host, &model, country)?)?;
-    expect_filter(host, &place, &members)?;
+    expect_filter(host, &place, &[(101, 2), (202, 1)])?;
     eprintln!(
         "native-exploration check=country-marker-and-guide place={place:?} members={members:?}"
     );
 
+    show_connections(host, 101)?;
     select(host, 0, 10)?;
     let previous = host.app.exploration_rows().unwrap();
     let pending = facts::facts(&host.app, facts::observations(), 102, 1, Some(&previous));
@@ -390,11 +461,11 @@ fn journey(host: &Host) -> Result<()> {
     let pending_count =
         unsafe { SendMessageW(table(host)?.window(), LVM_GETITEMCOUNT, None, None) }.0;
     require(
-        pending_count == 3,
+        pending_count == 2,
         "Pending lookup lost known surviving filtered membership",
     )?;
     require(
-        text(host, 0, 6)?.contains("updating"),
+        text(host, 0, 6)?.to_ascii_lowercase().contains("updating"),
         "Pending lookup retained a false ready location caption",
     )?;
     let model = facts::scene(&host.app, &pending, true);
@@ -416,7 +487,8 @@ fn journey(host: &Host) -> Result<()> {
     let coordinate = destination(&model, true, false)?;
     let coordinate_place = model.groups[coordinate.group].place.clone();
     click(host, host.app.map.viewport().screen(coordinate.point))?;
-    expect_filter(host, &coordinate_place, &[12])?;
+    expect_filter(host, &coordinate_place, &[(202, 1)])?;
+    show_connections(host, 202)?;
     select(host, 0, 12)?;
     let view = host.app.map.viewport();
     // SAFETY: Queued key traverses the production navigation/dialog message path.

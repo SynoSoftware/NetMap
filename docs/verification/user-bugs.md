@@ -84,3 +84,70 @@ elevated production-capture/heavy-load measurement, successful public city retry
 physical flicker/DPI/full-screen acceptance or the older remaining platform gates.
 No fresh UAC prompt or system-setting change was made. The pipe schema is v3;
 older v2 viewers/collectors do not share its extended observation/metadata format.
+
+## UI follow-up checkpoint (2026-10-24)
+
+The follow-up replaces endless rate-driven pulses with finite measured-byte
+dots, uses one map capture clock for dots and establishment fading, and bounds
+live dots at 128 with a 32 KiB minimum shared adaptive quantum. Fractional bytes
+survive across samples, while source replacement clears the previous source's
+remainders independently of whether an intermediate empty frame was painted.
+The dot-budget preference and legend remain prototype controls, not shipped
+native settings.
+
+Map destination selection now opens program summaries. Executable paths use
+Windows ordinal comparison; unknown ownership stays explicit. Process totals
+count each process instance once, partial member rates retain known activity
+with a lower-bound qualifier, and Show connections / Back exposes the socket
+detail without assigning a socket identity to a program summary.
+
+Other changes remove the top-level Location maintenance menu, make native map
+controls expire together, use size-correct owned status icons and fitted status
+parts, unify byte formatting, format native tooltips as labelled lines, and give
+all Settings push buttons the same 14-dialog-unit height. Documented DWM and
+ListView color messages extend the existing theme to the native title attribute
+and connection rows. Other common controls retain their native appearance.
+
+Verification:
+
+- Formatting and Release all-targets Clippy pass with the existing dead-code
+  exception. The final Debug test artifact
+  `5EE1ADEC22ED41C02F383D83E886784EEF631E2D245C794DBC62B8FBC0B7A789`
+  passes 132 ordinary regressions; 27 native/external checks remain opt-in.
+  `V:/temp/netmap-ui-followup-final-ordinary.stdout.txt` preserves the result.
+- The owned hidden D3D/Direct2D activity/static/corner test passes in 9.79 s.
+  Its clock-controlled fixture now verifies both the removal deadline and the
+  absence of submitted moving dots under reduced motion.
+- The owned hidden native exploration journey passes in 1.79 s, including
+  program summary membership, explicit Show connections and native Back command.
+  Output is `V:/temp/netmap-ui-followup-final-exploration.stdout.txt`.
+- Production Settings checks on `07DD9DC2` pass in
+  `V:/temp/netmap-ui-followup-final-settings-20261024/`: theme Apply/reopen,
+  actual native ListView colors and DWM attribute readback, equal button heights,
+  resource readings and software restoration. Readback does not establish every
+  native title-bar pixel or physical High Contrast/DPI behavior.
+- Production Host checks on `691CDDDA` pass in
+  `V:/temp/netmap-ui-followup-final-host-20261024/`: mode/focus/Escape behavior
+  and all map controls hidden after 3,040 ms despite a feed update at 1,519 ms.
+  The final rebuild only adjusts mode-specific column labels and excludes a
+  test-only lookup from production.
+- The Settings painting agent removed an intermediate move/erase before final
+  reflow. The paired offscreen resize/scroll probe preserves control bounds and
+  pixel-identical final images on `5D8D5258` versus `E739C0B0`.
+  `V:/temp/netmap-paint-probe/comparison.md` owns that evidence. It does not
+  establish absence of physical flicker.
+
+Final package: `artifacts/packages/20261024-193155-572-ad02e62d/`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| EXE/SCR (1,767,936 bytes) | `BE5739572247ABBEC277016AC0A6DA3F7CDCE229793466C718E5F4D1647D418B` |
+| ZIP | `82C3DC198789FE9A0BA70EA2D7EB075C832771CD0107A2169A4656EFA9447D58` |
+| Compiled setup | `DD8D68BD1D29F9A478C73C676096489B79F6E7ABACC8CE02DC615EB57C43CB3A` |
+
+The original wrapping filter prototype was rejected. Its replacement was
+inspected at normal/narrow widths and captured on branch
+`prototype/connection-filters-20261024` (`5b08759`). The user then selected B for
+Table mode; native tree/pane implementation is the next authorized batch, not an
+already accepted result. No UAC, screen saver installation or physical desktop
+acceptance was run in this follow-up.

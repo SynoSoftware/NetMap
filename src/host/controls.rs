@@ -237,8 +237,8 @@ pub fn scroll(window: HWND, position: i32) {
 }
 
 pub fn scroll_range(window: HWND, content: i32, page: u32) {
-    // SAFETY: Resize can clamp the native position; apply exactly that delta to
-    // every direct child, including those entirely outside the old viewport.
+    // SAFETY: Layout applies the range before placing children relative to the
+    // accepted native position, including any clamping caused by a resize.
     unsafe {
         let mut before = SCROLLINFO {
             cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
@@ -259,8 +259,7 @@ pub fn scroll_range(window: HWND, content: i32, page: u32) {
             nPage: page,
             ..before
         };
-        let after = SetScrollInfo(window, SB_VERT, &info, true);
-        move_content(window, before.nPos - after);
+        SetScrollInfo(window, SB_VERT, &info, true);
     }
 }
 

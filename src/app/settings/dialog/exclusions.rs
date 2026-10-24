@@ -173,15 +173,15 @@ impl Exclusions {
                 ),
                 (
                     self.item(IDC_RESTORE_SELECTED),
-                    rect(x(7), footer, x(80), y(18)),
+                    rect(x(7), footer, x(80), y(native::BUTTON_HEIGHT)),
                 ),
                 (
                     self.item(IDC_RESTORE_ALL),
-                    rect(x(94), footer, x(70), y(18)),
+                    rect(x(94), footer, x(70), y(native::BUTTON_HEIGHT)),
                 ),
                 (
                     self.item(IDOK.0 as u16),
-                    rect(width - x(61), footer, x(54), y(18)),
+                    rect(width - x(61), footer, x(54), y(native::BUTTON_HEIGHT)),
                 ),
             ],
         );

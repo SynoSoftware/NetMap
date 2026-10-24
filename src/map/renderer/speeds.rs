@@ -3,6 +3,7 @@
 // If a copy was not distributed with this file, obtain one at https://mozilla.org/MPL/2.0/.
 
 use super::device::Device;
+use crate::units::rate as amount;
 use crate::{
     connections::Rates,
     map::{Prepared, SpeedCorner},
@@ -62,9 +63,7 @@ impl Speeds {
             detail_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             detail_format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 18.0, 14.0)?;
             let caption = factory.CreateTextLayout(
-                &"Captured traffic · ↓ receive · ↑ send"
-                    .encode_utf16()
-                    .collect::<Vec<_>>(),
+                &"↓ Receive · ↑ Send".encode_utf16().collect::<Vec<_>>(),
                 &create(12.0)?,
                 256.0,
                 20.0,
@@ -86,7 +85,7 @@ impl Speeds {
     pub fn prepare(&mut self, prepared: &Prepared) -> Result<()> {
         let colors = prepared.appearance.colors();
         let available = (prepared.viewport.size.X - 32.0).clamp(1.0, 560.0);
-        let lines = ((prepared.viewport.size.Y - 84.0) / 18.0).clamp(0.0, 7.0) as usize;
+        let lines = usize::from(prepared.viewport.size.Y >= 102.0);
         // SAFETY: Brushes/layouts belong to this render thread; effects retain
         // their brush references. Rates are formatted only when facts change.
         unsafe {
@@ -142,6 +141,7 @@ impl Speeds {
             let text = prepared
                 .traffic
                 .lines()
+                .filter(|line| !line.starts_with(['↓', '↑']))
                 .take(lines)
                 .collect::<Vec<_>>()
                 .join("\n");
@@ -255,15 +255,5 @@ impl Speeds {
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
             );
         }
-    }
-}
-
-fn amount(rate: f64) -> String {
-    if rate >= 1024.0 * 1024.0 {
-        format!("{:.1} MiB/s", rate / (1024.0 * 1024.0))
-    } else if rate >= 1024.0 {
-        format!("{:.1} KiB/s", rate / 1024.0)
-    } else {
-        format!("{rate:.0} B/s")
     }
 }

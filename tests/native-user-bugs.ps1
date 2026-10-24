@@ -97,14 +97,15 @@ public static class UserBugsProof {
     [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr window, uint flags);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern bool GetMonitorInfoW(IntPtr monitor, ref MonitorInfo information);
     [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] static extern uint GetSysColor(int index);
+    [StructLayout(LayoutKind.Sequential)] struct HighContrast { public uint Size, Flags; public IntPtr Scheme; }
+    [DllImport("user32.dll", EntryPoint="SystemParametersInfoW")] static extern bool Contrast(uint action, uint size, ref HighContrast contrast, uint flags);
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, uint attribute, out int value, uint size);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
     [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GuiInfo info);
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
     [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr wparam, IntPtr lparam, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr wparam, StringBuilder text, uint flags, uint timeout, out IntPtr result);
-    [DllImport("user32.dll")] static extern IntPtr GetMenu(IntPtr window);
-    [DllImport("user32.dll")] static extern IntPtr GetSubMenu(IntPtr menu, int position);
-    [DllImport("user32.dll")] static extern uint GetMenuState(IntPtr menu, uint id, uint flags);
     [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr window, uint objectId, ref Guid interfaceId, [MarshalAs(UnmanagedType.Interface)] out UserBugsStatusHelp accessible);
     [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr window, uint objectId, ref Guid interfaceId, [MarshalAs(UnmanagedType.Interface)] out UserBugsStatusNames accessible);
     [DllImport("oleacc.dll")] static extern int AccessibleChildren([MarshalAs(UnmanagedType.Interface)] UserBugsStatusNames container, int start, int count, [Out, MarshalAs(UnmanagedType.LPArray, SizeParamIndex=2)] object[] children, out int obtained);
@@ -256,6 +257,13 @@ public static class UserBugsProof {
         if (!GetWindowRect(window,out bounds)) throw new Exception("Owned snapshot bounds unavailable");
         return new int[] { bounds.Right-bounds.Left, bounds.Bottom-bounds.Top };
     }
+    public static int[] Theme(IntPtr window, uint process) {
+        Require(window,process); var table=GetDlgItem(window,1004); Require(table,process);
+        int dark; int result=DwmGetWindowAttribute(window,20,out dark,4);
+        var contrast=new HighContrast { Size=(uint)Marshal.SizeOf(typeof(HighContrast)) };
+        bool high=Contrast(0x42,contrast.Size,ref contrast,0) && (contrast.Flags&1)!=0;
+        return new int[] { Send(table,process,0x1000).ToInt32(), Send(table,process,0x1025).ToInt32(), Send(table,process,0x1023).ToInt32(), result<0 ? -1 : dark, high ? 1 : 0, (int)GetSysColor(5), (int)GetSysColor(8) };
+    }
     public static NativeWindowState WindowState(IntPtr window, uint process) {
         Require(window,process);
         var placement=new Placement { Length=(uint)Marshal.SizeOf(typeof(Placement)) };
@@ -266,12 +274,10 @@ public static class UserBugsProof {
         return new NativeWindowState { Style=GetWindowLongW(window,-16), ExtendedStyle=GetWindowLongW(window,-20), Visible=IsWindowVisible(window), Placement=placement, Bounds=bounds, Monitor=monitor.Monitor };
     }
     public static bool DownloadReady(IntPtr window, uint process) {
-        Require(window,process); var location=GetSubMenu(GetMenu(window),2);
-        if (location==IntPtr.Zero) throw new Exception("Native Location menu missing");
-        Send(window,process,0x117,location.ToInt64());
-        uint state=GetMenuState(location,105,0);
-        if (state==0xffffffff) throw new Exception("Native city command missing");
-        return (state&3)==0;
+        Require(window,process); var settings=Dialog(process,1100);
+        if (settings==IntPtr.Zero) throw new Exception("Owned Settings dialog missing");
+        var download=Child(settings,process,1139);
+        return download!=IntPtr.Zero && IsWindowEnabled(download);
     }
 }
 '@
@@ -314,7 +320,8 @@ function Add-Connection {
 }
 function Cancel-Download([string] $Name) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
-    [UserBugsProof]::Send($cancel,$app.Id,0xf5) | Out-Null
+    $cancelTarget = if ($settingsWindow -ne [IntPtr]::Zero -and [UserBugsProof]::Owner($settingsWindow) -eq $app.Id) { [UserBugsProof]::Child($settingsWindow,$app.Id,1140) } else { $cancel }
+    [UserBugsProof]::Send($cancelTarget,$app.Id,0xf5) | Out-Null
     # Flush the same production Host refresh before observing cancellation.
     [UserBugsProof]::Send($window,$app.Id,0x8002) | Out-Null
     $status = [UserBugsProof]::Status($window,$app.Id)
@@ -374,6 +381,15 @@ function Close-Settings {
     [UserBugsProof]::Post($settingsWindow,$app.Id,0x111,2)
     Wait-Until { [UserBugsProof]::Owner($settingsWindow) -ne $app.Id } 'Owned Settings did not close.'
 }
+function Start-CityDownload {
+    if ($settingsWindow -eq [IntPtr]::Zero -or [UserBugsProof]::Owner($settingsWindow) -ne $app.Id) {
+        Open-Settings | Out-Null
+        [UserBugsProof]::Post($settingsWindow,$app.Id,0x111,1117)
+    }
+    Wait-Until { [UserBugsProof]::DownloadReady($window,$app.Id) } 'City action in Settings did not become available.'
+    $download = [UserBugsProof]::Child($settingsWindow,$app.Id,1139)
+    [UserBugsProof]::Send($download,$app.Id,0xf5) | Out-Null
+}
 function Select-Setting([int] $Id, [int] $Index) {
     $combo = [UserBugsProof]::Child($settingsWindow,$app.Id,$Id)
     if ([UserBugsProof]::Send($combo,$app.Id,0x14e,$Index).ToInt64() -ne $Index) { throw 'Native combo rejected selection.' }
@@ -431,8 +447,17 @@ function Save-SettingsSnapshot {
     } finally { $bitmap.Dispose() }
     $result.SettingsScreenSaver = 'settings-screensaver.png; PrintWindow output, not physical scanout.'
 }
+function Check-ButtonHeights([IntPtr] $Dialog, [int[]] $Ids) {
+    $expected = ([UserBugsProof]::Size([UserBugsProof]::GetDlgItem($settingsWindow,1),$app.Id))[1]
+    foreach ($id in $Ids) {
+        $button = [UserBugsProof]::Child($Dialog,$app.Id,$id)
+        $actual = ([UserBugsProof]::Size($button,$app.Id))[1]
+        if ($actual -ne $expected) { throw "Native button $id height $actual differs from shell button height $expected." }
+    }
+}
 function Check-Settings {
     $null = Open-Settings
+    Check-ButtonHeights $settingsWindow @(1117,1106,1104,1,2,1105)
     $theme = [UserBugsProof]::Child($settingsWindow,$app.Id,1119)
     $speeds = [UserBugsProof]::Child($settingsWindow,$app.Id,1115)
     if ([UserBugsProof]::Send($theme,$app.Id,0x146).ToInt64() -ne 3 -or [UserBugsProof]::Send($speeds,$app.Id,0x146).ToInt64() -ne 4) { throw 'Theme/Speeds native choice counts are incorrect.' }
@@ -441,9 +466,18 @@ function Check-Settings {
     if (($result.ThemeChoices -join '|') -ne 'Windows default|Light|Dark' -or ($result.SpeedChoices -join '|') -ne 'Top-left|Top-right|Bottom-left|Bottom-right') { throw 'Theme/Speeds native choices are not the expected complete set.' }
     $preferences = Join-Path $profileDirectory 'preferences.txt'
     $themes = @('system','light','dark')
+    $result.NativeThemes = @()
     for ($choice = 0; $choice -lt $themes.Count; $choice++) {
         Select-Setting 1119 $choice
         Apply-Settings { (Get-Content -LiteralPath $preferences) -contains "theme=$($themes[$choice])" }
+        Wait-Until {
+            $read = [UserBugsProof]::Theme($window,$app.Id)
+            $background = if ($read[4]) { $read[5] } elseif ($choice -eq 1) { 0xffffff } else { 0x2c2c2c }
+            $foreground = if ($read[4]) { $read[6] } elseif ($choice -eq 1) { 0 } else { 0xffffff }
+            $choice -eq 0 -or ($read[0] -eq $background -and $read[1] -eq $background -and $read[2] -eq $foreground -and $read[3] -eq [int]($choice -eq 2 -and -not $read[4]))
+        } 'Theme preference did not reach native ListView colors and title-bar attribute.'
+        $read = [UserBugsProof]::Theme($window,$app.Id)
+        $result.NativeThemes += @{ Preference=$themes[$choice]; Background=$read[0]; TextBackground=$read[1]; Foreground=$read[2]; DarkTitleBar=$read[3]; HighContrast=[bool]$read[4] }
     }
     $corners = @('top-left','top-right','bottom-left','bottom-right')
     for ($choice = 0; $choice -lt $corners.Count; $choice++) {
@@ -474,7 +508,9 @@ function Check-Settings {
     }
     $result.Checks += 'Settings Theme and four Speeds choices Apply/persist; memory/CPU appear as native status readings and reopen checked.'
     Select-Category 1 1127
+    Check-ButtonHeights $settingsWindow @(1127)
     $null = Open-FilteredSoftware
+    Check-ButtonHeights $excludedWindow @(1171,1172,1)
     $list = [UserBugsProof]::GetDlgItem($excludedWindow,1170)
     if ([UserBugsProof]::Send($list,$app.Id,0x1004).ToInt64() -ne 1) { throw 'Preseeded inactive software path missing from the native filter list.' }
     Wait-Until { [UserBugsProof]::Focus($excludedWindow,$app.Id) -eq $list } 'Filtered software did not focus its native list.'
@@ -493,6 +529,7 @@ function Check-Settings {
     Close-FilteredSoftware
     $result.Checks += 'Native Filtered software restores the isolated inactive path through parent Apply and remains empty after reopening.'
     Select-Category 4 1160
+    Check-ButtonHeights $settingsWindow @(1161,1162,1163)
     foreach ($id in 1161,1162,1163) {
         $button = [UserBugsProof]::Child($settingsWindow,$app.Id,$id)
         if (-not [UserBugsProof]::IsWindowVisible($button) -or [UserBugsProof]::ClassName($button) -ne 'Button') { throw 'Screen saver page lacks its native action buttons.' }
@@ -576,20 +613,20 @@ try {
         }
         if ([UserBugsProof]::IsWindowVisible($fit) -or [UserBugsProof]::IsWindowVisible($zoom) -or -not $result.Contains('HudHiddenMilliseconds') -or $result.HudHiddenMilliseconds -gt 3300) { throw 'HUD did not expire after three seconds (300 ms observation tolerance).' }
         if (-not $result.Contains('FeedChangedMilliseconds')) { throw 'Live loopback publication did not change the table during the HUD hold.' }
-        if (-not [UserBugsProof]::IsWindowVisible($maximize)) { throw 'HUD timeout hid the persistent maximize control.' }
-        $result.Checks += 'Zoom/Fit HUD expires across live observation updates; native Maximize remains visible.'
+        if ([UserBugsProof]::IsWindowVisible($maximize)) { throw 'Maximize did not expire with the HUD.' }
+        $result.Checks += 'Zoom/Fit and Maximize expire across live observation updates.'
 
         if (-not $SkipCity) {
-            Wait-Until { [UserBugsProof]::DownloadReady($window,$app.Id) } 'City data command did not become available.'
-            Command 105
+            Start-CityDownload
             Wait-Until { [UserBugsProof]::IsWindowVisible($progress) -and [UserBugsProof]::IsWindowVisible($cancel) -and [UserBugsProof]::IsWindowEnabled($cancel) } 'City download did not show native progress and Cancel; inspect network/status evidence.' 5
             Cancel-Download 'FirstCancellation'
-            Command 105
+            Start-CityDownload
             Wait-Until { [UserBugsProof]::IsWindowVisible($progress) -and [UserBugsProof]::IsWindowVisible($cancel) } 'Clean retry did not show a new native operation.' 5
             Cancel-Download 'RetryCancellation'
             $partials = @(Get-ChildItem -LiteralPath $profileDirectory -File | Where-Object { $_.Name -like '*.gz.part' -or $_.Name -like '*.mmdb.tmp' })
             if ($partials.Count -ne 0) { throw 'Cancellation left city archive/database candidates in the isolated profile.' }
             $result.Checks += 'City command shows native progress and Cancel; cancellation becomes immediately non-actionable and cleanly retryable twice.'
+            Close-Settings
         }
     }
     if ($Settings) { Check-Settings }

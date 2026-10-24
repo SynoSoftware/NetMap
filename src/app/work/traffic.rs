@@ -1,3 +1,4 @@
+use crate::units::rate as amount;
 use std::{collections::HashMap, net::IpAddr, sync::Arc};
 
 use crate::{
@@ -87,16 +88,6 @@ pub(super) fn describe(
     lines.join("\n").into()
 }
 
-fn amount(mut bytes: f64) -> String {
-    for unit in ["B/s", "KiB/s", "MiB/s", "GiB/s"] {
-        if bytes < 1024.0 || unit == "GiB/s" {
-            return format!("{bytes:.1} {unit}");
-        }
-        bytes /= 1024.0;
-    }
-    unreachable!()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -136,9 +127,9 @@ mod tests {
         let text = describe(&snapshot, &HashMap::new(), &HashMap::new());
         let lines: Vec<_> = text.lines().collect();
         assert_eq!(lines[0], "Partial capture · observed traffic only");
-        assert!(lines[1].contains("13.0 MiB/s · From 1.1.1.1 · Owner not reported"));
-        assert!(lines[2].contains("2.0 KiB/s · From 8.8.8.8"));
-        assert!(lines[3].contains("512.0 B/s · To 8.8.8.8"));
+        assert!(lines[1].contains("13 MiB/s · From 1.1.1.1 · Owner not reported"));
+        assert!(lines[2].contains("2 KiB/s · From 8.8.8.8"));
+        assert!(lines[3].contains("512 B/s · To 8.8.8.8"));
         assert_eq!(lines.len(), 4);
         snapshot.coverage = Coverage::Complete;
         assert!(

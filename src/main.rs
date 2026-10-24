@@ -9,6 +9,7 @@ mod geography;
 mod geolocation;
 mod host;
 mod map;
+mod units;
 
 fn main() {
     if let Err(error) = app::run() {

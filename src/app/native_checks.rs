@@ -364,7 +364,7 @@ pub(crate) fn prepared_located_scene(
     };
     let world = app.map.world().unwrap();
     let viewport = app.map.viewport();
-    let model = Arc::new(Model::arrange(
+    let mut model = Model::arrange(
         &world,
         snapshot.observations.iter().map(|observation| Located {
             observation,
@@ -373,12 +373,18 @@ pub(crate) fn prepared_located_scene(
         cities,
         viewport.meridian,
         viewport.scale,
-    ));
+    );
     let (processes, sampled) = {
         let publication = app.connections.borrow();
         let publication = publication.as_ref().unwrap();
         (Arc::clone(&publication.processes), publication.sampled)
     };
+    model.traffic = Some(crate::map::model::TrafficSample {
+        source: app.connection_generation.get(),
+        window: snapshot.interval,
+        sampled,
+    });
+    let model = Arc::new(model);
     let locations = snapshot
         .observations
         .iter()

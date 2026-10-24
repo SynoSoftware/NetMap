@@ -4,13 +4,13 @@
 
 use super::viewport::wrap;
 use crate::{
-    connections::{Observation, ObservationId, Rates},
+    connections::{Bytes, Observation, ObservationId, Rates, Window},
     geography::{Area, Point, World},
     geolocation::Location,
 };
 use std::{
     collections::{HashMap, HashSet},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use windows_numerics::Vector2;
 
@@ -74,6 +74,7 @@ pub struct Group {
     pub sending: usize,
     pub unknown: usize,
     pub rates: Option<Rates>,
+    pub bytes: Bytes,
     pub partial: bool,
     pub introduced: Duration,
     pub regions: Vec<Region>,
@@ -92,6 +93,7 @@ impl Group {
             sending: 0,
             unknown: 0,
             rates: None,
+            bytes: Bytes::default(),
             partial: false,
             introduced: Duration::ZERO,
             regions: Vec::new(),
@@ -101,6 +103,8 @@ impl Group {
 
     fn add(&mut self, observation: &Observation, location: &Location) {
         self.observations.push(observation.id);
+        self.bytes.received += observation.bytes.received;
+        self.bytes.sent += observation.bytes.sent;
         self.estimated |= location.point.is_none();
         self.introduced = self.introduced.max(observation.introduced);
         match observation.rates {
@@ -164,6 +168,14 @@ pub struct Model {
     pub groups: Vec<Group>,
     pub destinations: Vec<Destination>,
     pub unlocated: usize,
+    pub traffic: Option<TrafficSample>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrafficSample {
+    pub source: u64,
+    pub window: Window,
+    pub sampled: Instant,
 }
 
 impl Model {
@@ -289,36 +301,37 @@ impl Model {
     pub fn describe(&self, destination: &Destination) -> String {
         let group = &self.groups[destination.group];
         let rates = group.rates.map_or_else(
-            || "Traffic unavailable".to_string(),
+            || "Receive: Unavailable\nSend: Unavailable".to_string(),
             |rates| {
                 let partial = if group.partial {
-                    " · Partial traffic"
+                    "\nMeasurement: Partial traffic"
                 } else {
                     ""
                 };
                 format!(
-                    "↓ {:.0} B/s · ↑ {:.0} B/s{partial}",
-                    rates.received, rates.sent
+                    "Receive: {}\nSend: {}{partial}",
+                    crate::units::rate(rates.received),
+                    crate::units::rate(rates.sent)
                 )
             },
         );
         let precision = destination.area.as_ref().map_or_else(
             || {
                 if group.estimated {
-                    "Country estimate".to_string()
+                    "Approximate country location".to_string()
                 } else {
-                    "Approximate location".to_string()
+                    "Approximate city location".to_string()
                 }
             },
             |area| {
                 format!(
-                    "Estimated near {area} · {:.0}% of grouped traffic",
+                    "Country estimate near {area}\nShare: {:.0}% of grouped traffic",
                     destination.share * 100.0
                 )
             },
         );
         format!(
-            "{} · {} observations · {} active · {rates} · {precision}",
+            "{}\nConnections: {} • Active: {}\n{rates}\nAccuracy: {precision}",
             group.name(),
             group.observations.len(),
             group.active

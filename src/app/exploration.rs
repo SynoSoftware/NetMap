@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     net::{IpAddr, SocketAddr, SocketAddrV6},
     sync::Arc,
 };
@@ -45,15 +45,78 @@ const COLUMNS: [(&str, i32); 14] = [
     ("Process sent", 125),
 ];
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Identity {
+    Connection(ObservationId),
+    Program(Program),
+}
+
+impl Identity {
+    fn connection(&self) -> Option<ObservationId> {
+        match self {
+            Self::Connection(id) => Some(*id),
+            Self::Program(_) => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum Program {
+    Executable(Arc<[u16]>),
+    Process(ProcessId),
+    Unidentified,
+}
+
+impl PartialEq for Program {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Program {}
+
+impl PartialOrd for Program {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Program {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Executable(left), Self::Executable(right)) => {
+                // SAFETY: Bounded local UTF-16 paths; no file access or locale rules.
+                match unsafe {
+                    windows::Win32::Globalization::CompareStringOrdinal(left, right, true)
+                } {
+                    windows::Win32::Globalization::CSTR_LESS_THAN => Ordering::Less,
+                    windows::Win32::Globalization::CSTR_GREATER_THAN => Ordering::Greater,
+                    _ => Ordering::Equal,
+                }
+            }
+            (Self::Process(left), Self::Process(right)) => {
+                (left.pid, left.generation).cmp(&(right.pid, right.generation))
+            }
+            (Self::Unidentified, Self::Unidentified) => Ordering::Equal,
+            (Self::Executable(_), _) | (Self::Process(_), Self::Unidentified) => Ordering::Less,
+            _ => Ordering::Greater,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct Row {
-    id: ObservationId,
+    id: Identity,
     cells: [Box<[u16]>; COLUMNS.len()],
     place: Option<Place>,
     process: Option<Target>,
     software: Option<Arc<(String, Box<str>)>>,
     tip: Box<[u16]>,
     rates: Option<Rates>,
+    owner: Option<ProcessId>,
+    total_bytes: Bytes,
+    process_bytes: Bytes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,7 +137,14 @@ impl Default for Sort {
 #[derive(Debug)]
 struct Order {
     indices: Arc<[usize]>,
-    positions: Arc<[(ObservationId, usize)]>,
+    positions: Arc<[(Identity, usize)]>,
+}
+
+#[derive(Debug)]
+struct Programs {
+    rows: Vec<Row>,
+    orders: [Order; 2],
+    connections: BTreeMap<Program, [Order; 2]>,
 }
 
 /// Prepared on the existing scene worker from the same snapshot and model.
@@ -84,7 +154,9 @@ pub(crate) struct Rows {
     rows: Vec<Row>,
     places: HashMap<Place, Arc<[usize]>>,
     software: HashMap<Place, Vec<(String, Box<str>)>>,
-    orders: HashMap<Option<Place>, [Order; 2]>,
+    orders: [Order; 2],
+    programs: HashMap<Place, Programs>,
+    coverage: Coverage,
     located: bool,
 }
 
@@ -103,11 +175,11 @@ impl Rows {
         let Some(previous) = previous else {
             return pending;
         };
-        let positions: HashMap<_, _> = pending
+        let positions: BTreeMap<_, _> = pending
             .rows
             .iter()
             .enumerate()
-            .map(|(index, row)| (row.id, index))
+            .map(|(index, row)| (row.id.clone(), index))
             .collect();
         for (place, indices) in &previous.places {
             let mut surviving: Vec<_> = indices
@@ -120,10 +192,10 @@ impl Rows {
             }
         }
         for row in &mut pending.rows {
-            row.place = previous.place(row.id);
+            row.place = row.id.connection().and_then(|id| previous.place(id));
         }
         pending.prepare_software();
-        pending.prepare_orders();
+        pending.prepare_programs();
         pending
     }
 
@@ -196,52 +268,70 @@ impl Rows {
                 };
                 let received = observation.rates.map_or_else(
                     || "Unavailable".to_string(),
-                    |rates| format!("{}{:.0} B/s", if snapshot.coverage == Coverage::Complete { "" } else { "≥" }, rates.received),
+                    |rates| format!("{}{}", if snapshot.coverage == Coverage::Complete { "" } else { "≥" }, crate::units::rate(rates.received)),
                 );
                 let sent = observation.rates.map_or_else(
                     || "Unavailable".to_string(),
-                    |rates| format!("{}{:.0} B/s", if snapshot.coverage == Coverage::Complete { "" } else { "≥" }, rates.sent),
+                    |rates| format!("{}{}", if snapshot.coverage == Coverage::Complete { "" } else { "≥" }, crate::units::rate(rates.sent)),
                 );
-                let totals = |bytes: Bytes| {
+                let totals = |bytes: Bytes, format: fn(u64) -> String| {
                     if snapshot.coverage == Coverage::Complete || bytes.active() {
-                        [format!("{} B", bytes.received), format!("{} B", bytes.sent)]
+                        [format(bytes.received), format(bytes.sent)]
                     } else {
                         ["Unavailable".to_string(), "Unavailable".to_string()]
                     }
                 };
-                let [connection_received, connection_sent] = totals(observation.total_bytes);
+                let [connection_received, connection_sent] = totals(observation.total_bytes, crate::units::bytes);
                 let process = observation.tuple.process;
                 let [process_received, process_sent] = if process.is_some_and(|process| process.pid != 0) {
-                    totals(observation.process_bytes)
+                    totals(observation.process_bytes, crate::units::bytes)
                 } else { ["Unavailable".to_string(), "Unavailable".to_string()] };
                 let metadata = process.and_then(|process| processes.get(&process));
                 let owner = if process.is_none() {
-                    "Captured endpoint traffic; the owning process and connection lifetime are unproven."
+                    "Owner: Not reported\nAttribution: Endpoint traffic only\nConnection lifetime: Unproven"
                 } else if process.is_some_and(|process| process.pid == 0) {
-                    "Windows reported no owning PID for this entry. The original executable cannot be identified from the TCP table alone."
+                    "Owner: Not reported by Windows\nExecutable: Original identity unavailable"
                 } else if metadata.and_then(|metadata| metadata.name.as_ref()).is_none() {
-                    "The process name is unavailable; the collected facts do not establish why."
+                    "Owner: Name unavailable\nReason: Not established by the collected facts"
                 } else { "" };
                 let detail = match observation.life {
-                    Life::Tcp(state) => format!("TCP state: {}", tcp_state(state)),
-                    Life::EndedTcp => "TCP connection ended".to_string(),
+                    Life::Tcp(state) => format!("Protocol: TCP\nState: {}", tcp_state(state)),
+                    Life::EndedTcp => "Protocol: TCP\nState: Closed".to_string(),
                     Life::Udp { last_seen } | Life::ExpiredUdp { last_seen } => format!(
-                        "UDP {}flow; last observed at {:?} in capture (age {:?} at sample)",
-                        if matches!(observation.life, Life::ExpiredUdp { .. }) { "expired " } else { "observed " },
-                        last_seen, snapshot.interval.end.saturating_sub(last_seen)),
-                    Life::ObservedTraffic { protocol, last_seen } => format!("{protocol:?} endpoint activity; last observed at {last_seen:?} in capture (age {:?} at sample); no TCP lifetime is established", snapshot.interval.end.saturating_sub(last_seen)),
+                        "Protocol: UDP\nState: {}\nLast seen: {:.0} s ago",
+                        if matches!(observation.life, Life::ExpiredUdp { .. }) { "Expired" } else { "Observed" },
+                        snapshot.interval.end.saturating_sub(last_seen).as_secs_f64()),
+                    Life::ObservedTraffic { protocol, last_seen } => format!("Protocol: {protocol:?}\nState: Observed activity\nLast seen: {:.0} s ago", snapshot.interval.end.saturating_sub(last_seen).as_secs_f64()),
                 };
-                let tip = format!("{detail}\nPID: {}. {owner}\nFirst displayed at {:.3} s in capture. Sample: {:.3}–{:.3} s.\nCountry: {country}; City: {city}.\nByte totals contain observed traffic during this capture only; process totals include retired connections. Rates and totals may be lower bounds when coverage is partial. Unattributed endpoint traffic never establishes a process or TCP lifetime.", process.map_or_else(|| "not reported".to_string(), |process| process.pid.to_string()), observation.introduced.as_secs_f64(), snapshot.interval.begin.as_secs_f64(), snapshot.interval.end.as_secs_f64());
+                let [exact_received, exact_sent] = totals(observation.total_bytes, crate::units::exact);
+                let mut tip = format!(
+                    "{detail}\nPID: {}\nLocal: {}\nRemote: {}\nCountry: {country}\nCity: {city}\nReceive: {received}\nSend: {sent}\nConnection received: {}\nConnection sent: {}",
+                    process.map_or_else(|| "not reported".to_string(), |process| process.pid.to_string()),
+                    endpoint(observation.tuple.local), endpoint(observation.tuple.remote),
+                    exact_received, exact_sent,
+                );
+                if process.is_some_and(|process| process.pid != 0) {
+                    let [received, sent] = totals(observation.process_bytes, crate::units::exact);
+                    tip.push_str(&format!("\nProcess received: {received}\nProcess sent: {sent}"));
+                }
+                if !owner.is_empty() { tip.push_str(&format!("\n{owner}")); }
+                tip.push_str(&format!("\nFirst observed: {:.3} s\nSample: {:.3}–{:.3} s\nTotals: observed during this capture\nProcess totals: include retired connections", observation.introduced.as_secs_f64(), snapshot.interval.begin.as_secs_f64(), snapshot.interval.end.as_secs_f64()));
+                if snapshot.coverage != Coverage::Complete {
+                    tip.push_str("\nCoverage: partial; rates and totals are lower bounds");
+                }
                 let tip = if let Some(path) = metadata.and_then(|process| process.path.as_deref()) {
                     format!("Executable: {path}\n{tip}")
                 } else { tip };
                 Row {
-                    id: observation.id,
+                    id: Identity::Connection(observation.id),
                     place,
                     software: process.and_then(|process| software.get(&process).cloned()),
                     process: process.filter(|process| process.pid != 0).and_then(|process| metadata.and_then(|metadata| metadata.created).map(|created| Target { process, created })),
                     tip: tip.encode_utf16().collect(),
                     rates: observation.rates,
+                    owner: process.filter(|process| process.pid != 0),
+                    total_bytes: observation.total_bytes,
+                    process_bytes: observation.process_bytes,
                     cells: [
                         metadata
                             .and_then(|metadata| metadata.name.as_deref())
@@ -265,13 +355,13 @@ impl Rows {
                 }
             })
             .collect();
-        rows.sort_unstable_by_key(|row| row.id);
+        rows.sort_unstable_by(|left, right| left.id.cmp(&right.id));
         let mut places = HashMap::new();
         if let Some(model) = model {
             let positions: HashMap<_, _> = rows
                 .iter()
                 .enumerate()
-                .map(|(index, row)| (row.id, index))
+                .filter_map(|(index, row)| row.id.connection().map(|id| (id, index)))
                 .collect();
             for group in &model.groups {
                 let mut indices: Vec<_> = group
@@ -284,35 +374,39 @@ impl Rows {
                 places.insert(group.place.clone(), Arc::from(indices));
             }
         }
+        let orders = orders(&rows, &(0..rows.len()).collect::<Vec<_>>());
         let mut prepared = Self {
             rows,
             places,
             software: HashMap::new(),
-            orders: HashMap::new(),
+            orders,
+            programs: HashMap::new(),
+            coverage: snapshot.coverage,
             located: model.is_some(),
         };
         prepared.prepare_software();
-        prepared.prepare_orders();
+        prepared.prepare_programs();
         prepared
     }
 
     pub(crate) fn place(&self, id: ObservationId) -> Option<Place> {
         self.rows
-            .binary_search_by_key(&id, |row| row.id)
+            .binary_search_by(|row| row.id.cmp(&Identity::Connection(id)))
             .ok()
             .and_then(|index| self.rows[index].place.clone())
     }
 
     pub(crate) fn process(&self, id: ObservationId) -> Option<Target> {
         self.rows
-            .binary_search_by_key(&id, |row| row.id)
+            .binary_search_by(|row| row.id.cmp(&Identity::Connection(id)))
             .ok()
             .and_then(|index| self.rows[index].process)
     }
 
+    #[cfg(test)]
     pub(crate) fn path(&self, id: ObservationId) -> Option<&str> {
         self.rows
-            .binary_search_by_key(&id, |row| row.id)
+            .binary_search_by(|row| row.id.cmp(&Identity::Connection(id)))
             .ok()
             .and_then(|index| self.rows[index].software.as_ref())
             .map(|software| software.1.as_ref())
@@ -343,46 +437,118 @@ impl Rows {
             .collect();
     }
 
-    fn prepare_orders(&mut self) {
-        self.orders = std::iter::once((None, (0..self.rows.len()).collect::<Vec<_>>()))
-            .chain(
-                self.places
-                    .iter()
-                    .map(|(place, indices)| (Some(place.clone()), indices.to_vec())),
-            )
-            .map(|(place, indices)| {
-                let orders = std::array::from_fn(|direction| {
-                    let mut indices = indices.clone();
-                    indices.sort_unstable_by(|&left, &right| {
-                        let rate = |index: usize| {
-                            self.rows[index].rates.map(|rates| {
-                                if direction == 0 {
-                                    rates.received
-                                } else {
-                                    rates.sent
-                                }
-                            })
-                        };
-                        rate(left)
-                            .partial_cmp(&rate(right))
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                            .then_with(|| self.rows[right].id.cmp(&self.rows[left].id))
-                    });
-                    let mut positions: Vec<_> = indices
-                        .iter()
-                        .enumerate()
-                        .map(|(position, &index)| (self.rows[index].id, position))
-                        .collect();
-                    positions.sort_unstable_by_key(|&(id, _)| id);
-                    Order {
-                        indices: indices.into(),
-                        positions: positions.into(),
+    fn prepare_programs(&mut self) {
+        self.programs = self.places.iter().map(|(place, indices)| {
+            let mut members: BTreeMap<Program, Vec<usize>> = BTreeMap::new();
+            for &index in indices.iter() {
+                let row = &self.rows[index];
+                let key = row.software.as_ref().map_or_else(
+                    || row.owner.map_or(Program::Unidentified, Program::Process),
+                    |software| Program::Executable(software.1.encode_utf16().collect::<Vec<_>>().into()),
+                );
+                members.entry(key).or_default().push(index);
+            }
+            let mut summaries = Vec::with_capacity(members.len());
+            let mut connections = BTreeMap::new();
+            for (program, indices) in members {
+                let first = &self.rows[indices[0]];
+                let mut owners = HashMap::new();
+                let mut total = Bytes::default();
+                let mut rates = None;
+                let mut missing_rates = false;
+                for &index in &indices {
+                    let row = &self.rows[index];
+                    missing_rates |= row.rates.is_none();
+                    total.received += row.total_bytes.received;
+                    total.sent += row.total_bytes.sent;
+                    if let Some(owner) = row.owner {
+                        owners.entry(owner).or_insert(row.process_bytes);
                     }
+                    if let Some(measured) = row.rates {
+                        let combined = rates.get_or_insert(Rates { received: 0.0, sent: 0.0 });
+                        combined.received += measured.received;
+                        combined.sent += measured.sent;
+                    }
+                }
+                let process_bytes = owners.values().fold(Bytes::default(), |mut total, bytes| {
+                    total.received += bytes.received;
+                    total.sent += bytes.sent;
+                    total
                 });
-                (place, orders)
-            })
-            .collect();
+                let byte_text = |bytes: Bytes, value: u64, format: fn(u64) -> String| {
+                    if self.coverage == Coverage::Complete || bytes.active() {
+                        format(value)
+                    } else { "Unavailable".into() }
+                };
+                let rate_text = |value: Option<f64>| value.map_or_else(
+                    || "Unavailable".into(),
+                    |value| format!("{}{}", if self.coverage == Coverage::Complete && !missing_rates { "" } else { "≥" }, crate::units::rate(value)),
+                );
+                let count = indices.len();
+                let pid = if owners.len() == 1 { owners.keys().next().unwrap().pid.to_string() }
+                    else if owners.is_empty() { "—".into() }
+                    else { format!("{} instances", owners.len()) };
+                let process = if owners.len() == 1 { first.process } else { None };
+                let common = |column: usize| {
+                    if indices.iter().all(|&index| self.rows[index].cells[column] == first.cells[column]) {
+                        String::from_utf16_lossy(&first.cells[column])
+                    } else { "Multiple".into() }
+                };
+                let name = if matches!(program, Program::Unidentified) { "Unidentified owners".into() }
+                    else { String::from_utf16_lossy(&first.cells[0]) };
+                let process_received = if owners.is_empty() { "Unavailable".into() } else { byte_text(process_bytes, process_bytes.received, crate::units::bytes) };
+                let process_sent = if owners.is_empty() { "Unavailable".into() } else { byte_text(process_bytes, process_bytes.sent, crate::units::bytes) };
+                let mut tip = format!("Application: {name}\nPID: {pid}\nConnections at this place: {count}\nCombined received: {}\nCombined sent: {}\nProcess received: {}\nProcess sent: {}\nTotals: Current capture\nProcess scope: All destinations\nIncludes: Retired connections\nCounting: Each process once\nEndpoints and process actions: Show connections", byte_text(total, total.received, crate::units::exact), byte_text(total, total.sent, crate::units::exact), if owners.is_empty() { "Unavailable".into() } else { byte_text(process_bytes, process_bytes.received, crate::units::exact) }, if owners.is_empty() { "Unavailable".into() } else { byte_text(process_bytes, process_bytes.sent, crate::units::exact) });
+                if let Some(software) = &first.software { tip.insert_str(0, &format!("Executable: {}\n", software.1)); }
+                if missing_rates { tip.push_str("\nRates: Partial; some member measurements unavailable"); }
+                if self.coverage != Coverage::Complete { tip.push_str("\nCoverage: partial; measured rates and totals are lower bounds."); }
+                summaries.push(Row {
+                    id: Identity::Program(program.clone()), place: Some(place.clone()),
+                    process, software: first.software.clone(), tip: tip.encode_utf16().collect(),
+                    rates, owner: None, total_bytes: total, process_bytes,
+                    cells: [name, pid, common(2), "—".into(), format!("{count} connections"),
+                        "Summary".into(), common(6), common(7),
+                        rate_text(rates.map(|rates| rates.received)), rate_text(rates.map(|rates| rates.sent)),
+                        byte_text(total, total.received, crate::units::bytes), byte_text(total, total.sent, crate::units::bytes), process_received, process_sent]
+                        .map(|text| text.encode_utf16().collect::<Vec<_>>().into_boxed_slice()),
+                });
+                connections.insert(program, orders(&self.rows, &indices));
+            }
+            let orders = orders(&summaries, &(0..summaries.len()).collect::<Vec<_>>());
+            (place.clone(), Programs { rows: summaries, orders, connections })
+        }).collect();
     }
+}
+
+fn orders(rows: &[Row], indices: &[usize]) -> [Order; 2] {
+    std::array::from_fn(|direction| {
+        let mut indices = indices.to_vec();
+        indices.sort_unstable_by(|&left, &right| {
+            let rate = |index: usize| {
+                rows[index].rates.map(|rates| {
+                    if direction == 0 {
+                        rates.received
+                    } else {
+                        rates.sent
+                    }
+                })
+            };
+            rate(left)
+                .partial_cmp(&rate(right))
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| rows[right].id.cmp(&rows[left].id))
+        });
+        let mut positions: Vec<_> = indices
+            .iter()
+            .enumerate()
+            .map(|(position, &index)| (rows[index].id.clone(), position))
+            .collect();
+        positions.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        Order {
+            indices: indices.into(),
+            positions: positions.into(),
+        }
+    })
 }
 
 fn endpoint(endpoint: Endpoint) -> String {
@@ -412,6 +578,7 @@ struct View {
     rows: Arc<Rows>,
     place: Option<Place>,
     sort: Sort,
+    program: Option<Program>,
 }
 
 impl View {
@@ -420,6 +587,7 @@ impl View {
             rows,
             place: place.cloned(),
             sort: Sort::default(),
+            program: None,
         }
     }
 
@@ -435,14 +603,22 @@ impl View {
             index
         };
         let index = *order.indices.get(index)?;
-        self.rows.rows.get(index)
+        if self.place.is_some() && self.program.is_none() {
+            self.rows
+                .programs
+                .get(self.place.as_ref()?)?
+                .rows
+                .get(index)
+        } else {
+            self.rows.rows.get(index)
+        }
     }
 
-    fn position(&self, id: ObservationId) -> Option<usize> {
+    fn position(&self, id: &Identity) -> Option<usize> {
         let order = self.order()?;
         let index = order
             .positions
-            .binary_search_by_key(&id, |&(id, _)| id)
+            .binary_search_by(|(key, _)| key.cmp(id))
             .ok()?;
         let position = order.positions[index].1;
         Some(if self.sort.descending {
@@ -453,26 +629,35 @@ impl View {
     }
 
     fn order(&self) -> Option<&Order> {
-        self.rows
-            .orders
-            .get(&self.place)
-            .map(|orders| &orders[self.sort.column - 8])
+        if let Some(place) = &self.place {
+            let programs = self.rows.programs.get(place)?;
+            let orders = self
+                .program
+                .as_ref()
+                .map_or(Some(&programs.orders), |program| {
+                    programs.connections.get(program)
+                })?;
+            return Some(&orders[self.sort.column - 8]);
+        }
+        Some(&self.rows.orders[self.sort.column - 8])
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Event {
-    Selected(Option<ObservationId>),
+    Selected(Option<Place>),
     Inspect(ObservationId),
     ProcessAction(Action, Target),
     Exclude(Box<str>),
     Clear,
+    Connections(Program),
+    Programs,
 }
 
 pub(crate) struct Exploration {
     window: HWND,
     view: RefCell<Option<View>>,
-    selected: Cell<Option<ObservationId>>,
+    selected: RefCell<Option<Identity>>,
     updating: Cell<bool>,
     dpi: Cell<u32>,
     sort: Cell<Sort>,
@@ -537,11 +722,20 @@ impl Exploration {
                 Some(WPARAM(order.len())),
                 Some(LPARAM(order.as_ptr() as isize)),
             );
+            let tooltip = HWND(SendMessageW(window, LVM_GETTOOLTIPS, None, None).0 as *mut _);
+            if !tooltip.is_invalid() {
+                SendMessageW(
+                    tooltip,
+                    TTM_SETMAXTIPWIDTH,
+                    None,
+                    Some(LPARAM(480 * dpi as isize / 96)),
+                );
+            }
         }
         Ok(Self {
             window,
             view: RefCell::new(None),
-            selected: Cell::new(None),
+            selected: RefCell::new(None),
             updating: Cell::new(false),
             dpi: Cell::new(dpi),
             sort: Cell::new(Sort::default()),
@@ -553,12 +747,29 @@ impl Exploration {
     }
 
     pub(crate) fn selected(&self) -> Option<ObservationId> {
-        self.selected.get()
+        self.selected
+            .borrow()
+            .as_ref()
+            .and_then(Identity::connection)
+    }
+
+    pub(crate) fn has_selection(&self) -> bool {
+        self.selected.borrow().is_some()
+    }
+
+    pub(crate) fn selected_place(&self) -> Option<Place> {
+        let selected = self.selected.borrow();
+        let view = self.view.borrow();
+        let view = view.as_ref()?;
+        view.row(view.position(selected.as_ref()?)?)?.place.clone()
     }
 
     #[cfg(test)]
     pub(crate) fn position(&self, id: ObservationId) -> Option<usize> {
-        self.view.borrow().as_ref()?.position(id)
+        self.view
+            .borrow()
+            .as_ref()?
+            .position(&Identity::Connection(id))
     }
 
     pub(crate) fn font(&self, font: HFONT) {
@@ -589,7 +800,7 @@ impl Exploration {
 
     pub(crate) fn clear_selection(&self) {
         let selected = self.selected.take();
-        let index = selected.and_then(|id| self.view.borrow().as_ref()?.position(id));
+        let index = selected.and_then(|id| self.view.borrow().as_ref()?.position(&id));
         if let Some(index) = index {
             self.updating.set(true);
             // SAFETY: Explicit clear changes this UI-thread control's selection.
@@ -628,19 +839,70 @@ impl Exploration {
         }) {
             return (self.selected(), None);
         }
+        let program = self
+            .view
+            .borrow()
+            .as_ref()
+            .filter(|view| view.place.as_ref() == place)
+            .and_then(|view| view.program.clone());
         let mut next = View::new(rows, place);
+        next.program = program;
         next.sort = self.sort.get();
-        let selected = self.selected.get();
-        let next_index = selected.and_then(|id| next.position(id));
-        let old_index = selected.and_then(|id| self.view.borrow().as_ref()?.position(id));
+        self.set_view(next)
+    }
+
+    fn set_view(&self, next: View) -> (Option<ObservationId>, Option<Arc<Rows>>) {
+        let summary = next.place.is_some() && next.program.is_none();
+        let selected = self.selected.borrow().clone();
+        let next_index = selected.as_ref().and_then(|id| next.position(id));
+        let old_index = selected
+            .as_ref()
+            .and_then(|id| self.view.borrow().as_ref()?.position(id));
         let count = next.len();
         self.updating.set(true);
         // Swap before native calls: notifications can synchronously request cells.
         let replaced = self.view.replace(Some(next));
-        self.selected.set(next_index.and(selected));
+        self.selected.replace(next_index.and(selected));
         // SAFETY: Only this UI thread mutates the control. All borrows end before
         // calls which can synchronously deliver notifications to the parent.
         unsafe {
+            if replaced
+                .as_ref()
+                .is_none_or(|view| (view.place.is_some() && view.program.is_none()) != summary)
+            {
+                for (index, label) in if summary {
+                    [
+                        (1, "PID / instances"),
+                        (4, "Connections"),
+                        (10, "Connections received"),
+                        (11, "Connections sent"),
+                        (12, "Program received"),
+                        (13, "Program sent"),
+                    ]
+                } else {
+                    [
+                        (1, "PID"),
+                        (4, "Remote endpoint"),
+                        (10, "Connection received"),
+                        (11, "Connection sent"),
+                        (12, "Process received"),
+                        (13, "Process sent"),
+                    ]
+                } {
+                    let text = HSTRING::from(label);
+                    let column = LVCOLUMNW {
+                        mask: LVCF_TEXT,
+                        pszText: PWSTR(text.as_ptr() as *mut _),
+                        ..Default::default()
+                    };
+                    SendMessageW(
+                        self.window,
+                        LVM_SETCOLUMNW,
+                        Some(WPARAM(index)),
+                        Some(LPARAM(&column as *const _ as isize)),
+                    );
+                }
+            }
             if let Some(index) = old_index {
                 self.item_state(index, false);
             }
@@ -659,9 +921,41 @@ impl Exploration {
         (self.selected(), replaced.map(|view| view.rows))
     }
 
+    pub(crate) fn show_connections(&self, program: Option<Program>) -> Option<Arc<Rows>> {
+        let (rows, place) = {
+            let view = self.view.borrow();
+            let view = view.as_ref()?;
+            (Arc::clone(&view.rows), view.place.clone()?)
+        };
+        let mut next = View::new(rows, Some(&place));
+        next.program = program;
+        next.sort = self.sort.get();
+        self.set_view(next).1
+    }
+
+    pub(crate) fn showing_connections(&self) -> bool {
+        self.view
+            .borrow()
+            .as_ref()
+            .is_some_and(|view| view.program.is_some())
+    }
+
+    fn activate(&self, id: Identity) -> Option<Event> {
+        match id {
+            Identity::Connection(id) => Some(Event::Inspect(id)),
+            Identity::Program(_) => {
+                let view = self.view.borrow();
+                let view = view.as_ref()?;
+                view.row(view.position(&id)?)?
+                    .process
+                    .map(|target| Event::ProcessAction(Action::Explore, target))
+            }
+        }
+    }
+
     /// Drain plain row ownership before the native host and control disappear.
     pub(crate) fn take_rows(&self) -> Option<Arc<Rows>> {
-        self.selected.set(None);
+        self.selected.take();
         self.view.take().map(|view| view.rows)
     }
 
@@ -686,15 +980,18 @@ impl Exploration {
         }
     }
 
-    fn process_menu(&self, id: ObservationId, keyboard: bool) -> Option<Event> {
-        let target = self.view.borrow().as_ref()?.rows.process(id);
-        let path = self
-            .view
-            .borrow()
-            .as_ref()?
-            .rows
-            .path(id)
-            .map(Box::<str>::from);
+    fn process_menu(&self, id: Identity, keyboard: bool) -> Option<Event> {
+        let (target, path, drilled) = {
+            let view = self.view.borrow();
+            let view = view.as_ref()?;
+            let row = view.row(view.position(&id)?)?;
+            (
+                row.process,
+                row.software.as_ref().map(|software| software.1.clone()),
+                view.program.is_some(),
+            )
+        };
+        let summary = matches!(id, Identity::Program(_));
         // SAFETY: Native popup is UI-thread-owned and destroyed after tracking;
         // row/model borrows end before the menu's nested message loop starts.
         unsafe {
@@ -724,6 +1021,24 @@ impl Exploration {
                         4,
                         w!("Exclude software"),
                     )
+                })
+                .and_then(|()| {
+                    if summary {
+                        AppendMenuW(menu, MF_SEPARATOR, 0, w!(""))?;
+                        AppendMenuW(menu, MF_STRING, 5, w!("Show connections"))?;
+                        if target.is_none() {
+                            AppendMenuW(
+                                menu,
+                                MF_STRING | MF_GRAYED,
+                                0,
+                                w!("Choose an identified process in Show connections"),
+                            )?;
+                        }
+                    } else if drilled {
+                        AppendMenuW(menu, MF_SEPARATOR, 0, w!(""))?;
+                        AppendMenuW(menu, MF_STRING, 6, w!("Back to programs"))?;
+                    }
+                    Ok(())
                 });
             if appended.is_err() {
                 let _ = DestroyMenu(menu);
@@ -739,7 +1054,7 @@ impl Exploration {
                     .view
                     .borrow()
                     .as_ref()
-                    .and_then(|view| view.position(id));
+                    .and_then(|view| view.position(&id));
                 if let Some(index) = index {
                     let mut bounds = RECT::default();
                     if SendMessageW(
@@ -773,6 +1088,15 @@ impl Exploration {
             let _ = DestroyMenu(menu);
             if command == 4 {
                 return path.map(Event::Exclude);
+            }
+            if command == 5 {
+                return match id {
+                    Identity::Program(program) => Some(Event::Connections(program)),
+                    _ => None,
+                };
+            }
+            if command == 6 {
+                return Some(Event::Programs);
             }
             let action = match command {
                 1 => Action::Explore,
@@ -868,7 +1192,11 @@ impl Exploration {
                         "Locations updating…"
                     }
                     Some(view) if view.place.is_some() => {
-                        "No retained observations at this place. Use All connections to clear the filter."
+                        if view.program.is_some() {
+                            "No retained connections for this program at this place. Use Back to programs or All connections."
+                        } else {
+                            "No retained observations at this place. Use All connections to clear the filter."
+                        }
                     }
                     _ => "No observed connections.",
                 };
@@ -897,11 +1225,16 @@ impl Exploration {
                         self.view
                             .borrow()
                             .as_ref()
-                            .and_then(|view| view.row(index as usize).map(|row| row.id))
+                            .and_then(|view| view.row(index as usize).map(|row| row.id.clone()))
                     })
                     .flatten();
-                let changed = self.selected.replace(selected) != selected;
-                Some((LRESULT(0), changed.then_some(Event::Selected(selected))))
+                let changed = self.selected.replace(selected.clone()) != selected;
+                let place = selected.and_then(|id| {
+                    let view = self.view.borrow();
+                    let view = view.as_ref()?;
+                    view.row(view.position(&id)?)?.place.clone()
+                });
+                Some((LRESULT(0), changed.then_some(Event::Selected(place))))
             }
             NM_DBLCLK => {
                 // SAFETY: A list-view double click supplies NMITEMACTIVATE.
@@ -910,9 +1243,9 @@ impl Exploration {
                     self.view
                         .borrow()
                         .as_ref()
-                        .and_then(|view| view.row(index).map(|row| row.id))
+                        .and_then(|view| view.row(index).map(|row| row.id.clone()))
                 });
-                Some((LRESULT(0), id.map(Event::Inspect)))
+                Some((LRESULT(0), id.and_then(|id| self.activate(id))))
             }
             NM_RCLICK => {
                 // SAFETY: A list-view right click supplies NMITEMACTIVATE.
@@ -921,7 +1254,7 @@ impl Exploration {
                     self.view
                         .borrow()
                         .as_ref()
-                        .and_then(|view| view.row(index).map(|row| row.id))
+                        .and_then(|view| view.row(index).map(|row| row.id.clone()))
                 });
                 Some((LRESULT(0), id.and_then(|id| self.process_menu(id, false))))
             }
@@ -930,17 +1263,14 @@ impl Exploration {
                 let key = unsafe {
                     std::ptr::addr_of!((*header.cast::<NMLVKEYDOWN>()).wVKey).read_unaligned()
                 };
+                let selected = self.selected.borrow().clone();
                 let event = match key {
-                    0x0d => self.selected.get().map(Event::Inspect),
-                    0x5d => self
-                        .selected
-                        .get()
-                        .and_then(|id| self.process_menu(id, true)),
+                    0x0d => selected.and_then(|id| self.activate(id)),
+                    0x5d => selected.and_then(|id| self.process_menu(id, true)),
                     // SAFETY: Read-only keyboard state on the UI input thread.
-                    0x79 if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 => self
-                        .selected
-                        .get()
-                        .and_then(|id| self.process_menu(id, true)),
+                    0x79 if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 => {
+                        selected.and_then(|id| self.process_menu(id, true))
+                    }
                     0x1b => Some(Event::Clear),
                     _ => None,
                 };
@@ -1011,6 +1341,202 @@ mod tests {
         }
     }
 
+    fn at_place(facts: &Snapshot, processes: &HashMap<ProcessId, Process>) -> (Arc<Rows>, Place) {
+        let location = Location {
+            code: "US".into(),
+            country: "United States".into(),
+            city: None,
+            point: Some(Point {
+                longitude: 10.0,
+                latitude: 20.0,
+            }),
+        };
+        let world = World {
+            sections: Box::new([]),
+            countries: Box::new([]),
+        };
+        let model = Model::arrange(
+            &world,
+            facts.observations.iter().map(|observation| Located {
+                observation,
+                location: Some(&location),
+            }),
+            true,
+            0.0,
+            1.0,
+        );
+        let place = model.groups[0].place.clone();
+        (
+            Arc::new(Rows::prepare(facts, Some(&model), processes, None)),
+            place,
+        )
+    }
+
+    #[test]
+    fn program_totals_combine_connections_and_count_each_process_once() {
+        let mut observations = vec![
+            observation(1, Life::EndedTcp),
+            observation(2, Life::EndedTcp),
+            observation(3, Life::EndedTcp),
+        ];
+        observations[2].tuple.process.as_mut().unwrap().pid = 18;
+        for (index, observation) in observations.iter_mut().enumerate() {
+            observation.total_bytes = Bytes {
+                received: (index as u64 + 1) * 10,
+                sent: 2,
+            };
+            observation.process_bytes = Bytes {
+                received: if index == 2 { 700 } else { 500 },
+                sent: 100,
+            };
+            observation.rates = Some(Rates {
+                received: index as f64 + 1.0,
+                sent: 2.0,
+            });
+        }
+        let processes = HashMap::from([
+            (
+                observations[0].tuple.process.unwrap(),
+                Process {
+                    name: Some("browser.exe".into()),
+                    path: Some(r"C:\Apps\browser.exe".into()),
+                    created: Some(100),
+                },
+            ),
+            (
+                observations[2].tuple.process.unwrap(),
+                Process {
+                    name: Some("BROWSER.EXE".into()),
+                    path: Some(r"c:\apps\BROWSER.EXE".into()),
+                    created: Some(200),
+                },
+            ),
+        ]);
+        let (rows, place) = at_place(&snapshot(observations), &processes);
+        let mut view = View::new(rows, Some(&place));
+        assert_eq!(view.len(), 1);
+        let summary = view.row(0).unwrap();
+        assert_eq!(
+            summary.total_bytes,
+            Bytes {
+                received: 60,
+                sent: 6
+            }
+        );
+        assert_eq!(
+            summary.process_bytes,
+            Bytes {
+                received: 1200,
+                sent: 200
+            }
+        );
+        assert_eq!(
+            summary.rates,
+            Some(Rates {
+                received: 6.0,
+                sent: 6.0
+            })
+        );
+        assert!(summary.process.is_none());
+        let Identity::Program(program) = &summary.id else {
+            panic!("summary requires program identity");
+        };
+        view.program = Some(program.clone());
+        assert_eq!(view.len(), 3);
+        assert!(view.row(0).unwrap().id.connection().is_some());
+    }
+
+    #[test]
+    fn missing_member_measurements_keep_known_program_rates_as_lower_bounds() {
+        let mut observations = vec![
+            observation(1, Life::EndedTcp),
+            observation(2, Life::EndedTcp),
+        ];
+        let measured = Rates {
+            received: 1024.0 * 1024.0,
+            sent: 2048.0,
+        };
+        observations[0].rates = Some(measured);
+        let (rows, place) = at_place(&snapshot(observations), &HashMap::new());
+        let view = View::new(rows, Some(&place));
+        assert_eq!(view.len(), 1);
+        let summary = view.row(0).unwrap();
+        assert_eq!(summary.rates, Some(measured));
+        assert!(String::from_utf16_lossy(&summary.cells[8]).starts_with('≥'));
+        assert!(String::from_utf16_lossy(&summary.cells[9]).starts_with('≥'));
+    }
+
+    #[test]
+    fn program_identity_survives_socket_retirement_without_merging_other_paths_or_unknown_owners() {
+        let mut observations = vec![
+            observation(1, Life::EndedTcp),
+            observation(2, Life::EndedTcp),
+            observation(3, Life::EndedTcp),
+            observation(4, Life::EndedTcp),
+            observation(5, Life::EndedTcp),
+        ];
+        observations[1].tuple.process.as_mut().unwrap().pid = 18;
+        observations[2].tuple.process.as_mut().unwrap().generation += 1;
+        observations[3].tuple.process = None;
+        observations[4].tuple.process = None;
+        let processes = HashMap::from([
+            (
+                observations[0].tuple.process.unwrap(),
+                Process {
+                    name: Some("browser.exe".into()),
+                    path: Some(r"C:\Apps\browser.exe".into()),
+                    created: Some(100),
+                },
+            ),
+            (
+                observations[1].tuple.process.unwrap(),
+                Process {
+                    name: Some("browser.exe".into()),
+                    path: Some(r"D:\Apps\browser.exe".into()),
+                    created: Some(200),
+                },
+            ),
+        ]);
+        let (rows, place) = at_place(&snapshot(observations.clone()), &processes);
+        let view = View::new(rows, Some(&place));
+        assert_eq!(view.len(), 4);
+        let identity = Identity::Program(Program::Executable(
+            r"c:\APPS\BROWSER.EXE"
+                .encode_utf16()
+                .collect::<Vec<_>>()
+                .into(),
+        ));
+        let summary = view.row(view.position(&identity).unwrap()).unwrap();
+        assert_eq!(
+            summary.process.unwrap().process,
+            observations[0].tuple.process.unwrap()
+        );
+        let unknown = Identity::Program(Program::Unidentified);
+        let unknown = view.row(view.position(&unknown).unwrap()).unwrap();
+        assert!(unknown.process.is_none());
+        assert!(unknown.software.is_none());
+        observations[0].id = ObservationId(9);
+        let (rows, place) = at_place(&snapshot(observations), &processes);
+        let next = View::new(rows, Some(&place));
+        assert!(next.position(&identity).is_some());
+        assert!(
+            next.position(&Identity::Connection(ObservationId(1)))
+                .is_none()
+        );
+        let fallback = Identity::Program(Program::Process(ProcessId {
+            pid: 17,
+            generation: 3,
+        }));
+        assert!(next.position(&fallback).is_some());
+        assert!(
+            next.position(&Identity::Program(Program::Process(ProcessId {
+                pid: 17,
+                generation: 4
+            })))
+            .is_none()
+        );
+    }
+
     #[test]
     fn numeric_rate_orders_preserve_exact_observation_positions_in_both_directions() {
         let mut observations = vec![
@@ -1033,18 +1559,39 @@ mod tests {
             None,
         ));
         let mut view = View::new(rows, None);
-        assert_eq!(view.row(0).unwrap().id, ObservationId(2));
-        assert_eq!(view.row(2).unwrap().id, ObservationId(3));
-        assert_eq!(view.position(ObservationId(1)), Some(1));
+        assert_eq!(
+            view.row(0).unwrap().id,
+            Identity::Connection(ObservationId(2))
+        );
+        assert_eq!(
+            view.row(2).unwrap().id,
+            Identity::Connection(ObservationId(3))
+        );
+        assert_eq!(
+            view.position(&Identity::Connection(ObservationId(1))),
+            Some(1)
+        );
         view.sort = Sort {
             column: 9,
             descending: true,
         };
-        assert_eq!(view.row(0).unwrap().id, ObservationId(1));
-        assert_eq!(view.position(ObservationId(2)), Some(1));
+        assert_eq!(
+            view.row(0).unwrap().id,
+            Identity::Connection(ObservationId(1))
+        );
+        assert_eq!(
+            view.position(&Identity::Connection(ObservationId(2))),
+            Some(1)
+        );
         view.sort.descending = false;
-        assert_eq!(view.position(ObservationId(2)), Some(1));
-        assert_eq!(view.row(0).unwrap().id, ObservationId(3));
+        assert_eq!(
+            view.position(&Identity::Connection(ObservationId(2))),
+            Some(1)
+        );
+        assert_eq!(
+            view.row(0).unwrap().id,
+            Identity::Connection(ObservationId(3))
+        );
     }
 
     #[test]
@@ -1194,10 +1741,13 @@ mod tests {
         ));
         let view = View::new(rows, None);
         assert_eq!(
-            view.row(view.position(ObservationId(3)).unwrap())
-                .unwrap()
-                .id,
-            ObservationId(3)
+            view.row(
+                view.position(&Identity::Connection(ObservationId(3)))
+                    .unwrap()
+            )
+            .unwrap()
+            .id,
+            Identity::Connection(ObservationId(3))
         );
         let next = View::new(
             Arc::new(Rows::prepare(
@@ -1208,8 +1758,11 @@ mod tests {
             )),
             None,
         );
-        assert_eq!(next.position(ObservationId(3)), None);
-        assert_eq!(next.row(0).unwrap().id, ObservationId(4));
+        assert_eq!(next.position(&Identity::Connection(ObservationId(3))), None);
+        assert_eq!(
+            next.row(0).unwrap().id,
+            Identity::Connection(ObservationId(4))
+        );
     }
 
     #[test]
@@ -1254,9 +1807,16 @@ mod tests {
         );
         let rows = Arc::new(Rows::prepare(&facts, Some(&model), &HashMap::new(), None));
         assert_eq!(View::new(Arc::clone(&rows), None).len(), 2);
-        let filtered = View::new(Arc::clone(&rows), Some(&model.groups[0].place));
+        let mut filtered = View::new(Arc::clone(&rows), Some(&model.groups[0].place));
+        filtered.program = Some(Program::Process(ProcessId {
+            pid: 17,
+            generation: 2,
+        }));
         assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered.row(0).unwrap().id, ObservationId(1));
+        assert_eq!(
+            filtered.row(0).unwrap().id,
+            Identity::Connection(ObservationId(1))
+        );
         assert!(rows.place(ObservationId(2)).is_none());
         let pending = View::new(
             Arc::new(Rows::prepare(&facts, None, &HashMap::new(), None)),
@@ -1276,10 +1836,20 @@ mod tests {
             &HashMap::new(),
             Some(&rows),
         ));
-        let filtered = View::new(Arc::clone(&pending), Some(&model.groups[0].place));
+        let mut filtered = View::new(Arc::clone(&pending), Some(&model.groups[0].place));
+        filtered.program = Some(Program::Process(ProcessId {
+            pid: 17,
+            generation: 2,
+        }));
         assert_eq!(filtered.len(), 1);
-        assert_eq!(filtered.position(ObservationId(1)), Some(0));
-        assert_eq!(filtered.position(ObservationId(3)), None);
+        assert_eq!(
+            filtered.position(&Identity::Connection(ObservationId(1))),
+            Some(0)
+        );
+        assert_eq!(
+            filtered.position(&Identity::Connection(ObservationId(3))),
+            None
+        );
         assert_eq!(
             pending.place(ObservationId(1)),
             Some(model.groups[0].place.clone())
@@ -1295,7 +1865,10 @@ mod tests {
             Some(&rows),
         ));
         let filtered = View::new(Arc::clone(&pending), Some(&model.groups[0].place));
-        assert_eq!(filtered.position(ObservationId(1)), None);
+        assert_eq!(
+            filtered.position(&Identity::Connection(ObservationId(1))),
+            None
+        );
         assert_eq!(filtered.len(), 0);
         assert_eq!(View::new(pending, None).len(), 1);
     }

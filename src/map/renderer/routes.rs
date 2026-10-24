@@ -6,6 +6,7 @@ use super::{
     Budget,
     device::{Device, Stroke},
     strength,
+    traffic::Traffic,
 };
 use crate::map::{
     Appearance, Inspection,
@@ -37,6 +38,7 @@ pub(super) struct Routes {
     ink: ID2D1SolidColorBrush,
     dots: Option<Dots>,
     mask: Option<(f32, ID2D1RadialGradientBrush)>,
+    traffic: Traffic,
 }
 
 struct Route {
@@ -162,6 +164,7 @@ impl Routes {
             ink,
             dots: None,
             mask: None,
+            traffic: Traffic::default(),
         };
         value.update(model, origin, meridian);
         Ok(value)
@@ -266,6 +269,7 @@ impl Routes {
         if self.model.destinations.is_empty() {
             return Ok(());
         }
+        let progress = self.progress();
         if let Some(origin) = self.origin {
             // Selection feedback gets the shared allowance before ordinary
             // route and outline rebuilds, including its sharp stroke/brush.
@@ -291,13 +295,14 @@ impl Routes {
                         self.glow = None;
                     }
                     if selected {
+                        let strength = route.start + (route.strength - route.start) * progress;
                         let paint = route.paint.as_mut().unwrap();
                         if (-1..=1).any(|turn| paint.visible(view, turn)) {
                             Paint::realize(
                                 device,
                                 &paint.guide.path,
                                 &mut paint.line,
-                                2.0,
+                                step(1.0 + 5.0 * strength, 4.0).max(2.0),
                                 view.axis_scale(),
                                 budget,
                             )?;
@@ -325,7 +330,6 @@ impl Routes {
             self.glow = None;
             return Ok(());
         }
-        let progress = self.progress();
         let strengths: Vec<_> = self
             .routes
             .iter()
@@ -469,8 +473,8 @@ impl Routes {
                 continue;
             };
             // A pending rebuild can still draw an older, wider realization.
-            // The new/fallback two-DIP core and moving pulse must also fit.
-            let mut margin = Vector2::one() * 1.8_f32.max(1.0 + tolerance);
+            // The current core and moving dots must also fit.
+            let mut margin = Vector2::one() * (3.0 + tolerance);
             if let Some((width, stroke)) = &paint.line {
                 let retained = view.axis_scale() / stroke.scale * (width / 2.0 + tolerance);
                 margin.X = margin.X.max(retained.X);
@@ -533,6 +537,12 @@ impl Routes {
             return Ok(Timing { next: None });
         }
         let progress = self.progress();
+        // Use the map's accepted capture clock for both connection highlights
+        // and byte-dot lifetime, including a resumed or delayed presentation.
+        let sampled = self.model.traffic.map_or_else(Instant::now, |sample| {
+            sample.sampled + now.saturating_sub(sample.window.end)
+        });
+        self.traffic.accept(&self.model, sampled, highlight.fade);
         let mut next = None;
         let mut frame = false;
         let static_marks = self.appearance.static_marks();
@@ -624,9 +634,16 @@ impl Routes {
                             let active = group
                                 .rates
                                 .is_some_and(|rates| rates.received + rates.sent > 0.0);
-                            let visible = establishment.max(if active { 1.0 } else { 0.0 });
+                            let traffic = self.traffic.contains(&route.key);
+                            let visible =
+                                establishment.max(if active || traffic { 1.0 } else { 0.0 });
                             if visible == 0.0 {
                                 continue;
+                            }
+                            if static_marks
+                                && let Some(delay) = self.traffic.remaining(&route.key, sampled)
+                            {
+                                next = Some(next.map_or(delay, |old: Duration| old.min(delay)));
                             }
                             if let Some(deadline) =
                                 highlight.deadline(group.introduced, now, static_marks)
@@ -640,11 +657,8 @@ impl Routes {
                             frame |= progress < 1.0 && route.start != route.strength;
                             let marked = inspection.pointed.as_ref() == Some(&route.key)
                                 || inspection.selected.as_ref() == Some(&group.place);
-                            let width = if marked {
-                                2.0
-                            } else {
-                                step(1.0 + strength, 4.0)
-                            };
+                            let width =
+                                step(1.0 + 5.0 * strength, 4.0).max(if marked { 2.0 } else { 1.0 });
                             Paint::realize(
                                 device,
                                 &paint.guide.path,
@@ -675,20 +689,32 @@ impl Routes {
                                 brush.SetOpacity((0.18 + 0.82 * strength) * visible);
                                 paint.draw(device, view, turn, paint.line.as_ref(), width, brush);
                             }
-                            if let Some(rates) = group.rates.filter(|_| !static_marks) {
-                                for (present, sending, color) in [
-                                    (rates.sent > 0.0, true, palette.upload),
-                                    (rates.received > 0.0, false, palette.download),
-                                ] {
-                                    if !present {
+                            if !static_marks {
+                                frame |= traffic;
+                                for (sending, along) in self.traffic.positions(&route.key, sampled)
+                                {
+                                    let mut point = paint.sample(along);
+                                    // One geographic copy per earned dot, even
+                                    // when a guide crosses the longitude seam.
+                                    let copy = ((view.center.X - point.X) / 360.0).round_ties_even()
+                                        as i32;
+                                    if copy != turn {
                                         continue;
                                     }
-                                    frame = true;
-                                    let along = (now.as_secs_f64() * 0.5).fract() as f32;
-                                    let mut point =
-                                        paint.sample(if sending { along } else { 1.0 - along });
                                     point.X += 360.0 * turn as f32;
                                     point = view.to_screen(point);
+                                    if point.X < 0.0
+                                        || point.Y < 0.0
+                                        || point.X > view.size.X
+                                        || point.Y > view.size.Y
+                                    {
+                                        continue;
+                                    }
+                                    let color = if sending {
+                                        palette.upload
+                                    } else {
+                                        palette.download
+                                    };
                                     device.context.SetTransform(&Matrix3x2::identity());
                                     self.ink.SetColor(&color);
                                     device.context.FillEllipse(
@@ -745,7 +771,11 @@ impl Routes {
                 let active = group
                     .rates
                     .is_some_and(|rates| rates.received + rates.sent > 0.0);
-                let opacity = opacity.max(if active { 1.0 } else { 0.0 });
+                let opacity = opacity.max(if active || self.traffic.contains(&route.key) {
+                    1.0
+                } else {
+                    0.0
+                });
                 if opacity == 0.0 {
                     continue;
                 }
@@ -829,6 +859,7 @@ impl Routes {
         let visible = |index: usize| {
             let group = &self.model.groups[self.model.destinations[index].group];
             highlight.opacity(group.introduced, now, static_marks) > 0.0
+                || self.traffic.contains(&self.model.destinations[index].key)
                 || group
                     .rates
                     .is_some_and(|rates| rates.received + rates.sent > 0.0)

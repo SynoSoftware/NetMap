@@ -118,6 +118,10 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
     let window = Window::new(640, 360);
     let second = Window::new(960, 540);
     let mut renderer = Renderer::new(window.0).unwrap();
+    let presentations = std::rc::Rc::new(crate::map::Presentations::default());
+    renderer
+        .observe_presentations(presentations.clone())
+        .unwrap();
     let world = Arc::new(
         World::decode(
             &std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/world.bin")).unwrap(),
@@ -159,7 +163,14 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
             },
             life: Life::Tcp(TcpState::Established),
             introduced: Duration::from_secs(10),
-            bytes: Bytes::default(),
+            bytes: if index == 0 {
+                Bytes {
+                    received: 1_000_000,
+                    sent: 400_000,
+                }
+            } else {
+                Bytes::default()
+            },
             total_bytes: Bytes::default(),
             process_bytes: Bytes::default(),
             rates: Some(Rates {
@@ -170,7 +181,7 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         .collect();
     let mut viewport = Viewport::default();
     viewport.resize(640.0, 360.0);
-    let model = Arc::new(Model::arrange(
+    let mut model = Model::arrange(
         &world,
         observations
             .iter()
@@ -182,7 +193,16 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         true,
         0.0,
         viewport.scale,
-    ));
+    );
+    model.traffic = Some(crate::map::model::TrafficSample {
+        source: 1,
+        window: crate::connections::Window {
+            begin: Duration::from_secs(8),
+            end: Duration::from_secs(10),
+        },
+        sampled: Instant::now(),
+    });
+    let model = Arc::new(model);
     let mut prepared = Prepared {
         traffic: Arc::from(""),
         viewport,
@@ -213,7 +233,11 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
     prepared.appearance.animations = false;
     assert!(
         matches!(settled(&mut renderer, &prepared), Frame::After(delay) if delay == Duration::from_secs(3)),
-        "Reduced motion should use the removal deadline, without pulse/fade frames"
+        "Reduced motion should use the capture-clock removal deadline"
+    );
+    assert!(
+        presentations.pulses.borrow().is_empty(),
+        "Reduced motion must not submit moving traffic dots"
     );
     // Each flip buffer must contain the current appearance before readback.
     prepared.appearance.palette =

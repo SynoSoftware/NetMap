@@ -18,6 +18,7 @@ pub(super) struct SplitDrag {
 pub(super) struct Header {
     filter: HWND,
     pub(super) clear: HWND,
+    back: HWND,
 }
 
 impl Host {
@@ -58,7 +59,25 @@ impl Host {
                 Some(instance),
                 None,
             )?;
-            let _ = self.exploration_header.set(Header { filter, clear });
+            let back = CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                w!("Back to &programs"),
+                WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS,
+                0,
+                0,
+                1,
+                1,
+                Some(window),
+                Some(HMENU(ids::IDM_BACK_PROGRAMS as usize as *mut _)),
+                Some(instance),
+                None,
+            )?;
+            let _ = self.exploration_header.set(Header {
+                filter,
+                clear,
+                back,
+            });
         }
         Ok(())
     }
@@ -67,7 +86,7 @@ impl Host {
         if let Some(header) = self.exploration_header.get() {
             // SAFETY: Host switches these controls before releasing the old font.
             unsafe {
-                for window in [header.filter, header.clear] {
+                for window in [header.filter, header.clear, header.back] {
                     SendMessageW(
                         window,
                         WM_SETFONT,
@@ -160,12 +179,14 @@ impl Host {
         if let Some(header) = self.exploration_header.get() {
             controls::visible(header.filter, visible);
             controls::visible(header.clear, visible);
+            controls::visible(header.back, visible && table.showing_connections());
         }
         if visible {
             // SAFETY: Layout queries only the Host's live UI-thread window.
             let dpi = unsafe { GetDpiForWindow(self.window.get()) }.max(96) as i32;
             let px = |value: i32| value * dpi / 96;
-            let header_bottom = (rect.top + px(36)).min(rect.bottom);
+            let stacked = table.showing_connections() && rect.right - rect.left < px(440);
+            let header_bottom = (rect.top + px(if stacked { 68 } else { 36 })).min(rect.bottom);
             let mut rectangles = vec![(
                 table.window(),
                 RECT {
@@ -174,23 +195,63 @@ impl Host {
                 },
             )];
             if let Some(header) = self.exploration_header.get() {
+                controls::set_text(
+                    header.back,
+                    if stacked {
+                        "&Back"
+                    } else {
+                        "Back to &programs"
+                    },
+                );
                 let clear_left = (rect.right - px(132)).max(rect.left);
+                let back_left = if stacked {
+                    rect.left + px(4)
+                } else if table.showing_connections() {
+                    (clear_left - px(148)).max(rect.left)
+                } else {
+                    clear_left
+                };
                 rectangles.push((
                     header.filter,
                     RECT {
                         left: rect.left + px(8),
                         top: rect.top + px(4),
-                        right: (clear_left - px(8)).max(rect.left + px(8)),
-                        bottom: header_bottom - px(4),
+                        right: if stacked {
+                            rect.right - px(8)
+                        } else {
+                            (back_left - px(8)).max(rect.left + px(8))
+                        },
+                        bottom: if stacked {
+                            rect.top + px(32)
+                        } else {
+                            header_bottom - px(4)
+                        },
                     },
                 ));
                 rectangles.push((
                     header.clear,
                     RECT {
                         left: clear_left,
-                        top: rect.top + px(4),
+                        top: rect.top + px(if stacked { 36 } else { 4 }),
                         right: rect.right - px(4),
                         bottom: header_bottom - px(4),
+                    },
+                ));
+                rectangles.push((
+                    header.back,
+                    RECT {
+                        left: back_left,
+                        top: rect.top + px(if stacked { 36 } else { 4 }),
+                        right: if stacked {
+                            (back_left + px(92)).min(clear_left - px(4)).max(back_left)
+                        } else {
+                            (clear_left - px(4)).max(back_left)
+                        },
+                        bottom: if stacked {
+                            rect.top + px(64)
+                        } else {
+                            header_bottom - px(4)
+                        },
                     },
                 ));
             }
@@ -206,8 +267,16 @@ impl Host {
             && let Some(table) = self.exploration.get()
         {
             table.clear_selection();
+            if let Some(retired) = table.show_connections(None) {
+                self.app.retire_rows(retired);
+            }
         }
         if self.app.take_exploration_request() {
+            if let Some(table) = self.exploration.get()
+                && let Some(retired) = table.show_connections(None)
+            {
+                self.app.retire_rows(retired);
+            }
             self.view.set(View::Both);
             if let Err(error) = self.layout(true) {
                 self.fail(error);
@@ -215,17 +284,37 @@ impl Host {
             }
         }
         if let (Some(table), Some(rows)) = (self.exploration.get(), self.app.exploration_rows()) {
-            let (selected, retired) =
-                table.set_rows(rows.clone(), self.app.exploration_filter().as_ref());
+            let (_, retired) = table.set_rows(rows.clone(), self.app.exploration_filter().as_ref());
             if let Some(retired) = retired {
                 self.app.retire_rows(retired);
             }
-            if let Some(id) = selected {
-                self.app.reconcile_row_place(rows.place(id));
+            if table.has_selection() {
+                self.app.reconcile_row_place(table.selected_place());
             }
         }
         if let Some(header) = self.exploration_header.get() {
-            let filter = self.app.exploration_filter_description();
+            controls::visible(
+                header.back,
+                self.view.get() != View::Map
+                    && self
+                        .exploration
+                        .get()
+                        .is_some_and(|table| table.showing_connections()),
+            );
+            let filter = self.app.exploration_filter_description().map(|filter| {
+                format!(
+                    "{filter} · {}",
+                    if self
+                        .exploration
+                        .get()
+                        .is_some_and(|table| table.showing_connections())
+                    {
+                        "Connections"
+                    } else {
+                        "Programs"
+                    }
+                )
+            });
             controls::set_text(
                 header.filter,
                 &filter.unwrap_or_else(|| "All connections".into()),
@@ -237,12 +326,16 @@ impl Host {
                     || self
                         .exploration
                         .get()
-                        .is_some_and(|table| table.selected().is_some()),
+                        .is_some_and(|table| table.has_selection()),
             );
         }
     }
 
     pub(super) fn exploration_command(&self, id: u16) -> bool {
+        if id == ids::IDM_BACK_PROGRAMS {
+            self.show_program_connections(None);
+            return true;
+        }
         let view = match id {
             ids::IDM_MAP_ONLY => Some(View::Map),
             ids::IDM_TABLE_ONLY => Some(View::Table),
@@ -312,7 +405,7 @@ impl Host {
             || self
                 .exploration
                 .get()
-                .is_some_and(|table| table.selected().is_some());
+                .is_some_and(|table| table.has_selection());
         let fullscreen = self.fullscreen.borrow().is_some();
         if selected {
             self.clear_exploration();
@@ -336,17 +429,30 @@ impl Host {
         // and notification code before reading a larger native payload.
         let (result, event) = unsafe { table.notify(lparam.0 as *mut _) }?;
         match event {
-            Some(Event::Selected(id)) => {
-                let place = id.and_then(|id| self.app.exploration_rows()?.place(id));
+            Some(Event::Selected(place)) => {
                 self.app.select_place(place);
             }
             Some(Event::Clear) => self.escape_exploration(),
             Some(Event::Inspect(id)) => self.app.inspect_process(id),
             Some(Event::ProcessAction(action, target)) => self.app.process_action(action, target),
             Some(Event::Exclude(path)) => self.app.exclude_software(&path),
+            Some(Event::Connections(program)) => self.show_program_connections(Some(program)),
+            Some(Event::Programs) => self.show_program_connections(None),
             None => {}
         }
         Some(result)
+    }
+
+    fn show_program_connections(&self, program: Option<crate::app::exploration::Program>) {
+        if let Some(table) = self.exploration.get()
+            && let Some(retired) = table.show_connections(program)
+        {
+            self.app.retire_rows(retired);
+        }
+        if let Err(error) = self.layout(false) {
+            self.fail(error);
+        }
+        self.refresh_exploration();
     }
 
     pub(super) fn update_exploration_menu(&self, menu: HMENU) {

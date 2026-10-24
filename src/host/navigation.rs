@@ -32,7 +32,7 @@ impl Host {
             self.navigate(command);
             return Ok(true);
         }
-        use crate::app::settings::{self, Detail, Page};
+        use crate::app::settings::Detail;
         let detail = match id {
             ids::IDM_COUNTRIES => Some(Detail::Countries),
             ids::IDM_CITIES => Some(Detail::Cities),
@@ -41,10 +41,6 @@ impl Host {
         if let Some(detail) = detail {
             self.app.choose_detail(detail);
             self.focus_map();
-            return Ok(true);
-        }
-        if id == ids::IDM_ORIGIN && !self.window.get().is_invalid() {
-            settings::show(&self.app, self.window.get(), Page::Location)?;
             return Ok(true);
         }
         Ok(false)
@@ -202,6 +198,7 @@ impl Host {
                 None,
             )?);
         }
+        self.show_navigation();
         Ok(())
     }
 
@@ -280,6 +277,10 @@ impl Host {
         let fullscreen = self.fullscreen.borrow().is_some();
         let maximize_visible = !self.on_desktop()
             && self.view.get() != super::exploration::View::Table
+            && self
+                .navigation_until
+                .get()
+                .is_some_and(|until| Instant::now() < until)
             && view.size.X >= 112.0
             && view.size.Y >= 64.0;
         // SAFETY: Readback avoids replacing an unchanged caption. When hiding
@@ -443,18 +444,10 @@ impl Host {
     }
 
     fn show_navigation(&self) {
-        if self.app.map.viewport().fitted() {
-            self.navigation_until.set(None);
-            // SAFETY: Fitting hides the HUD immediately and retires its wake.
-            unsafe {
-                let _ = KillTimer(Some(self.window.get()), NAVIGATION_TIMER);
-            }
-            return;
-        }
         self.navigation_until
             .set(Some(Instant::now() + std::time::Duration::from_secs(3)));
-        // SAFETY: A single native one-shot is renewed only for a zoom action;
-        // ordinary snapshots and paints never extend the HUD's lifetime.
+        // SAFETY: Zoom and the bottom control strip share one expiry. Ordinary
+        // snapshots and paints never extend the controls' lifetime.
         unsafe {
             SetTimer(Some(self.window.get()), NAVIGATION_TIMER, 3000, None);
         }
@@ -665,13 +658,6 @@ impl Host {
                     w!("&Countries"),
                 )?;
                 AppendMenuW(menu, MF_STRING, usize::from(ids::IDM_CITIES), w!("C&ities"))?;
-                AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-                AppendMenuW(
-                    menu,
-                    MF_STRING,
-                    usize::from(ids::IDM_ORIGIN),
-                    w!("Map &origin..."),
-                )?;
                 self.update_navigation_menu(menu);
                 if !software.is_empty() {
                     AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
@@ -791,9 +777,15 @@ impl Host {
         };
         input.map(|input| {
             let zoom = self.app.map.viewport().zoom;
-            let update = self.app.map.input(input);
-            if zoom != self.app.map.viewport().zoom {
+            let mut update = self.app.map.input(input);
+            let view = self.app.map.viewport();
+            let point = self.map_point(window, lparam, false);
+            let reveal = message == WM_MOUSEMOVE
+                && point.Y >= view.size.Y - 64.0
+                && (point.X - view.size.X / 2.0).abs() <= 140.0;
+            if zoom != view.zoom || reveal {
                 self.show_navigation();
+                update.changed = true;
             }
             if message == WM_MOUSEMOVE && !self.app.map.pressed() {
                 // SAFETY: Native leave tracking belongs to this live child.

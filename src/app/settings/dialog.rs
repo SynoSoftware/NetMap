@@ -1063,7 +1063,12 @@ impl Dialog<'_> {
                 ),
                 (
                     self.item(IDC_RESET_PAGE),
-                    rect(width - x(61), footer - y(22), x(54), y(14)),
+                    rect(
+                        width - x(61),
+                        footer - y(22),
+                        x(54),
+                        y(native::BUTTON_HEIGHT),
+                    ),
                 ),
                 (
                     self.item(IDC_RESET_ALL),
@@ -1071,20 +1076,20 @@ impl Dialog<'_> {
                         x(7),
                         footer - if reset_above { y(22) } else { 0 },
                         x(65),
-                        y(14),
+                        y(native::BUTTON_HEIGHT),
                     ),
                 ),
                 (
                     self.item(IDOK.0 as u16),
-                    rect(width - x(183), footer, x(54), y(14)),
+                    rect(width - x(183), footer, x(54), y(native::BUTTON_HEIGHT)),
                 ),
                 (
                     self.item(IDCANCEL.0 as u16),
-                    rect(width - x(122), footer, x(54), y(14)),
+                    rect(width - x(122), footer, x(54), y(native::BUTTON_HEIGHT)),
                 ),
                 (
                     self.item(IDC_APPLY),
-                    rect(width - x(61), footer, x(54), y(14)),
+                    rect(width - x(61), footer, x(54), y(native::BUTTON_HEIGHT)),
                 ),
                 (
                     self.item(IDC_SETTINGS_STATUS),

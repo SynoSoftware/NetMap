@@ -868,7 +868,7 @@ fn temporal(host: &Host) -> Result<()> {
         }),
         Some(Rates {
             received: 32768.0,
-            sent: 24576.0,
+            sent: 32768.0,
         }),
         Some(Rates {
             received: 0.0,
@@ -877,10 +877,19 @@ fn temporal(host: &Host) -> Result<()> {
         None,
     ]) {
         observation.rates = rates;
+        observation.bytes = rates.map_or(crate::connections::Bytes::default(), |rates| {
+            crate::connections::Bytes {
+                received: rates.received as u64,
+                sent: rates.sent as u64,
+            }
+        });
     }
     let (snapshot, model) = accept(host, observations.clone(), 200, &locations);
     evidence.scene("activity", &snapshot, &locations)?;
     settle(host)?;
+    // Measured bytes launch across the sample interval instead of creating an
+    // immediately visible, endlessly repeating pulse for every positive rate.
+    until(host, Instant::now() + Duration::from_millis(950))?;
     let first = presents.pulses.borrow().clone();
     require(
         !first.is_empty(),
@@ -969,6 +978,7 @@ fn temporal(host: &Host) -> Result<()> {
     )?;
     host.app.map.set_appearance(normal);
     for observation in &mut observations {
+        observation.bytes = crate::connections::Bytes::default();
         observation.rates = Some(Rates {
             received: 0.0,
             sent: 0.0,
