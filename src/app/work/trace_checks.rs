@@ -507,7 +507,9 @@ fn native_collector_preserves_short_processes_directional_bytes_and_rates() -> i
                 );
                 let mut traffic = HashMap::<u32, Bytes>::new();
                 for row in snapshot.observations.iter() {
-                    let bytes = traffic.entry(row.tuple.process.pid).or_default();
+                    let bytes = traffic
+                        .entry(row.tuple.process.map_or(0, |process| process.pid))
+                        .or_default();
                     bytes.received += row.bytes.received;
                     bytes.sent += row.bytes.sent;
                 }
@@ -520,8 +522,13 @@ fn native_collector_preserves_short_processes_directional_bytes_and_rates() -> i
                     let protocol = match row.life {
                         Life::Tcp(_) | Life::EndedTcp => Protocol::Tcp,
                         Life::Udp { .. } | Life::ExpiredUdp { .. } => Protocol::Udp,
+                        Life::ObservedTraffic { protocol, .. } => protocol,
                     };
-                    if row.tuple.process.pid == std::process::id() {
+                    if row
+                        .tuple
+                        .process
+                        .is_some_and(|process| process.pid == std::process::id())
+                    {
                         let key = (protocol, row.tuple.local, row.tuple.remote);
                         if expected.iter().any(|(expected, _)| *expected == key) {
                             let total = totals.entry(key).or_default();
@@ -538,7 +545,11 @@ fn native_collector_preserves_short_processes_directional_bytes_and_rates() -> i
                             }
                             measured |= row.bytes.active() && row.rates.is_some();
                         }
-                    } else if row.tuple.process.pid == child_pid {
+                    } else if row
+                        .tuple
+                        .process
+                        .is_some_and(|process| process.pid == child_pid)
+                    {
                         let total = child_bytes.entry(protocol).or_default();
                         total.received += row.bytes.received;
                         total.sent += row.bytes.sent;

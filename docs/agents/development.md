@@ -7,9 +7,10 @@ stage and shared validation before implementing or accepting that stage.
 The [software specification](../plans/rust-map.md) owns the target and acceptance
 criteria. [Architecture](architecture.md) owns structure and lifetimes;
 [porting](porting.md) owns the source reference and required map mechanisms.
-The build/installer scaffold and temporary native bootstrap are present. The map,
-collection and Settings steps below still describe required work, not evidence
-of completion. Use the [current build commands](../../README.md#build-and-check)
+The integrated map, collection, Settings and hosting implementations are present.
+The steps below define required results, not evidence of completion; consult the
+[current acceptance checkpoint](../plans/rust-map.md#current-acceptance-checkpoint-2026-10-24)
+before repeating earlier work. Use the [current build commands](../../README.md#build-and-check)
 and the existing scripts for checks and packages.
 
 ## Code, names and comments
@@ -82,6 +83,17 @@ and preserve concise current state for resumption. Formal review belongs at
 substantial deliverable boundaries, with a final review of the integrated result;
 subsequent reviews cover fixes and affected contracts. Continue authorized work
 until complete or a concrete blocker requires user input.
+
+For native acceptance, prepare the complete affected journey against a frozen
+artifact before requesting Windows elevation. Reuse that artifact for script-only
+fixes. Keep one owner for the elevated supervisor and its children, retain raw
+failure output, and batch compatible harness corrections before the next run.
+An interrupted interactive phase retains its incomplete result while independent
+checks continue when their prerequisites still hold; report their scopes separately.
+A failed harness is engineering work, not evidence of a product failure or a
+reason to ask the user to solve it. Continue independent implementation while
+attended checks wait. Keep measured target shortfalls open and pursue justified
+fixes; any acceptance decision follows the specification's stated criteria.
 
 1. **Trace first.** State assumptions and an observable completion condition.
    Identify the affected state, control, work and resource owners and follow
@@ -349,7 +361,7 @@ Clippy and the focused tests, then complete native visual/interaction checks.
 Report executable code size, bundled assets, optional MMDB data and any runtime
 dependencies separately. The existing map asset alone is about 5.38 MiB; an EXE
 embedding it cannot fit the earlier sub-3-MB estimates. A 4K BGRA surface alone
-is about 31.6 MiB before swap-chain/effect copies. Memory acceptance is measured
-against the reference baseline and the specification's resource criteria, not an
-invented language-based number. Use measured costs to refine the distribution
-budget without weakening the lower-memory objective.
+is about 31.6 MiB before swap-chain/effect copies. Assess memory using the
+specification's efficient, bounded-use criteria and retain the reference baseline
+for diagnosis. Use measured costs, ownership and lifetime evidence to guide
+optimization and distribution budgets; the reference is not a fixed ceiling.

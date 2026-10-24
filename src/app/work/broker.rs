@@ -31,8 +31,13 @@ pub(super) fn collect(
         bright: Duration::from_secs(defaults.bright_seconds),
         fade: Duration::from_secs(defaults.fade_seconds),
     };
+    let mut next_accumulate = Instant::now();
     while !retired.load(Ordering::Acquire) {
         collector.poll();
+        if Instant::now() >= next_accumulate {
+            collector.accumulate().map_err(|error| error.to_string())?;
+            next_accumulate = Instant::now() + Collector::ACCUMULATE_INTERVAL;
+        }
         if Instant::now() >= next {
             // All clients use this user's canonical committed preferences. The
             // pipe stays read-only; no viewer can mutate collection policy.
@@ -47,7 +52,7 @@ pub(super) fn collect(
             drop(previous);
             next = Instant::now() + Duration::from_secs(2);
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Collector::POLL_INTERVAL);
     }
     Ok(())
 }

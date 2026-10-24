@@ -74,6 +74,7 @@ pub struct Group {
     pub sending: usize,
     pub unknown: usize,
     pub rates: Option<Rates>,
+    pub partial: bool,
     pub introduced: Duration,
     pub regions: Vec<Region>,
     location: Location,
@@ -90,10 +91,8 @@ impl Group {
             receiving: 0,
             sending: 0,
             unknown: 0,
-            rates: Some(Rates {
-                received: 0.0,
-                sent: 0.0,
-            }),
+            rates: None,
+            partial: false,
             introduced: Duration::ZERO,
             regions: Vec::new(),
             location: location.clone(),
@@ -115,13 +114,16 @@ impl Group {
         {
             self.active += 1;
         }
-        self.rates = self
-            .rates
-            .zip(observation.rates)
-            .map(|(total, rates)| Rates {
-                received: total.received + rates.received,
-                sent: total.sent + rates.sent,
+        if let Some(rates) = observation.rates {
+            let total = self.rates.get_or_insert(Rates {
+                received: 0.0,
+                sent: 0.0,
             });
+            total.received += rates.received;
+            total.sent += rates.sent;
+        } else {
+            self.partial = true;
+        }
     }
 
     pub fn name(&self) -> String {
@@ -288,7 +290,17 @@ impl Model {
         let group = &self.groups[destination.group];
         let rates = group.rates.map_or_else(
             || "Traffic unavailable".to_string(),
-            |rates| format!("↓ {:.0} B/s · ↑ {:.0} B/s", rates.received, rates.sent),
+            |rates| {
+                let partial = if group.partial {
+                    " · Partial traffic"
+                } else {
+                    ""
+                };
+                format!(
+                    "↓ {:.0} B/s · ↑ {:.0} B/s{partial}",
+                    rates.received, rates.sent
+                )
+            },
         );
         let precision = destination.area.as_ref().map_or_else(
             || {
@@ -306,7 +318,7 @@ impl Model {
             },
         );
         format!(
-            "{} · {} connections · {} active · {rates} · {precision}",
+            "{} · {} observations · {} active · {rates} · {precision}",
             group.name(),
             group.observations.len(),
             group.active
@@ -388,7 +400,7 @@ mod tests {
     use crate::connections::{Bytes, Endpoint, Life, ProcessId, TcpState, Tuple};
 
     #[test]
-    fn marker_kinds_count_each_observation_once_including_unknown_activity() {
+    fn missing_measurements_preserve_known_group_rates_and_marker_counts() {
         let point = Point {
             latitude: 10.0,
             longitude: 20.0,
@@ -401,6 +413,7 @@ mod tests {
         };
         let mut group = Group::new(&location, point, true);
         for (index, rates) in [
+            None,
             Some(Rates {
                 received: 4.0,
                 sent: 1.0,
@@ -426,26 +439,40 @@ mod tests {
                 &Observation {
                     id: ObservationId(index as u64),
                     tuple: Tuple {
-                        process: ProcessId {
+                        process: (index != 0).then_some(ProcessId {
                             pid: 1,
                             generation: 1,
-                        },
+                        }),
                         local: Endpoint::new("127.0.0.1:1".parse().unwrap()),
                         remote: Endpoint::new("8.8.8.8:443".parse().unwrap()),
                     },
                     life: Life::Tcp(TcpState::Established),
                     introduced: Duration::ZERO,
                     bytes: Bytes::default(),
+                    total_bytes: Bytes::default(),
+                    process_bytes: Bytes::default(),
                     rates,
                 },
                 &location,
             );
+            if index == 0 {
+                assert!(group.rates.is_none());
+                assert!(group.partial);
+            }
         }
-        assert_eq!((group.receiving, group.sending, group.unknown), (1, 1, 3));
+        assert_eq!((group.receiving, group.sending, group.unknown), (1, 1, 4));
         assert_eq!(
             group.receiving + group.sending + group.unknown,
             group.observations.len()
         );
         assert_eq!(group.active, 3);
+        assert_eq!(
+            group.rates,
+            Some(Rates {
+                received: 7.0,
+                sent: 7.0,
+            })
+        );
+        assert!(group.partial);
     }
 }

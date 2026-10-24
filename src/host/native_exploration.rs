@@ -132,7 +132,7 @@ fn text(host: &Host, row: usize, column: usize) -> Result<String> {
     Ok(String::from_utf16_lossy(&buffer[..length]))
 }
 
-fn expect_rows(host: &Host, ids: &[u64], cities: bool) -> Result<()> {
+fn expect_rows(host: &Host, ids: &[u64]) -> Result<()> {
     // SAFETY: Numeric query of this UI thread's own virtual ListView.
     let count = unsafe { SendMessageW(table(host)?.window(), LVM_GETITEMCOUNT, None, None) }.0;
     require(
@@ -145,15 +145,15 @@ fn expect_rows(host: &Host, ids: &[u64], cities: bool) -> Result<()> {
             .iter()
             .find(|observation| observation.id == ObservationId(id))
             .ok_or_else(|| Error::new(E_FAIL, "Unknown declared fixture identity"))?;
-        let cells: Vec<_> = (0..9)
+        let cells: Vec<_> = (0..14)
             .map(|column| text(host, row, column))
             .collect::<Result<_>>()?;
         require(
-            cells[0] == format!("fixture-{}.exe", observation.tuple.process.pid),
+            cells[0] == format!("fixture-{}.exe", observation.tuple.process.unwrap().pid),
             "Ready process metadata changed",
         )?;
         require(
-            cells[1] == observation.tuple.process.pid.to_string() && cells[2] == "TCP",
+            cells[1] == observation.tuple.process.unwrap().pid.to_string() && cells[2] == "TCP",
             "Native PID/protocol disagrees with accepted observation",
         )?;
         require(
@@ -174,25 +174,28 @@ fn expect_rows(host: &Host, ids: &[u64], cities: bool) -> Result<()> {
         require(
             cells[5]
                 == if matches!(observation.life, Life::EndedTcp) {
-                    "Ended"
+                    "Closed"
                 } else {
-                    "Established"
+                    "Open"
                 },
             "Native lifetime text disagrees with accepted observation",
         )?;
         require(
-            cells[7] == "Unavailable" && cells[8] == "Unavailable",
+            cells[8] == "Unavailable" && cells[9] == "Unavailable",
             "Unknown traffic was presented as measured",
         )?;
-        let precision = match id {
+        let country = match id {
             13 => "loopback",
-            14 => "current dataset",
-            12 if cities => "Approximate coordinate",
-            _ => "Country estimate",
+            14 => "Unavailable",
+            _ => "United States",
         };
         require(
-            cells[6].contains(precision),
-            "Native row precision/unplottable reason is inaccurate",
+            cells[6].contains(country) && cells[7] == if id == 12 { "Los Angeles" } else { "—" },
+            "Native country/city facts or unplottable reason are inaccurate",
+        )?;
+        require(
+            cells[10..14].iter().all(|cell| cell == "Unavailable"),
+            "Native fixture byte totals disagree with accepted observations",
         )?;
         eprintln!("native-exploration row={row} observation={id} cells={cells:?}");
     }
@@ -328,13 +331,13 @@ fn guide_point(
     }
 }
 
-fn expect_filter(host: &Host, place: &Place, members: &[u64], cities: bool) -> Result<()> {
+fn expect_filter(host: &Host, place: &Place, members: &[u64]) -> Result<()> {
     require(
         host.app.exploration_filter().as_ref() == Some(place)
             && host.app.selected_place().as_ref() == Some(place),
         "Map click did not commit the authoritative place/filter",
     )?;
-    expect_rows(host, members, cities)
+    expect_rows(host, members)
 }
 
 fn journey(host: &Host) -> Result<()> {
@@ -348,7 +351,7 @@ fn journey(host: &Host) -> Result<()> {
     let snapshot = facts::facts(&host.app, facts::observations(), 100, 1, None);
     let model = facts::scene(&host.app, &snapshot, false);
     pump(host)?;
-    expect_rows(host, &[10, 11, 12, 13, 14], false)?;
+    expect_rows(host, &[10, 11, 12, 13, 14])?;
     settle(host, &model)?;
     let country = destination(&model, false, true)?;
     let place = model.groups[country.group].place.clone();
@@ -362,11 +365,11 @@ fn journey(host: &Host) -> Result<()> {
         "Country fixture membership changed",
     )?;
     click(host, host.app.map.viewport().screen(country.point))?;
-    expect_filter(host, &place, &members, false)?;
+    expect_filter(host, &place, &members)?;
     command(host, ids::IDM_ALL_CONNECTIONS)?;
     settle(host, &model)?;
     click(host, guide_point(host, &model, country)?)?;
-    expect_filter(host, &place, &members, false)?;
+    expect_filter(host, &place, &members)?;
     eprintln!(
         "native-exploration check=country-marker-and-guide place={place:?} members={members:?}"
     );
@@ -413,7 +416,7 @@ fn journey(host: &Host) -> Result<()> {
     let coordinate = destination(&model, true, false)?;
     let coordinate_place = model.groups[coordinate.group].place.clone();
     click(host, host.app.map.viewport().screen(coordinate.point))?;
-    expect_filter(host, &coordinate_place, &[12], true)?;
+    expect_filter(host, &coordinate_place, &[12])?;
     select(host, 0, 12)?;
     let view = host.app.map.viewport();
     // SAFETY: Queued key traverses the production navigation/dialog message path.
@@ -434,7 +437,7 @@ fn journey(host: &Host) -> Result<()> {
         host.app.map.viewport() == view,
         "Clearing exploration moved the viewport",
     )?;
-    expect_rows(host, &[10, 11, 12, 13, 14], true)?;
+    expect_rows(host, &[10, 11, 12, 13, 14])?;
     eprintln!("native-exploration check=pending-coordinate-filter-escape");
 
     select(host, 0, 10)?;
@@ -454,7 +457,7 @@ fn journey(host: &Host) -> Result<()> {
         host.app.selected_place().is_some(),
         "Retiring one row discarded a place still represented by B",
     )?;
-    expect_rows(host, &[11, 12, 13, 14], true)?;
+    expect_rows(host, &[11, 12, 13, 14])?;
     select(host, 0, 11)?;
     command(host, ids::IDM_MAP_ONLY)?;
     command(host, ids::IDM_MAP_TABLE)?;
@@ -468,7 +471,7 @@ fn journey(host: &Host) -> Result<()> {
 
     let mut reset = facts::observations();
     for observation in &mut reset {
-        observation.tuple.process.generation = 2;
+        observation.tuple.process.as_mut().unwrap().generation = 2;
         observation.introduced = Duration::from_secs(136);
     }
     let snapshot = facts::facts(&host.app, reset, 136, 2, None);
@@ -480,7 +483,7 @@ fn journey(host: &Host) -> Result<()> {
             && host.app.exploration_filter().is_none(),
         "Source reset inherited a reused observation ID's selection",
     )?;
-    expect_rows(host, &[10, 11, 12, 13, 14], true)?;
+    expect_rows(host, &[10, 11, 12, 13, 14])?;
     eprintln!("native-exploration check=source-reset-reused-ids-clear");
 
     select(host, 1, 11)?;

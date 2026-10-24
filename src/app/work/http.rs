@@ -324,6 +324,7 @@ pub fn download(
         if total.is_some_and(|size| size > maximum) {
             return Err(Error::TooLarge);
         }
+        progress(0, total);
         let mut received = 0u64;
         loop {
             if cancelled.load(Ordering::Acquire) {
@@ -414,7 +415,11 @@ mod tests {
             &mut output,
             16 * 1024 * 1024,
             &cancelled,
-            |_, _| cancelled.store(true, Ordering::Release),
+            |bytes, _| {
+                if bytes > 0 {
+                    cancelled.store(true, Ordering::Release);
+                }
+            },
         );
         assert!(matches!(result, Err(Error::Cancelled)));
         assert!(!output.is_empty() && output.len() <= BUFFER_SIZE);

@@ -701,7 +701,7 @@ impl Client {
                 snapshot: Arc::new(decoded.snapshot),
                 sampled,
                 limitation: decoded.limitation,
-                names: Arc::new(decoded.names),
+                processes: Arc::new(decoded.processes),
             },
         })
     }

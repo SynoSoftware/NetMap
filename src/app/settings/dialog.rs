@@ -20,6 +20,7 @@ use windows::{
 
 pub const REFRESH: u32 = WM_APP + 3;
 const SELECT_PAGE: u32 = WM_APP + 4;
+mod exclusions;
 mod layout;
 
 #[derive(Clone, Copy)]
@@ -128,8 +129,12 @@ fn captions(page: Page) -> &'static [(u16, &'static str)] {
             (IDC_SECTION, "display"),
             (IDC_DETAIL_LABEL, "detail"),
             (IDC_SPEEDS_LABEL, "speeds"),
+            (IDC_MAP_THEME_LABEL, "map_theme"),
             (IDC_NOTE, "appearance"),
             (IDC_LOCATION_SETTINGS, "location"),
+            (IDC_STATUS_SECTION, "status_bar"),
+            (IDC_SHOW_MEMORY, "show_memory"),
+            (IDC_SHOW_CPU, "show_cpu"),
         ],
         Page::Connections => &[
             (IDC_SECTION, "new_connections"),
@@ -137,6 +142,7 @@ fn captions(page: Page) -> &'static [(u16, &'static str)] {
             (IDC_FADE_LABEL, "fade"),
             (IDC_TRAFFIC, "traffic"),
             (IDC_NOTE, "activity"),
+            (IDC_SOFTWARE_FILTER, "filtered_software"),
         ],
         Page::Location => &[
             (IDC_SECTION, "map_origin"),
@@ -229,8 +235,6 @@ impl Dialog<'_> {
         self.update_fonts();
         native::fit_work_area(window, None);
         self.filter();
-        self.refresh();
-        self.layout();
         // SAFETY: Initial category selection exists before its focus effect.
         unsafe {
             let _ = SetFocus(Some(self.item(IDC_PAGES)));
@@ -297,7 +301,11 @@ impl Dialog<'_> {
             if page == Page::Map {
                 for (id, keys) in [
                     (IDC_DETAIL, &["countries", "cities"][..]),
-                    (IDC_SPEEDS, &["top_left", "bottom_left", "bottom_right"][..]),
+                    (
+                        IDC_SPEEDS,
+                        &["top_left", "top_right", "bottom_left", "bottom_right"][..],
+                    ),
+                    (IDC_MAP_THEME, &["system", "light", "dark"][..]),
                 ] {
                     for key in keys {
                         let caption = HSTRING::from(page.caption(key));
@@ -350,7 +358,6 @@ impl Dialog<'_> {
             }
         }
         self.fill_page(page);
-        self.highlight();
     }
 
     fn fill_page(&self, page: Page) {
@@ -373,8 +380,9 @@ impl Dialog<'_> {
                     );
                     let corner = match draft.speeds {
                         SpeedCorner::TopLeft => 0,
-                        SpeedCorner::BottomLeft => 1,
-                        SpeedCorner::BottomRight => 2,
+                        SpeedCorner::TopRight => 1,
+                        SpeedCorner::BottomLeft => 2,
+                        SpeedCorner::BottomRight => 3,
                     };
                     SendMessageW(
                         control::item(window, IDC_SPEEDS),
@@ -382,6 +390,28 @@ impl Dialog<'_> {
                         Some(WPARAM(corner)),
                         None,
                     );
+                    let theme = match draft.theme {
+                        Theme::System => 0,
+                        Theme::Light => 1,
+                        Theme::Dark => 2,
+                    };
+                    SendMessageW(
+                        control::item(window, IDC_MAP_THEME),
+                        CB_SETCURSEL,
+                        Some(WPARAM(theme)),
+                        None,
+                    );
+                    for (id, checked) in [
+                        (IDC_SHOW_MEMORY, draft.show_memory),
+                        (IDC_SHOW_CPU, draft.show_cpu),
+                    ] {
+                        SendMessageW(
+                            control::item(window, id),
+                            BM_SETCHECK,
+                            Some(WPARAM(usize::from(checked))),
+                            None,
+                        );
+                    }
                 }
                 Page::Connections => {
                     control::set_text(control::item(window, IDC_BRIGHT), &draft.bright);
@@ -495,11 +525,17 @@ impl Dialog<'_> {
                 shown.and_then(|page| pages.iter().position(|p| *p == page)),
             );
         }
+        self.highlight();
+        self.layout();
+        self.refresh();
         for page in Page::ALL {
             let window = self.page(page);
-            if !window.is_invalid() {
-                control::visible(window, Some(page) == shown);
+            if !window.is_invalid() && Some(page) != shown {
+                control::visible(window, false);
             }
+        }
+        if let Some(page) = shown {
+            control::visible(self.page(page), true);
         }
         control::visible(self.item(IDC_NO_MATCH), shown.is_none());
         control::visible(
@@ -507,9 +543,6 @@ impl Dialog<'_> {
             shown.is_some_and(|page| page != Page::ScreenSaver),
         );
         control::enable(self.item(IDC_CLEAR), !search.is_empty());
-        self.highlight();
-        self.layout();
-        self.refresh();
     }
 
     fn highlight(&self) {
@@ -524,7 +557,13 @@ impl Dialog<'_> {
             }
             native::font(control::item(window, IDC_HEADING), fonts.bold);
             for (id, key) in captions(page) {
-                let heading = [IDC_SECTION, IDC_TRAFFIC, IDC_LOCATION_DATA].contains(id);
+                let heading = [
+                    IDC_SECTION,
+                    IDC_TRAFFIC,
+                    IDC_LOCATION_DATA,
+                    IDC_STATUS_SECTION,
+                ]
+                .contains(id);
                 native::font(
                     control::item(window, *id),
                     if heading || caption_matches(page.caption(key), &search) {
@@ -573,10 +612,20 @@ impl Dialog<'_> {
                 IDC_SPEEDS => {
                     draft.speeds = match selection {
                         0 => SpeedCorner::TopLeft,
-                        1 => SpeedCorner::BottomLeft,
+                        1 => SpeedCorner::TopRight,
+                        2 => SpeedCorner::BottomLeft,
                         _ => SpeedCorner::BottomRight,
                     }
                 }
+                IDC_MAP_THEME => {
+                    draft.theme = match selection {
+                        1 => Theme::Light,
+                        2 => Theme::Dark,
+                        _ => Theme::System,
+                    }
+                }
+                IDC_SHOW_MEMORY => draft.show_memory = checked,
+                IDC_SHOW_CPU => draft.show_cpu = checked,
                 IDC_BRIGHT => draft.bright = text,
                 IDC_FADE => draft.fade = text,
                 IDC_LATITUDE => draft.latitude = text,
@@ -669,8 +718,20 @@ impl Dialog<'_> {
                 continue;
             }
             let ids: &[u16] = match page {
-                Page::Map => &[IDC_DETAIL, IDC_SPEEDS],
-                Page::Connections => &[IDC_BRIGHT, IDC_BRIGHT_SPIN, IDC_FADE, IDC_FADE_SPIN],
+                Page::Map => &[
+                    IDC_DETAIL,
+                    IDC_SPEEDS,
+                    IDC_MAP_THEME,
+                    IDC_SHOW_MEMORY,
+                    IDC_SHOW_CPU,
+                ],
+                Page::Connections => &[
+                    IDC_BRIGHT,
+                    IDC_BRIGHT_SPIN,
+                    IDC_FADE,
+                    IDC_FADE_SPIN,
+                    IDC_SOFTWARE_FILTER,
+                ],
                 Page::Location => &[IDC_AUTOMATIC, IDC_MANUAL, IDC_LATITUDE, IDC_LONGITUDE],
                 Page::Desktop => &[IDC_DESKTOP_ENABLED, IDC_MONITOR],
                 Page::ScreenSaver => &[],
@@ -796,12 +857,13 @@ impl Dialog<'_> {
                     Field::Latitude => IDC_LATITUDE,
                     Field::Longitude => IDC_LONGITUDE,
                     Field::Monitor => IDC_MONITOR,
+                    Field::Excluded => IDC_SOFTWARE_FILTER,
                 };
                 let editor = control::item(self.page(field.page()), id);
                 // Scrolling need not move focus. Reveal explicitly even if
                 // this same editor already owns focus and gets no new message.
                 control::reveal(self.page(field.page()), editor);
-                if matches!(field, Field::Detail | Field::Monitor) {
+                if matches!(field, Field::Detail | Field::Monitor | Field::Excluded) {
                     // SAFETY: Explicit validation focus on a live native combo.
                     unsafe {
                         let _ = SetFocus(Some(editor));
@@ -853,6 +915,29 @@ impl Dialog<'_> {
             IDC_INSTALL_SAVER => self.app.screen_saver_action(SaverAction::Install),
             IDC_SAVER_WINDOWS => self.app.screen_saver_action(SaverAction::WindowsSettings),
             IDC_PREVIEW_SAVER => self.app.screen_saver_action(SaverAction::Preview),
+            IDC_SOFTWARE_FILTER if self.can_edit() => {
+                let paths = self.model.borrow().draft.excluded.clone();
+                match exclusions::show(self.window.get(), paths) {
+                    Ok(paths) if self.can_edit() => {
+                        self.model.borrow_mut().draft.excluded = paths;
+                        self.model.borrow_mut().invalid = None;
+                        self.refresh();
+                    }
+                    Err(error) => {
+                        // SAFETY: No model borrow crosses this native modal
+                        // error presentation on the existing dialog thread.
+                        unsafe {
+                            MessageBoxW(
+                                Some(self.window.get()),
+                                &HSTRING::from(error.to_string()),
+                                &HSTRING::from("Could not open filtered software"),
+                                MB_OK | MB_ICONERROR,
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
             IDC_RESET_PAGE if self.can_edit() => {
                 if let Some(page) = self.shown.get() {
                     self.model.borrow_mut().draft.reset(page);
@@ -929,7 +1014,7 @@ impl Dialog<'_> {
             });
             let search_left = x(14) + search_label;
             let navigation = self.navigation_width.get().max(x(80));
-            let compact = width < x(280);
+            let compact = width < navigation + x(224);
             let reset_above = width < x(255);
             let page_left = if compact { x(7) } else { x(14) + navigation };
             let page_top = y(if compact { 82 } else { 28 });
@@ -1021,13 +1106,23 @@ impl Dialog<'_> {
                 }
             }
             control::place(window, &positions);
-            let parts = [x(135), -1];
-            SendMessageW(
+            let parts = [x(135).min(width / 2), -1];
+            let mut current = [0i32; 2];
+            let count = SendMessageW(
                 self.item(IDC_SETTINGS_STATUS),
-                SB_SETPARTS,
-                Some(WPARAM(parts.len())),
-                Some(LPARAM(parts.as_ptr() as isize)),
-            );
+                SB_GETPARTS,
+                Some(WPARAM(current.len())),
+                Some(LPARAM(current.as_mut_ptr() as isize)),
+            )
+            .0;
+            if count != parts.len() as isize || current != parts {
+                SendMessageW(
+                    self.item(IDC_SETTINGS_STATUS),
+                    SB_SETPARTS,
+                    Some(WPARAM(parts.len())),
+                    Some(LPARAM(parts.as_ptr() as isize)),
+                );
+            }
             let mut list_client = RECT::default();
             let _ = GetClientRect(self.item(IDC_PAGES), &mut list_client);
             let column = (list_client.right - 4).max(0);
@@ -1071,6 +1166,8 @@ unsafe extern "system" fn install_keys(window: HWND, context: LPARAM) -> BOOL {
     // SAFETY: Each control removes its subclass at NCDESTROY, before the
     // shell's stable feature pointer can leave the native modal loop.
     unsafe {
+        let style = GetWindowLongW(window, GWL_STYLE) as u32;
+        SetWindowLongW(window, GWL_STYLE, (style | WS_CLIPSIBLINGS.0) as i32);
         let _ = SetWindowSubclass(window, Some(keys_proc), 1, context.0 as usize);
     }
     BOOL(1)

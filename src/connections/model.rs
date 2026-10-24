@@ -18,6 +18,14 @@ pub struct ProcessId {
     pub generation: u64,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Process {
+    pub name: Option<Box<str>>,
+    pub path: Option<Box<str>>,
+    /// Native GetProcessTimes creation FILETIME; unrelated to ProcessId generation.
+    pub created: Option<u64>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Endpoint {
     address: IpAddr,
@@ -54,7 +62,7 @@ impl Endpoint {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Tuple {
-    pub process: ProcessId,
+    pub process: Option<ProcessId>,
     pub local: Endpoint,
     pub remote: Endpoint,
 }
@@ -84,8 +92,16 @@ pub enum TcpState {
 pub enum Life {
     Tcp(TcpState),
     EndedTcp,
-    Udp { last_seen: Duration },
-    ExpiredUdp { last_seen: Duration },
+    Udp {
+        last_seen: Duration,
+    },
+    ExpiredUdp {
+        last_seen: Duration,
+    },
+    ObservedTraffic {
+        protocol: Protocol,
+        last_seen: Duration,
+    },
 }
 
 impl Life {
@@ -223,6 +239,8 @@ pub struct Observation {
     pub life: Life,
     pub introduced: Duration,
     pub bytes: Bytes,
+    pub total_bytes: Bytes,
+    pub process_bytes: Bytes,
     pub rates: Option<Rates>,
 }
 
@@ -246,6 +264,7 @@ pub struct Counts {
     pub udp: usize,
     pub inactive_udp: usize,
     pub transferring: usize,
+    pub unattributed: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -295,6 +314,7 @@ enum State {
     Tcp(TcpState),
     EndedTcp,
     Udp,
+    ObservedTraffic(Protocol),
 }
 
 struct Record {
@@ -305,11 +325,17 @@ struct Record {
     state: State,
     introduced: Option<Duration>,
     pending: Bytes,
+    total: Bytes,
     uncertain: bool,
     gap: bool,
 }
 
 impl Record {
+    fn transfer(&mut self, bytes: Bytes) {
+        self.pending.add(bytes);
+        self.total.add(bytes);
+    }
+
     fn contains(&self, at: Duration) -> bool {
         !self.gap && at > self.birth.upper() && self.end.is_none_or(|end| at <= end.begin)
     }
@@ -345,6 +371,10 @@ impl Record {
             State::Udp => Life::Udp {
                 last_seen: self.evidence,
             },
+            State::ObservedTraffic(protocol) => Life::ObservedTraffic {
+                protocol,
+                last_seen: self.evidence,
+            },
         }
     }
 }
@@ -367,10 +397,21 @@ pub struct Model {
     pending: Bytes,
     unattributed: Bytes,
     total: Bytes,
+    process_totals: HashMap<ProcessId, Bytes>,
     ambiguous: u64,
 }
 
 impl Model {
+    pub(super) fn retain_processes(&mut self, current: impl Fn(ProcessId) -> bool) {
+        let retained: HashSet<_> = self
+            .histories
+            .keys()
+            .filter_map(|(_, tuple)| tuple.process)
+            .collect();
+        self.process_totals
+            .retain(|&process, _| retained.contains(&process) || current(process));
+    }
+
     pub fn new(at: Duration) -> Self {
         Self {
             histories: HashMap::new(),
@@ -381,19 +422,24 @@ impl Model {
             pending: Bytes::default(),
             unattributed: Bytes::default(),
             total: Bytes::default(),
+            process_totals: HashMap::new(),
             ambiguous: 0,
         }
     }
 
     fn record(&mut self, key: (Protocol, Tuple), mut birth: Birth, state: State) -> Record {
-        self.endpoints
-            .entry((key.0, key.1.local, key.1.remote))
-            .or_default()
-            .insert(key.1.process);
+        if let Some(process) = key.1.process {
+            self.endpoints
+                .entry((key.0, key.1.local, key.1.remote))
+                .or_default()
+                .insert(process);
+        }
         let absence = self
             .table
             .as_ref()
-            .filter(|(_, present)| key.0 == Protocol::Tcp && !present.contains(&key))
+            .filter(|(_, present)| {
+                key.0 == Protocol::Tcp && key.1.process.is_some() && !present.contains(&key)
+            })
             .map(|(capture, _)| *capture);
         let evidence = match &mut birth {
             Birth::Opened(at) => *at,
@@ -411,6 +457,7 @@ impl Model {
             state,
             introduced: None,
             pending: Bytes::default(),
+            total: Bytes::default(),
             uncertain: false,
             gap: false,
         };
@@ -456,13 +503,20 @@ impl Model {
         at: Duration,
         bytes: Bytes,
     ) {
-        self.pending.add(bytes);
-        self.total.add(bytes);
-        self.record_ambiguity(None, bytes);
+        self.transfer(
+            Tuple {
+                process: None,
+                local,
+                remote,
+            },
+            protocol,
+            at,
+            bytes,
+        );
         if let Some(processes) = self.endpoints.get(&(protocol, local, remote)) {
             for &process in processes {
                 let tuple = Tuple {
-                    process,
+                    process: Some(process),
                     local,
                     remote,
                 };
@@ -492,7 +546,7 @@ impl Model {
         let mut owner = None;
         for &process in processes {
             let tuple = Tuple {
-                process,
+                process: Some(process),
                 local,
                 remote,
             };
@@ -516,8 +570,8 @@ impl Model {
     /// Preserve published identities without attaching later traffic to them;
     /// new, independently established incarnations have their own records.
     pub fn gap(&mut self, through: Duration) {
-        for ((protocol, _), history) in &mut self.histories {
-            if *protocol == Protocol::Tcp {
+        for ((protocol, tuple), history) in &mut self.histories {
+            if *protocol == Protocol::Tcp && tuple.process.is_some() {
                 for record in &mut history.records {
                     if record.birth.lower().is_none_or(|birth| birth <= through) {
                         record.gap = true;
@@ -646,8 +700,15 @@ impl Model {
         self.pending.add(bytes);
         self.total.add(bytes);
         let key = (protocol, tuple);
+        let Some(process) = tuple.process else {
+            self.record_ambiguity(None, bytes);
+            self.traffic(tuple, protocol, at, bytes);
+            return;
+        };
         if protocol == Protocol::Udp {
-            self.udp(tuple, at, bytes);
+            if self.udp(tuple, at, bytes) {
+                self.process_totals.entry(process).or_default().add(bytes);
+            }
             return;
         }
         if !self.histories.contains_key(&key) {
@@ -658,13 +719,14 @@ impl Model {
                 Birth::observed(Window::point(at)),
                 State::Tcp(TcpState::Established),
             );
-            record.pending = bytes;
+            record.transfer(bytes);
             self.histories.entry(key).or_default().records.push(record);
+            self.process_totals.entry(process).or_default().add(bytes);
             return;
         }
         let history = self.histories.get_mut(&key).unwrap();
         if history.retired_through.is_some_and(|end| at <= end) {
-            self.record_ambiguity(None, bytes);
+            self.unowned(key, at, bytes, None);
             return;
         }
         let records = &mut history.records;
@@ -682,24 +744,64 @@ impl Model {
                 .iter()
                 .any(|record| record.gap && record.overlaps(Window::point(at)))
         {
-            self.record_ambiguity(None, bytes);
+            self.unowned(key, at, bytes, None);
             return;
         }
         if !boundary && matching.len() == 1 {
             let record = &mut records[matching[0]];
-            record.pending.add(bytes);
+            record.transfer(bytes);
             record.evidence = record.evidence.max(at);
+            self.process_totals.entry(process).or_default().add(bytes);
         } else {
-            self.record_ambiguity(Some(key), bytes);
+            self.unowned(key, at, bytes, Some(key));
         }
     }
 
-    fn udp(&mut self, tuple: Tuple, at: Duration, bytes: Bytes) {
+    fn unowned(
+        &mut self,
+        key: (Protocol, Tuple),
+        at: Duration,
+        bytes: Bytes,
+        affected: Option<(Protocol, Tuple)>,
+    ) {
+        self.record_ambiguity(affected, bytes);
+        self.traffic(
+            Tuple {
+                process: None,
+                ..key.1
+            },
+            key.0,
+            at,
+            bytes,
+        );
+    }
+
+    fn traffic(&mut self, tuple: Tuple, protocol: Protocol, at: Duration, bytes: Bytes) {
+        let key = (protocol, tuple);
+        if let Some(record) = self
+            .histories
+            .get_mut(&key)
+            .and_then(|history| history.records.first_mut())
+        {
+            record.transfer(bytes);
+            record.evidence = record.evidence.max(at);
+            return;
+        }
+        let mut record = self.record(
+            key,
+            Birth::observed(Window::point(at)),
+            State::ObservedTraffic(protocol),
+        );
+        record.transfer(bytes);
+        self.histories.entry(key).or_default().records.push(record);
+    }
+
+    fn udp(&mut self, tuple: Tuple, at: Duration, bytes: Bytes) -> bool {
         let key = (Protocol::Udp, tuple);
         let history = self.histories.entry(key).or_default();
         if history.retired_through.is_some_and(|end| at <= end) {
-            self.record_ambiguity(None, bytes);
-            return;
+            self.unowned(key, at, bytes, None);
+            return false;
         }
         let records = &mut history.records;
         let matching: Vec<_> = records
@@ -714,7 +816,7 @@ impl Model {
             .collect();
         if matching.len() == 1 {
             let record = &mut records[matching[0]];
-            record.pending.add(bytes);
+            record.transfer(bytes);
             record.evidence = record.evidence.max(at);
             if record
                 .end
@@ -725,18 +827,19 @@ impl Model {
                 record.end = None;
                 self.record_ambiguity(Some(key), Bytes::default());
             }
-            return;
+            return true;
         }
         if matching.len() > 1 || records.iter().any(|record| at < record.birth.upper()) {
-            self.record_ambiguity(Some(key), bytes);
-            return;
+            self.unowned(key, at, bytes, Some(key));
+            return false;
         }
         for record in records.iter_mut().filter(|record| record.end.is_none()) {
             record.end = Some(Window::point(at));
         }
         let mut record = self.record(key, Birth::observed(Window::point(at)), State::Udp);
-        record.pending = bytes;
+        record.transfer(bytes);
         self.histories.entry(key).or_default().records.push(record);
+        true
     }
 
     pub fn reconcile(&mut self, table: Table) {
@@ -769,7 +872,7 @@ impl Model {
             return;
         }
         for (&key, history) in &mut self.histories {
-            if key.0 != Protocol::Tcp || present.contains(&key) {
+            if key.0 != Protocol::Tcp || key.1.process.is_none() || present.contains(&key) {
                 continue;
             }
             for record in history
@@ -808,7 +911,11 @@ impl Model {
         self.histories.retain(|&(protocol, tuple), history| {
             history.records.retain_mut(|record| {
                 let life = record.life(now);
-                if life.ended()
+                let ended = match record.state {
+                    State::ObservedTraffic(_) => now >= record.evidence.saturating_add(UDP_IDLE),
+                    _ => life.ended(),
+                };
+                if ended
                     && !record.pending.active()
                     && record
                         .introduced
@@ -831,13 +938,14 @@ impl Model {
                     Life::EndedTcp => counts.ended_tcp += 1,
                     Life::Udp { .. } => counts.udp += 1,
                     Life::ExpiredUdp { .. } => counts.inactive_udp += 1,
+                    Life::ObservedTraffic { .. } => counts.unattributed += 1,
                 }
                 let bytes = if elapsed.is_zero() {
                     Bytes::default()
                 } else {
                     std::mem::take(&mut record.pending)
                 };
-                let rates = (complete && !record.uncertain && !record.gap)
+                let rates = ((complete || bytes.active()) && !record.uncertain && !record.gap)
                     .then(|| bytes.rates(elapsed))
                     .flatten();
                 if rates.is_some_and(|rates| rates.received > 0.0 || rates.sent > 0.0) {
@@ -849,6 +957,12 @@ impl Model {
                     life,
                     introduced,
                     bytes,
+                    total_bytes: record.total,
+                    process_bytes: tuple
+                        .process
+                        .and_then(|process| self.process_totals.get(&process))
+                        .copied()
+                        .unwrap_or_default(),
                     rates,
                 });
                 if !elapsed.is_zero() {
@@ -859,7 +973,9 @@ impl Model {
             if history.records.is_empty() {
                 let key = (protocol, tuple.local, tuple.remote);
                 if let Some(processes) = self.endpoints.get_mut(&key) {
-                    processes.remove(&tuple.process);
+                    if let Some(process) = tuple.process {
+                        processes.remove(&process);
+                    }
                     if processes.is_empty() {
                         self.endpoints.remove(&key);
                     }
@@ -888,7 +1004,9 @@ impl Model {
                 std::mem::take(&mut self.unattributed)
             },
             total_bytes: self.total,
-            rates: complete.then(|| bytes.rates(elapsed)).flatten(),
+            rates: (complete || bytes.active())
+                .then(|| bytes.rates(elapsed))
+                .flatten(),
             ambiguous_events: if elapsed.is_zero() {
                 0
             } else {

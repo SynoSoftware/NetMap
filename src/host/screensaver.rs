@@ -521,10 +521,15 @@ unsafe extern "system" fn window_proc(
             }
             WM_WTSSESSION_CHANGE | WM_POWERBROADCAST => {
                 if window == saver.first.get() {
-                    if let Some(activity) = saver.activity.borrow_mut().as_mut() {
-                        activity.message(message, wparam, lparam);
-                    }
+                    let idle = saver
+                        .activity
+                        .borrow_mut()
+                        .as_mut()
+                        .is_some_and(|activity| activity.message(message, wparam, lparam));
                     saver.invalidate();
+                    if idle {
+                        saver.app.map.trim();
+                    }
                 }
                 return LRESULT(1);
             }

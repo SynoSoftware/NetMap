@@ -85,6 +85,7 @@ struct State {
     highlight: Option<Highlight>,
     appearance: Appearance,
     speeds: Speeds,
+    traffic: Arc<str>,
     navigation_bounds: Option<D2D_RECT_F>,
     revision: u64,
 }
@@ -99,6 +100,7 @@ pub struct Prepared {
     pub inspection: Inspection,
     pub appearance: Appearance,
     pub speeds: Speeds,
+    pub traffic: Arc<str>,
     pub navigation_bounds: Option<D2D_RECT_F>,
     revision: u64,
 }
@@ -117,6 +119,7 @@ pub enum Frame {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpeedCorner {
     TopLeft,
+    TopRight,
     BottomLeft,
     #[default]
     BottomRight,
@@ -224,6 +227,19 @@ impl Map {
         state.revision += 1;
         true
     }
+    pub fn set_traffic(&self, traffic: Arc<str>) -> bool {
+        let mut state = self.state.borrow_mut();
+        if state.traffic == traffic {
+            return false;
+        }
+        state.traffic = traffic;
+        state.revision += 1;
+        true
+    }
+    pub(crate) fn traffic_description(&self) -> Arc<str> {
+        Arc::clone(&self.state.borrow().traffic)
+    }
+
     pub fn appearance(&self) -> Appearance {
         self.state.borrow().appearance
     }
@@ -254,6 +270,14 @@ impl Map {
     pub fn detach(&self) {
         self.target.set(None);
         let _ = self.with_renderer(|_| Ok(()));
+    }
+
+    /// Release expendable driver storage before display/session idle.
+    pub fn trim(&self) {
+        let _ = self.with_renderer(|renderer| {
+            renderer.trim();
+            Ok(())
+        });
     }
 
     pub fn attach_surface(&self, target: HWND) -> Result<()> {
@@ -405,6 +429,16 @@ impl Map {
             .groups
             .iter()
             .any(|group| group.place == *place)
+    }
+
+    pub(crate) fn place_name(&self, place: &model::Place) -> Option<String> {
+        self.state
+            .borrow()
+            .model
+            .groups
+            .iter()
+            .find(|group| group.place == *place)
+            .map(model::Group::name)
     }
 
     pub fn describe(&self, inspection: &Inspection) -> Option<String> {
@@ -626,6 +660,7 @@ impl Map {
             inspection,
             appearance: state.appearance,
             speeds: state.speeds,
+            traffic: Arc::clone(&state.traffic),
             navigation_bounds: state.navigation_bounds,
             revision: state.revision,
         }

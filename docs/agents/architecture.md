@@ -214,6 +214,16 @@ and owns the native virtual ListView. Source facts reach the list before MMDB
 completion; current scene results enrich them through the same accepted snapshot
 and grouping. Pending location rows retain membership only for surviving exact
 IDs from the last accepted groups. They never infer a new incarnation's place.
+Executable exclusions are committed Settings facts, applied on the existing
+connection/scene workers to a derived presentation view. Raw snapshots and
+whole-PC totals remain unchanged. Prepared row indexes own numeric sorting;
+native callbacks perform bounded lookups and preserve selection by ObservationId.
+`app/work/traffic.rs` ranks the same visible facts for the existing map readout,
+without summing duplicate country/coordinate representations. Unknown-owner
+endpoint traffic stays in the Connections model with an explicit absent owner;
+it never becomes a process action target or a guessed software exclusion.
+Native collection accumulation runs independently of the publication clock;
+partial passes retain pending bytes and worst interval coverage until publication.
 Screen saver targets share Map state, observations and geography, with per-target
 swapchains, paint caches and view extents under one Renderer/Device. Compatible
 country shapes and guide paths are shared; size/DPI-dependent resources remain
@@ -467,8 +477,12 @@ changing connection descriptions.
 
 Host owns its session and display-power registrations and retires them before
 the presentation HWND. Independent display, session and system-suspend facts
-gate painting and the one-shot frame wake; worker collection continues. Failed
-optional registrations keep the map usable and show their monitoring limitation
+gate painting and the one-shot frame wake; worker collection continues.
+An available-to-unavailable transition retires frame wakes before requesting
+DXGI driver-buffer trimming through Map/Renderer. The shared device keeps its
+targets and application-owned caches; repeated idle notices and ordinary static
+frames do not retrim. Resume uses the existing current-facts paint path.
+Failed optional registrations keep the map usable and show their monitoring limitation
 in the status. Resume draws current observations at their current monotonic ages,
 without a recurring visibility poll. The retained flip-model swap chain does not
 return `DXGI_STATUS_OCCLUDED`; display/session notifications own this gate rather

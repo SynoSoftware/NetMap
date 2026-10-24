@@ -165,7 +165,9 @@ impl Activity {
         self.display_on && self.session_available && !self.suspended
     }
 
-    pub fn message(&mut self, message: u32, wparam: WPARAM, lparam: LPARAM) {
+    /// Returns true only when the presentation becomes unavailable.
+    pub fn message(&mut self, message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+        let available = self.available();
         match message {
             WM_WTSSESSION_CHANGE => match wparam.0 as u32 {
                 WTS_SESSION_LOCK
@@ -202,6 +204,7 @@ impl Activity {
             },
             _ => {}
         }
+        available && !self.available()
     }
 }
 
@@ -241,40 +244,45 @@ mod tests {
             suspended: false,
             warning: None,
         };
-        activity.message(
+        assert!(!activity.message(
             WM_WTSSESSION_CHANGE,
             WPARAM(WTS_SESSION_LOCK as usize),
             LPARAM(0),
-        );
-        activity.message(
+        ));
+        assert!(!activity.message(
             WM_WTSSESSION_CHANGE,
             WPARAM(WTS_SESSION_UNLOCK as usize),
             LPARAM(0),
-        );
+        ));
         assert!(!activity.available());
         activity.display_on = true;
-        activity.message(
+        assert!(activity.message(
             WM_POWERBROADCAST,
             WPARAM(PBT_APMSUSPEND as usize),
             LPARAM(0),
-        );
-        activity.message(
+        ));
+        assert!(!activity.message(
+            WM_POWERBROADCAST,
+            WPARAM(PBT_APMSUSPEND as usize),
+            LPARAM(0),
+        ));
+        assert!(!activity.message(
             WM_WTSSESSION_CHANGE,
             WPARAM(WTS_SESSION_UNLOCK as usize),
             LPARAM(0),
-        );
+        ));
         assert!(!activity.available());
-        activity.message(
+        assert!(!activity.message(
             WM_POWERBROADCAST,
             WPARAM(PBT_APMRESUMEAUTOMATIC as usize),
             LPARAM(0),
-        );
+        ));
         assert!(activity.available());
-        activity.message(
+        assert!(activity.message(
             WM_WTSSESSION_CHANGE,
             WPARAM(WTS_REMOTE_DISCONNECT as usize),
             LPARAM(0),
-        );
+        ));
         assert!(!activity.available());
     }
 }

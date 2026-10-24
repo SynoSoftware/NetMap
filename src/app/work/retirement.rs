@@ -1,7 +1,7 @@
 use super::{ConnectionUpdate, Reply, scene};
 use crate::{
     app::exploration::Rows,
-    connections::{ProcessId, Publication, Snapshot},
+    connections::{Process, ProcessId, Publication, Snapshot},
     geography::World,
     map::model::Model,
 };
@@ -23,7 +23,7 @@ pub(super) enum Payload {
     World(Arc<World>),
     Publication(Publication),
     Scene(scene::Request),
-    Reply(Reply),
+    Reply(Box<Reply>),
     Latest(Latest),
     Replies(mpsc::Receiver<Reply>),
 }
@@ -33,7 +33,7 @@ enum Guard {
     Model(Arc<Model>),
     World(Arc<World>),
     Snapshot(Arc<Snapshot>),
-    Names(Arc<HashMap<ProcessId, Box<str>>>),
+    Processes(Arc<HashMap<ProcessId, Process>>),
     Latest(Latest),
 }
 
@@ -44,7 +44,7 @@ impl Guard {
             Self::Model(value) => Arc::as_ptr(value) as usize,
             Self::World(value) => Arc::as_ptr(value) as usize,
             Self::Snapshot(value) => Arc::as_ptr(value) as usize,
-            Self::Names(value) => Arc::as_ptr(value) as usize,
+            Self::Processes(value) => Arc::as_ptr(value) as usize,
             Self::Latest(value) => Arc::as_ptr(value) as usize,
         };
         (discriminant(self), pointer)
@@ -56,7 +56,7 @@ impl Guard {
             Self::Model(value) => Arc::strong_count(value) == 1,
             Self::World(value) => Arc::strong_count(value) == 1,
             Self::Snapshot(value) => Arc::strong_count(value) == 1,
-            Self::Names(value) => Arc::strong_count(value) == 1,
+            Self::Processes(value) => Arc::strong_count(value) == 1,
             Self::Latest(value) => Arc::strong_count(value) == 1,
         }
     }
@@ -74,7 +74,7 @@ impl Pending {
 
     fn publication(&mut self, value: Publication) {
         self.hold(Guard::Snapshot(value.snapshot));
-        self.hold(Guard::Names(value.names));
+        self.hold(Guard::Processes(value.processes));
     }
 
     fn reply(&mut self, reply: Reply) {
@@ -101,9 +101,9 @@ impl Pending {
             Payload::Scene(value) => {
                 self.hold(Guard::World(value.world));
                 self.hold(Guard::Snapshot(value.snapshot));
-                self.hold(Guard::Names(value.names));
+                self.hold(Guard::Processes(value.processes));
             }
-            Payload::Reply(value) => self.reply(value),
+            Payload::Reply(value) => self.reply(*value),
             Payload::Latest(value) => self.hold(Guard::Latest(value)),
             Payload::Replies(replies) => {
                 for reply in replies {

@@ -22,7 +22,7 @@ fn fact(time: u64, pid: u32, key: u64, kind: ProcessKind) -> ProcessFact {
 }
 
 #[test]
-fn names_require_unchanged_instance_evidence_and_retire_with_observation_interest() {
+fn metadata_requires_unchanged_instance_evidence_and_retires_with_observation_interest() {
     use crate::connections::{Bytes, Endpoint, Life, ObservationId, Tuple};
 
     let mut processes = Processes::default();
@@ -31,60 +31,90 @@ fn names_require_unchanged_instance_evidence_and_retire_with_observation_interes
     let original = processes.sequence(42, 100).unwrap();
     let inaccessible = processes.sequence(43, 200).unwrap();
     let replaced = census(3, 4, &[(42, 101), (43, 200)]);
-    processes.accept_names(
+    processes.accept_metadata(
         &first,
         &replaced,
-        vec![(original, 100, Some("wrong-owner.exe".into()))],
+        vec![(
+            original,
+            100,
+            Process {
+                name: Some("wrong-owner.exe".into()),
+                path: Some(r"C:\Apps\wrong-owner.exe".into()),
+                created: Some(999),
+            },
+        )],
     );
-    assert!(!processes.names.contains_key(&original));
-    processes.accept_names(
+    assert!(!processes.metadata.contains_key(&original));
+    processes.accept_metadata(
         &first,
         &first,
         vec![
-            (original, 100, Some("original.exe".into())),
-            (inaccessible, 200, None),
+            (
+                original,
+                100,
+                Process {
+                    name: Some("original.exe".into()),
+                    path: Some(r"C:\Apps\original.exe".into()),
+                    created: Some(1234),
+                },
+            ),
+            (inaccessible, 200, Process::default()),
         ],
     );
     processes.observe(&replaced);
     let successor = processes.sequence(42, 101).unwrap();
     assert_ne!(original, successor);
-    processes.accept_names(
+    processes.accept_metadata(
         &replaced,
         &replaced,
-        vec![(successor, 101, Some("successor.exe".into()))],
+        vec![(
+            successor,
+            101,
+            Process {
+                name: Some("successor.exe".into()),
+                path: Some(r"C:\Apps\successor.exe".into()),
+                created: Some(5678),
+            },
+        )],
     );
     let row = |id, process| Observation {
         id: ObservationId(id),
         tuple: Tuple {
-            process,
+            process: Some(process),
             local: Endpoint::new("127.0.0.1:50000".parse().unwrap()),
             remote: Endpoint::new("127.0.0.1:443".parse().unwrap()),
         },
         life: Life::EndedTcp,
         introduced: at(5),
         bytes: Bytes::default(),
+        total_bytes: Bytes::default(),
+        process_bytes: Bytes::default(),
         rates: None,
     };
     let clock = Clock::new().unwrap();
-    let known = processes.names(
+    let known = processes.metadata(
         &[row(1, original), row(2, successor), row(3, inaccessible)],
         None,
         clock,
     );
-    assert_eq!(known[&original].as_ref(), "original.exe");
-    assert_eq!(known[&successor].as_ref(), "successor.exe");
-    assert!(!known.contains_key(&inaccessible));
-    assert!(
-        processes
-            .names
-            .get(&inaccessible)
-            .is_some_and(Option::is_none)
+    assert_eq!(known[&original].name.as_deref(), Some("original.exe"));
+    assert_eq!(known[&original].created, Some(1234));
+    assert_eq!(
+        known[&original].path.as_deref(),
+        Some(r"C:\Apps\original.exe")
     );
-    let retired = processes.names(&[row(2, successor)], None, clock);
+    assert_eq!(known[&successor].name.as_deref(), Some("successor.exe"));
+    assert_eq!(known[&successor].created, Some(5678));
+    assert_eq!(
+        known[&successor].path.as_deref(),
+        Some(r"C:\Apps\successor.exe")
+    );
+    assert_eq!(known[&inaccessible], Process::default());
+    let retired = processes.metadata(&[row(2, successor)], None, clock);
     assert_eq!(retired.len(), 1);
     assert!(!retired.contains_key(&original));
-    assert!(!processes.names.contains_key(&original));
-    assert!(!processes.names.contains_key(&inaccessible));
+    assert!(!processes.metadata.contains_key(&original));
+    assert!(!processes.metadata.contains_key(&inaccessible));
 }
 
 #[test]

@@ -3,8 +3,8 @@
 use super::*;
 use crate::{
     connections::{
-        Bytes, Counts, Endpoint, Life, Observation, ObservationId, ProcessId, Snapshot, TcpState,
-        Tuple, Window,
+        Bytes, Counts, Endpoint, Life, Observation, ObservationId, Process, ProcessId, Snapshot,
+        TcpState, Tuple, Window,
     },
     geography::Point,
     geolocation::Location,
@@ -210,13 +210,15 @@ pub(crate) fn observations() -> Vec<Observation> {
     .map(|(id, pid, port, remote, life)| Observation {
         id: ObservationId(id),
         tuple: Tuple {
-            process: ProcessId { pid, generation: 1 },
+            process: Some(ProcessId { pid, generation: 1 }),
             local: Endpoint::new(format!("192.0.2.1:{port}").parse().unwrap()),
             remote: Endpoint::new(remote.parse().unwrap()),
         },
         life,
         introduced: Duration::from_secs(100),
         bytes: Bytes::default(),
+        total_bytes: Bytes::default(),
+        process_bytes: Bytes::default(),
         rates: None,
     })
     .collect()
@@ -229,14 +231,19 @@ pub(crate) fn facts(
     source: u64,
     previous: Option<&exploration::Rows>,
 ) -> Arc<Snapshot> {
-    let names: Arc<HashMap<_, _>> = Arc::new(
+    let processes: Arc<HashMap<_, _>> = Arc::new(
         observations
             .iter()
-            .map(|observation| {
-                (
-                    observation.tuple.process,
-                    format!("fixture-{}.exe", observation.tuple.process.pid).into_boxed_str(),
-                )
+            .filter_map(|observation| {
+                let process = observation.tuple.process?;
+                Some((
+                    process,
+                    Process {
+                        name: Some(format!("fixture-{}.exe", process.pid).into_boxed_str()),
+                        created: None,
+                        path: None,
+                    },
+                ))
             })
             .collect(),
     );
@@ -273,17 +280,19 @@ pub(crate) fn facts(
         ambiguous_events: 0,
     });
     let rows = Arc::new(exploration::Rows::prepare_pending(
-        &snapshot, &names, previous,
+        &snapshot, &processes, previous,
     ));
     app.accept_reply(
         work::Reply::Connections(Ok(work::ConnectionUpdate {
+            excluded: Arc::default(),
+            usage: work::resources::Usage::default(),
             publication: Publication {
                 snapshot: Arc::clone(&snapshot),
                 sampled: Instant::now(),
                 limitation: Some(
                     "Deterministic native-control fixture; no network collection".into(),
                 ),
-                names,
+                processes,
             },
             rows,
             source: work::Source::Local(source),
@@ -365,15 +374,30 @@ pub(crate) fn prepared_located_scene(
         viewport.meridian,
         viewport.scale,
     ));
-    let (names, sampled) = {
+    let (processes, sampled) = {
         let publication = app.connections.borrow();
         let publication = publication.as_ref().unwrap();
-        (Arc::clone(&publication.names), publication.sampled)
+        (Arc::clone(&publication.processes), publication.sampled)
     };
-    let rows = Arc::new(exploration::Rows::prepare(snapshot, Some(&model), &names));
+    let locations = snapshot
+        .observations
+        .iter()
+        .filter_map(|observation| {
+            locations
+                .get(&observation.id)
+                .map(|location| (observation.tuple.remote.address(), Some(location.clone())))
+        })
+        .collect();
+    let rows = Arc::new(exploration::Rows::prepare(
+        snapshot,
+        Some(&model),
+        &processes,
+        Some(&locations),
+    ));
     let id = app.scene_generation.get() + 1;
     app.scene_generation.set(id);
     let reply = work::Reply::Scene {
+        traffic: Arc::from(""),
         id,
         model: Arc::clone(&model),
         rows,

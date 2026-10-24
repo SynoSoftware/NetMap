@@ -87,25 +87,67 @@ pub fn status(window: HWND, part: usize, value: &str) {
 }
 
 pub fn list_pages(window: HWND, pages: &[&str], selected: Option<usize>) {
-    // SAFETY: Three small owned rows; ListView copies item text synchronously.
+    // SAFETY: The bounded page catalogue and native text buffers remain local;
+    // ListView copies inserted text synchronously.
     unsafe {
-        SendMessageW(window, LVM_DELETEALLITEMS, None, None);
-        for (index, caption) in pages.iter().enumerate() {
-            let caption = HSTRING::from(*caption);
-            let row = LVITEMW {
-                mask: LVIF_TEXT,
-                iItem: index as i32,
-                pszText: PWSTR(caption.as_ptr() as *mut _),
+        let changed = SendMessageW(window, LVM_GETITEMCOUNT, None, None).0 as usize != pages.len()
+            || pages.iter().enumerate().any(|(index, caption)| {
+                let mut buffer = [0u16; 256];
+                let mut row = LVITEMW {
+                    pszText: PWSTR(buffer.as_mut_ptr()),
+                    cchTextMax: buffer.len() as i32,
+                    ..Default::default()
+                };
+                let length = SendMessageW(
+                    window,
+                    LVM_GETITEMTEXTW,
+                    Some(WPARAM(index)),
+                    Some(LPARAM(&mut row as *mut _ as isize)),
+                )
+                .0 as usize;
+                String::from_utf16_lossy(&buffer[..length]) != *caption
+            });
+        if changed {
+            SendMessageW(window, WM_SETREDRAW, Some(WPARAM(0)), None);
+            SendMessageW(window, LVM_DELETEALLITEMS, None, None);
+            for (index, caption) in pages.iter().enumerate() {
+                let caption = HSTRING::from(*caption);
+                let row = LVITEMW {
+                    mask: LVIF_TEXT,
+                    iItem: index as i32,
+                    pszText: PWSTR(caption.as_ptr() as *mut _),
+                    ..Default::default()
+                };
+                SendMessageW(
+                    window,
+                    LVM_INSERTITEMW,
+                    None,
+                    Some(LPARAM(&row as *const _ as isize)),
+                );
+            }
+        }
+        let current = SendMessageW(
+            window,
+            LVM_GETNEXTITEM,
+            Some(WPARAM(usize::MAX)),
+            Some(LPARAM(LVNI_SELECTED as isize)),
+        )
+        .0;
+        if current != selected.map_or(-1, |index| index as isize) {
+            let clear = LVITEMW {
+                stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
                 ..Default::default()
             };
             SendMessageW(
                 window,
-                LVM_INSERTITEMW,
-                None,
-                Some(LPARAM(&row as *const _ as isize)),
+                LVM_SETITEMSTATE,
+                Some(WPARAM(usize::MAX)),
+                Some(LPARAM(&clear as *const _ as isize)),
             );
         }
-        if let Some(index) = selected {
+        if let Some(index) = selected
+            && current != index as isize
+        {
             let row = LVITEMW {
                 stateMask: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
                 state: LIST_VIEW_ITEM_STATE_FLAGS(LVIS_SELECTED.0 | LVIS_FOCUSED.0),
@@ -117,6 +159,10 @@ pub fn list_pages(window: HWND, pages: &[&str], selected: Option<usize>) {
                 Some(WPARAM(index)),
                 Some(LPARAM(&row as *const _ as isize)),
             );
+        }
+        if changed {
+            SendMessageW(window, WM_SETREDRAW, Some(WPARAM(1)), None);
+            let _ = InvalidateRect(Some(window), None, false);
         }
     }
 }
@@ -196,10 +242,16 @@ pub fn scroll_range(window: HWND, content: i32, page: u32) {
     unsafe {
         let mut before = SCROLLINFO {
             cbSize: std::mem::size_of::<SCROLLINFO>() as u32,
-            fMask: SIF_POS,
+            fMask: SIF_RANGE | SIF_PAGE | SIF_POS,
             ..Default::default()
         };
         let _ = GetScrollInfo(window, SB_VERT, &mut before);
+        if before.nMin == 0
+            && before.nMax == content - 1
+            && before.nPage == page.min(content as u32)
+        {
+            return;
+        }
         let info = SCROLLINFO {
             fMask: SIF_RANGE | SIF_PAGE,
             nMin: 0,

@@ -150,16 +150,18 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         .map(|(index, address)| Observation {
             id: ObservationId(index as u64 + 1),
             tuple: Tuple {
-                process: ProcessId {
+                process: Some(ProcessId {
                     pid: std::process::id(),
                     generation: 1,
-                },
+                }),
                 local: Endpoint::new("127.0.0.1:40000".parse().unwrap()),
                 remote: Endpoint::new(address.parse().unwrap()),
             },
             life: Life::Tcp(TcpState::Established),
             introduced: Duration::from_secs(10),
             bytes: Bytes::default(),
+            total_bytes: Bytes::default(),
+            process_bytes: Bytes::default(),
             rates: Some(Rates {
                 received: if index == 0 { 500_000.0 } else { 0.0 },
                 sent: if index == 0 { 200_000.0 } else { 0.0 },
@@ -182,6 +184,7 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         viewport.scale,
     ));
     let mut prepared = Prepared {
+        traffic: Arc::from(""),
         viewport,
         world: Some(world),
         model,
@@ -351,8 +354,12 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         received: 1024.0 * 1024.0,
         sent: 512.0 * 1024.0,
     });
+    prepared.traffic = Arc::from(
+        "Partial traffic detail · some rates unavailable\n↓ 13.0 MiB/s · From Vienna, Austria · 52.123.244.196 · Owner not reported\n↑ 512.0 KiB/s · To Paris, France · 203.0.113.1 · example.exe",
+    );
     for corner in [
         crate::map::SpeedCorner::TopLeft,
+        crate::map::SpeedCorner::TopRight,
         crate::map::SpeedCorner::BottomLeft,
         crate::map::SpeedCorner::BottomRight,
     ] {

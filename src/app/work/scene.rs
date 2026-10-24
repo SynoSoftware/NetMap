@@ -11,7 +11,7 @@ use std::{
 use super::{Reply, Reporter};
 use crate::{
     app::exploration::Rows,
-    connections::{ProcessId, Snapshot},
+    connections::{Process, ProcessId, Snapshot},
     geography::World,
     geolocation::{Geolocation, Location},
     map::model::{Located, Model},
@@ -21,7 +21,8 @@ pub(crate) struct Request {
     pub id: u64,
     pub world: Arc<World>,
     pub snapshot: Arc<Snapshot>,
-    pub names: Arc<HashMap<ProcessId, Box<str>>>,
+    pub processes: Arc<HashMap<ProcessId, Process>>,
+    pub excluded: Arc<[String]>,
     pub sampled: std::time::Instant,
     pub cities: bool,
     pub meridian: f32,
@@ -52,17 +53,20 @@ pub(super) fn run(
         if cancelled.load(Ordering::Acquire) {
             break;
         }
+        let visible =
+            super::filter::visible(&request.snapshot, &request.processes, &request.excluded);
         let changed = previous.as_ref().is_none_or(|old| {
             !Arc::ptr_eq(&old.world, &request.world)
                 || old.cities != request.cities
                 || old.meridian != request.meridian
                 || old.scale != request.scale
                 || old.version != request.version
+                || old.excluded != request.excluded
+                || old.processes != request.processes
                 || old.snapshot.observations != request.snapshot.observations
         });
         if changed {
-            let addresses: HashSet<_> = request
-                .snapshot
+            let addresses: HashSet<_> = visible
                 .observations
                 .iter()
                 .map(|observation| observation.tuple.remote.address())
@@ -96,28 +100,26 @@ pub(super) fn run(
             drop(geo);
             prepared = Arc::new(Model::arrange(
                 &request.world,
-                request
-                    .snapshot
-                    .observations
-                    .iter()
-                    .map(|observation| Located {
-                        observation,
-                        location: cache
-                            .get(&observation.tuple.remote.address())
-                            .and_then(Option::as_ref),
-                    }),
+                visible.observations.iter().map(|observation| Located {
+                    observation,
+                    location: cache
+                        .get(&observation.tuple.remote.address())
+                        .and_then(Option::as_ref),
+                }),
                 request.cities,
                 request.meridian,
                 request.scale,
             ));
         }
         if !reporter.send(Reply::Scene {
+            traffic: super::traffic::describe(&visible, &request.processes, &cache),
             id: request.id,
             model: Arc::clone(&prepared),
             rows: Arc::new(Rows::prepare(
-                &request.snapshot,
+                &visible,
                 Some(&prepared),
-                &request.names,
+                &request.processes,
+                Some(&cache),
             )),
             at: request.snapshot.interval.end,
             sampled: request.sampled,

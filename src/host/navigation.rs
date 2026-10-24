@@ -93,6 +93,26 @@ impl Host {
                 return Err(Error::new(E_FAIL, "Could not attach map tooltip"));
             }
             SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, None, Some(LPARAM(480)));
+            let maximize = self.maximize.get();
+            if !maximize.is_invalid() {
+                let tool = TTTOOLINFOW {
+                    cbSize: size_of::<TTTOOLINFOW>() as u32,
+                    uFlags: TTF_IDISHWND | TTF_SUBCLASS,
+                    hwnd: window,
+                    uId: maximize.0 as usize,
+                    lpszText: windows::core::PWSTR(
+                        w!("Maximize or restore window. F11 toggles full screen.").as_ptr()
+                            as *mut u16,
+                    ),
+                    ..Default::default()
+                };
+                SendMessageW(
+                    tooltip,
+                    TTM_ADDTOOLW,
+                    None,
+                    Some(LPARAM(&tool as *const TTTOOLINFOW as isize)),
+                );
+            }
         }
         Ok(())
     }
@@ -167,6 +187,20 @@ impl Host {
                 Some(instance),
                 None,
             )?);
+            self.maximize.set(CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                w!("Maximize"),
+                WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP,
+                0,
+                0,
+                1,
+                1,
+                Some(window),
+                Some(HMENU(ids::IDC_MAXIMIZE as usize as *mut _)),
+                Some(instance),
+                None,
+            )?);
         }
         Ok(())
     }
@@ -174,14 +208,23 @@ impl Host {
     pub(super) fn layout_navigation(&self, width: i32, height: i32, dpi: u32) -> Result<()> {
         let scale = dpi as f64 / 96.0;
         let px = |value: i32| (f64::from(value) * scale).round() as i32;
-        let left = (width - px(144)) / 2;
+        let left = (width - px(248)) / 2;
         let top = (height - px(48)).max(0);
         // SAFETY: Batch changed sibling positions under the same native parent.
         unsafe {
-            let mut changed = Vec::with_capacity(2);
+            let mut changed = Vec::with_capacity(3);
             for (control, x, w) in [
                 (self.zoom.get(), left, px(72)),
                 (self.fit.get(), left + px(80), px(64)),
+                (
+                    self.maximize.get(),
+                    if width >= px(280) {
+                        left + px(152)
+                    } else {
+                        (width - px(96)) / 2
+                    },
+                    px(96),
+                ),
             ] {
                 if control.is_invalid() {
                     continue;
@@ -226,10 +269,19 @@ impl Host {
         let view = self.app.map.viewport();
         let visible = !self.on_desktop()
             && self.view.get() != super::exploration::View::Table
+            && self
+                .navigation_until
+                .get()
+                .is_some_and(|until| Instant::now() < until)
             && !view.fitted()
-            && view.size.X >= 176.0
+            && view.size.X >= 280.0
             && view.size.Y >= 64.0;
         let text = HSTRING::from(format!("{:.1}×", view.zoom));
+        let fullscreen = self.fullscreen.borrow().is_some();
+        let maximize_visible = !self.on_desktop()
+            && self.view.get() != super::exploration::View::Table
+            && view.size.X >= 112.0
+            && view.size.Y >= 64.0;
         // SAFETY: Readback avoids replacing an unchanged caption. When hiding
         // a focused command, move focus before removing it from the tab order.
         unsafe {
@@ -237,6 +289,9 @@ impl Host {
                 return;
             }
             if !visible && GetFocus() == self.fit.get() {
+                self.focus_map();
+            }
+            if !maximize_visible && GetFocus() == self.maximize.get() {
                 self.focus_map();
             }
             if self.window.get().is_invalid() {
@@ -257,18 +312,34 @@ impl Host {
                     let _ = ShowWindow(control, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
                 }
             }
-            let bounds = if visible {
-                let (mut zoom, mut fit) = (RECT::default(), RECT::default());
-                if GetWindowRect(self.zoom.get(), &mut zoom).is_ok()
-                    && GetWindowRect(self.fit.get(), &mut fit).is_ok()
-                {
+            controls::set_text(
+                self.maximize.get(),
+                if fullscreen || IsZoomed(self.window.get()).as_bool() {
+                    "Restore"
+                } else {
+                    "Maximize"
+                },
+            );
+            controls::visible(self.maximize.get(), maximize_visible);
+            let bounds = if maximize_visible {
+                let mut bounds = RECT::default();
+                if GetWindowRect(self.maximize.get(), &mut bounds).is_ok() {
+                    if visible {
+                        let mut zoom = RECT::default();
+                        if GetWindowRect(self.zoom.get(), &mut zoom).is_ok() {
+                            bounds.left = bounds.left.min(zoom.left);
+                            bounds.top = bounds.top.min(zoom.top);
+                            bounds.right = bounds.right.max(zoom.right);
+                            bounds.bottom = bounds.bottom.max(zoom.bottom);
+                        }
+                    }
                     let mut point = POINT {
-                        x: zoom.left.min(fit.left),
-                        y: zoom.top.min(fit.top),
+                        x: bounds.left,
+                        y: bounds.top,
                     };
                     let scale = GetDpiForWindow(self.map_window.get()) as f32 / 96.0;
-                    let width = zoom.right.max(fit.right) - point.x;
-                    let height = zoom.bottom.max(fit.bottom) - point.y;
+                    let width = bounds.right - point.x;
+                    let height = bounds.bottom - point.y;
                     if ScreenToClient(self.map_window.get(), &mut point).as_bool() {
                         Some(windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
                             left: point.x as f32 / scale,
@@ -297,18 +368,44 @@ impl Host {
             self.cancel_split();
             return true;
         }
+        // SAFETY: Query modifiers on the owning message-loop thread. The mode
+        // shortcuts route to the same commands as the native View menu.
+        let unmodified = unsafe {
+            [VK_CONTROL, VK_MENU, VK_SHIFT]
+                .iter()
+                .all(|key| GetKeyState(i32::from(key.0)) >= 0)
+        };
+        if unmodified {
+            if message.wParam.0 == VK_F11.0 as usize {
+                self.toggle_fullscreen();
+                return true;
+            }
+            let command = match VIRTUAL_KEY(message.wParam.0 as u16) {
+                VK_F2 => Some(ids::IDM_MAP_ONLY),
+                VK_F3 => Some(ids::IDM_MAP_TABLE),
+                VK_F4 => Some(ids::IDM_TABLE_ONLY),
+                _ => None,
+            };
+            if let Some(command) = command {
+                return self.exploration_command(command);
+            }
+        }
         // SAFETY: Only map/Fit keys are interpreted; future edit controls retain theirs.
         let focus = unsafe { GetFocus() };
         if message.wParam.0 == VK_ESCAPE.0 as usize
-            && self
+            && (self
                 .exploration
                 .get()
                 .is_some_and(|table| table.window() == focus)
+                || self
+                    .exploration_header
+                    .get()
+                    .is_some_and(|header| header.clear == focus))
         {
-            self.clear_exploration();
+            self.escape_exploration();
             return true;
         }
-        (focus == self.map_window.get() || focus == self.fit.get())
+        (focus == self.map_window.get() || focus == self.fit.get() || focus == self.maximize.get())
             && self.key(message.wParam.0 as u16)
     }
 
@@ -332,13 +429,35 @@ impl Host {
         if self.map_window.get().is_invalid() || !self.app.map.available(command) {
             return;
         }
+        let zoom = self.app.map.viewport().zoom;
         let update = match command {
             Command::ZoomIn => self.app.zoom_inspection(1.0),
             Command::ZoomOut => self.app.zoom_inspection(-1.0),
             _ => self.app.map.input(Input::Command(command)),
         };
+        if zoom != self.app.map.viewport().zoom {
+            self.show_navigation();
+        }
         self.apply_map_update(update);
         self.focus_map();
+    }
+
+    fn show_navigation(&self) {
+        if self.app.map.viewport().fitted() {
+            self.navigation_until.set(None);
+            // SAFETY: Fitting hides the HUD immediately and retires its wake.
+            unsafe {
+                let _ = KillTimer(Some(self.window.get()), NAVIGATION_TIMER);
+            }
+            return;
+        }
+        self.navigation_until
+            .set(Some(Instant::now() + std::time::Duration::from_secs(3)));
+        // SAFETY: A single native one-shot is renewed only for a zoom action;
+        // ordinary snapshots and paints never extend the HUD's lifetime.
+        unsafe {
+            SetTimer(Some(self.window.get()), NAVIGATION_TIMER, 3000, None);
+        }
     }
 
     pub(super) fn apply_map_update(&self, update: Update) {
@@ -488,7 +607,7 @@ impl Host {
             VK_DOWN if control => Some(Command::Pan(Direction::Down)),
             VK_ESCAPE => {
                 if !self.app.map.pressed() {
-                    self.clear_exploration();
+                    self.escape_exploration();
                 }
                 let update = self.app.map.input(Input::Cancel);
                 self.apply_map_update(update);
@@ -512,6 +631,9 @@ impl Host {
     }
 
     fn map_menu(&self, window: HWND, lparam: LPARAM) -> Result<()> {
+        let software = self
+            .app
+            .software_at((lparam.0 != -1).then(|| self.map_point(window, lparam, true)));
         // SAFETY: This popup is owned for the modal call and destroyed afterward;
         // the command runs only after rechecking the current model/window.
         unsafe {
@@ -551,6 +673,14 @@ impl Host {
                     w!("Map &origin..."),
                 )?;
                 self.update_navigation_menu(menu);
+                if !software.is_empty() {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
+                    for (index, (name, _)) in software.iter().enumerate() {
+                        let caption =
+                            HSTRING::from(format!("Filter out {}", name.replace('&', "&&")));
+                        AppendMenuW(menu, MF_STRING, 2000 + index, &caption)?;
+                    }
+                }
                 let point = if lparam.0 == -1 {
                     let mut rect = RECT::default();
                     GetWindowRect(window, &mut rect)?;
@@ -575,7 +705,14 @@ impl Host {
                 )
                 .0 as u16;
                 if self.map_window.get() == window {
-                    self.map_command(selected)?;
+                    if let Some((_, path)) = (selected as usize)
+                        .checked_sub(2000)
+                        .and_then(|index| software.get(index))
+                    {
+                        self.app.exclude_software(path);
+                    } else {
+                        self.map_command(selected)?;
+                    }
                 }
                 Ok(())
             })();
@@ -653,7 +790,11 @@ impl Host {
             _ => None,
         };
         input.map(|input| {
+            let zoom = self.app.map.viewport().zoom;
             let update = self.app.map.input(input);
+            if zoom != self.app.map.viewport().zoom {
+                self.show_navigation();
+            }
             if message == WM_MOUSEMOVE && !self.app.map.pressed() {
                 // SAFETY: Native leave tracking belongs to this live child.
                 unsafe {

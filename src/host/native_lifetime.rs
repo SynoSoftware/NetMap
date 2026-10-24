@@ -431,10 +431,12 @@ fn locations_journey(host: &Host) -> Result<()> {
         row_count == snapshot.observations.len() as isize,
         "Native table did not receive current real-location rows",
     )?;
-    for index in [0, 2] {
+    for (index, location) in [(0, &loaded.first), (2, &loaded.second)] {
         require(
-            location_text(table.window(), index)?.contains("Approximate coordinate"),
-            "Native row callback did not expose its actual city coordinate precision",
+            location_text(table.window(), index, 6)? == location.country.as_ref()
+                && location_text(table.window(), index, 7)?
+                    == location.city.as_deref().unwrap_or("—"),
+            "Native row callback did not expose its actual dataset country and city",
         )?;
     }
     for _ in 0..2 {
@@ -464,12 +466,12 @@ fn locations_journey(host: &Host) -> Result<()> {
     Ok(())
 }
 
-fn location_text(window: HWND, row: i32) -> Result<String> {
+fn location_text(window: HWND, row: i32, column: i32) -> Result<String> {
     let mut buffer = [0u16; 512];
     let mut item = LVITEMW {
         mask: LVIF_TEXT,
         iItem: row,
-        iSubItem: 6,
+        iSubItem: column,
         pszText: PWSTR(buffer.as_mut_ptr()),
         cchTextMax: buffer.len() as i32,
         ..Default::default()

@@ -72,17 +72,16 @@ function Read-Json([string] $Path) {
     Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
 }
 function Read-TraceNames([string] $Label) {
-    $queryOut = Join-Path $EvidenceDirectory "$Label.stdout.tmp"
-    $queryErr = Join-Path $EvidenceDirectory "$Label.stderr.tmp"
+    $queryOut = Join-Path $EvidenceDirectory "$Label.stdout.txt"
+    $queryErr = Join-Path $EvidenceDirectory "$Label.stderr.txt"
     $query = $null
     try {
         $query = Start-Process -FilePath "$env:SystemRoot/System32/logman.exe" -ArgumentList @('query', '-ets') -WindowStyle Hidden -PassThru -RedirectStandardOutput $queryOut -RedirectStandardError $queryErr
         if (-not $query.WaitForExit(5000)) { $query.Kill(); throw 'Bounded trace inventory timed out.' }
-        if ($query.ExitCode -ne 0) { throw 'Trace inventory failed; no unknown session will be stopped.' }
+        if ($query.ExitCode -ne 0) { throw "Trace inventory exit=$($query.ExitCode); see $Label.stdout.txt and $Label.stderr.txt. No unknown session will be stopped." }
         [regex]::Matches((Get-Content -LiteralPath $queryOut -Raw), '(?m)^\s*(NetMap-\d+-\{?[0-9a-fA-F-]{36}\}?)\s+') | ForEach-Object { $_.Groups[1].Value }
     } finally {
         if ($null -ne $query) { $query.Dispose() }
-        Remove-Item -LiteralPath $queryOut, $queryErr -ErrorAction SilentlyContinue
     }
 }
 
@@ -224,6 +223,10 @@ Save-Json ([ordered]@{ Executable = $Executable; ExecutableSHA256 = $result.Exec
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
+[ComImport, Guid("618736E0-3C3D-11CF-810C-00AA00389B71"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+interface BrokerStatusHelp {
+    [DispId(-5008)] string this[[MarshalAs(UnmanagedType.Struct)] object child] { [return: MarshalAs(UnmanagedType.BStr)] get; }
+}
 public static class BrokerWindows {
     public delegate bool Callback(IntPtr window, IntPtr data);
     [DllImport("user32.dll")] static extern bool EnumWindows(Callback callback, IntPtr data);
@@ -232,7 +235,7 @@ public static class BrokerWindows {
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr window, int command);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
     [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr parent, int id);
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, EntryPoint = "SendMessageTimeoutW")] static extern IntPtr ReadText(IntPtr window, uint message, IntPtr capacity, System.Text.StringBuilder text, uint flags, uint timeout, out IntPtr result);
+    [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr window, uint objectId, ref Guid interfaceId, [MarshalAs(UnmanagedType.Interface)] out BrokerStatusHelp accessible);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr window, System.Text.StringBuilder text, int count);
     public static string Class(IntPtr window) { var text = new System.Text.StringBuilder(128); GetClassNameW(window, text, text.Capacity); return text.ToString(); }
     public static string Status(IntPtr parent, uint pid) {
@@ -241,12 +244,16 @@ public static class BrokerWindows {
         if (owner != pid) throw new InvalidOperationException("Retired ordinary window");
         var window = GetDlgItem(parent, 1001);
         GetWindowThreadProcessId(window, out owner);
-        var text = new System.Text.StringBuilder(4096);
-        // WM_GETTEXT is a system-marshalled message, not a private pointer
-        // payload. Both the parent and status HWND must belong to this PID.
-        if (window == IntPtr.Zero || owner != pid || ReadText(window, 13, (IntPtr)text.Capacity, text, 2, 2000, out _) == IntPtr.Zero)
-            throw new InvalidOperationException("Owned status read failed or timed out");
-        return text.ToString();
+        if (window == IntPtr.Zero || owner != pid) throw new InvalidOperationException("Owned status control retired");
+        var read = System.Threading.Tasks.Task.Run(() => {
+            var iid = typeof(BrokerStatusHelp).GUID;
+            BrokerStatusHelp accessible;
+            Marshal.ThrowExceptionForHR(AccessibleObjectFromWindow(window,0xfffffffc,ref iid,out accessible));
+            try { return accessible[0] ?? ""; }
+            finally { Marshal.ReleaseComObject(accessible); }
+        });
+        if (!read.Wait(2000)) throw new InvalidOperationException("Owned accessible status read timed out");
+        return read.GetAwaiter().GetResult();
     }
     public static IntPtr[] Windows(uint pid) {
         var found = new System.Collections.Generic.List<IntPtr>();
@@ -334,9 +341,13 @@ try {
         if (-not $denied) { throw 'Ordinary GENERIC_WRITE pipe access was not rejected.' }
         $result.OrdinaryWriteRejected = $true
     } finally { $writeProbe.Dispose() }
-    # Start the attended full-screen saver after the ordinary windows settle:
-    # their startup activation must not dismiss it. Hidden STARTUPINFO would
-    # also override the saver's first ShowWindow on its primary surface.
+    # Retire the ordinary product window while the native fixture still keeps
+    # the collector subscribed. Closing another visible window after saver
+    # startup can change activation and legitimately dismiss the saver.
+    Close-Owned $window
+    $result.WindowExitCode = $window.ExitCode
+    if ($window.ExitCode -ne 0) { throw 'Ordinary product window did not exit cleanly.' }
+    # Hidden STARTUPINFO would override the saver's first ShowWindow.
     $saver = Start-Process -FilePath $saverPath -ArgumentList '/s' -WindowStyle Normal -PassThru -RedirectStandardOutput (Join-Path $EvidenceDirectory 'saver.stdout.txt') -RedirectStandardError (Join-Path $EvidenceDirectory 'saver.stderr.txt')
     $result.SaverProcessId = $saver.Id
     Wait-Until {
@@ -345,27 +356,32 @@ try {
     } 'The owned full-screen saver did not become visible.'
     $events.pause.Set() | Out-Null
     Wait-Phase 'paused'
-    Close-Owned $window
-    $result.WindowExitCode = $window.ExitCode
-    if ($window.ExitCode -ne 0) { throw 'Ordinary product window did not exit cleanly.' }
     $alone = [DateTime]::UtcNow
     $survival = $alone.AddSeconds(11)
+    $saverProblem = $null
     do {
-        if ($saver.HasExited) { throw 'The actual saver was dismissed during its subscriber-only phase; see saver.stderr.txt.' }
+        if ($saver.HasExited) {
+            $saverProblem = 'The actual saver exited before subscriber-only survival completed; source checks continued independently.'
+            break
+        }
         if ((Collector 1).Exited) { throw 'The actual collector exited while its saver subscriber remained alive.' }
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $survival)
     $result.SaverOnlyAliveMs = [int]([DateTime]::UtcNow - $alone).TotalMilliseconds
-    $closeRequested = [DateTime]::UtcNow
-    $result.LastSubscriberCloseRequest1Utc = $closeRequested.ToString('o')
-    Close-Owned $saver
+    $result.SaverOnlyCompleted = $null -eq $saverProblem
+    $closeRequested = $null
+    if (-not $saver.HasExited) {
+        $closeRequested = [DateTime]::UtcNow
+        $result.LastSubscriberCloseRequest1Utc = $closeRequested.ToString('o')
+        Close-Owned $saver
+    }
     $result.SaverExitCode = $saver.ExitCode
-    if ($saver.ExitCode -ne 0) { throw 'Actual saver subscriber did not exit cleanly.' }
-    $lastClosed = [DateTime]::UtcNow
+    if ($saver.ExitCode -ne 0) { $saverProblem = 'Actual saver subscriber did not exit cleanly; source checks continued independently.' }
+    $lastClosed = $saver.ExitTime.ToUniversalTime()
     $result.LastSubscriberExit1Utc = $lastClosed.ToString('o')
     Wait-Collector 1 $true
     $result.LastSubscriberExit1Ms = [int]([DateTime]::UtcNow - $lastClosed).TotalMilliseconds
-    $result.CloseRequestToCollectorExit1Ms = [int]([DateTime]::UtcNow - $closeRequested).TotalMilliseconds
+    if ($null -ne $closeRequested) { $result.CloseRequestToCollectorExit1Ms = [int]([DateTime]::UtcNow - $closeRequested).TotalMilliseconds }
     if ($result.LastSubscriberExit1Ms -lt 5000) { throw 'Collector1 exited before its final-subscriber grace could be established.' }
     $first = Collector 1
     if (-not $first.NaturalExit -or $first.ExitCode -ne 0) { throw 'Collector1 required fallback or failed.' }
@@ -392,11 +408,13 @@ try {
     $sequences = @(Records 'NETMAP_BROKER_SEQUENCE')
     if (($phases.phase -join ',') -cne 'measured,paused,reconnected,finished' -or
         $phases[0].epoch -ceq $phases[2].epoch -or $phases[2].selection_cleared -ne $true -or
-        $phases[0].rx -le 0 -or $phases[0].tx -le 0 -or $phases[0].native_cells -ne 9 -or
+        $phases[0].rx -le 0 -or $phases[0].tx -le 0 -or $phases[0].native_cells -ne 14 -or
         $sequences.Count -ne 2 -or @($sequences | Where-Object { $_.first -lt 1 -or $_.last -lt $_.first -or $_.count -lt 1 }).Count -ne 0) {
         throw 'Broker typed source, native measured cells or sequence records are incomplete.'
     }
-    $result.Passed = $true
+    $result.BrokerSourcePassed = $true
+    $result.Passed = $null -eq $saverProblem
+    if ($null -ne $saverProblem) { $result.Error = $saverProblem }
 } catch {
     $result.Error = $_.Exception.Message
     $result.ScriptStackTrace = $_.ScriptStackTrace

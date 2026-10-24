@@ -31,8 +31,8 @@ use windows::{
                 Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
                 DXGI_MWA_NO_ALT_ENTER, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
                 DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory2, IDXGIOutput,
-                IDXGISurface, IDXGISwapChain1,
+                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice3, IDXGIFactory2,
+                IDXGIOutput, IDXGISurface, IDXGISwapChain1,
             },
         },
     },
@@ -312,6 +312,21 @@ impl Device {
             }
         }
         Ok(())
+    }
+
+    /// Releases spare driver storage before prolonged presentation unavailability.
+    /// Retained map resources and targets remain valid for the next frame.
+    pub(super) fn trim(&self) {
+        // SAFETY: The renderer calls this between drawing sessions on the owning
+        // UI thread. Clear bindings before flushing deferred destruction; Trim
+        // must be the last D3D operation before the renderer becomes idle.
+        unsafe {
+            self.immediate.ClearState();
+            self.immediate.Flush();
+            if let Ok(device) = self.d3d.cast::<IDXGIDevice3>() {
+                device.Trim();
+            }
+        }
     }
 
     #[cfg(test)]

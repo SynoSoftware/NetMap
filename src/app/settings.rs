@@ -13,6 +13,14 @@ pub enum Detail {
 
 pub use crate::map::SpeedCorner;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Origin {
     Automatic,
@@ -29,6 +37,7 @@ pub enum SaverAction {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preferences {
     pub detail: Detail,
+    pub theme: Theme,
     pub speeds: SpeedCorner,
     pub bright_seconds: u64,
     pub fade_seconds: u64,
@@ -36,12 +45,16 @@ pub struct Preferences {
     pub desktop: bool,
     // Empty follows the current primary monitor; a name selects that display.
     pub monitor: String,
+    pub excluded: Vec<String>,
+    pub show_memory: bool,
+    pub show_cpu: bool,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
             detail: Detail::Countries,
+            theme: Theme::System,
             // TinyTorrent2 InspectorPane.MapView, revision 95be5335.
             speeds: SpeedCorner::BottomRight,
             bright_seconds: 10,
@@ -49,6 +62,9 @@ impl Default for Preferences {
             origin: Origin::Automatic,
             desktop: false,
             monitor: String::new(),
+            excluded: Vec::new(),
+            show_memory: false,
+            show_cpu: false,
         }
     }
 }
@@ -88,25 +104,34 @@ impl Page {
                 ("detail", "&Detail:"),
                 ("countries", "Countries"),
                 ("cities", "Cities"),
+                ("map_theme", "Map &theme:"),
+                ("system", "Windows default"),
+                ("light", "Light"),
+                ("dark", "Dark"),
                 ("speeds", "&Speeds:"),
                 ("top_left", "Top-left"),
+                ("top_right", "Top-right"),
                 ("bottom_left", "Bottom-left"),
                 ("bottom_right", "Bottom-right"),
                 (
                     "appearance",
-                    "Windows appearance and motion settings apply.",
+                    "Theme applies to the map. Native controls keep their Windows appearance. Windows contrast and motion settings apply.",
                 ),
                 (
                     "cities_unavailable",
                     "Cities requires usable city data. Open Location to download it.",
                 ),
                 ("location", "&Location…"),
+                ("status_bar", "Status bar"),
+                ("show_memory", "Show &memory use in the status bar"),
+                ("show_cpu", "Show C&PU use in the status bar"),
             ],
             Self::Connections => &[
                 ("new_connections", "New connections"),
                 ("bright", "&Bright for (seconds):"),
                 ("fade", "&Fade out (seconds):"),
                 ("traffic", "Traffic"),
+                ("filtered_software", "&Filtered software…"),
                 (
                     "activity",
                     "Measured send moves toward the destination; receive moves toward the origin. Traffic does not restart establishment brightness.",
@@ -183,7 +208,7 @@ pub fn matching_pages(search: &str) -> Vec<Page> {
         .filter(|page| {
             let synonyms = match page {
                 Page::Map => "",
-                Page::Connections => "dim brightness",
+                Page::Connections => "dim brightness filter hidden software executable",
                 Page::Location => "country dataset city dataset",
                 Page::Desktop => "wallpaper background tray display",
                 Page::ScreenSaver => "screensaver installation preview",
@@ -208,13 +233,14 @@ pub enum Field {
     Latitude,
     Longitude,
     Monitor,
+    Excluded,
 }
 
 impl Field {
     pub fn page(self) -> Page {
         match self {
             Self::Detail => Page::Map,
-            Self::Bright | Self::Fade => Page::Connections,
+            Self::Bright | Self::Fade | Self::Excluded => Page::Connections,
             Self::Latitude | Self::Longitude => Page::Location,
             Self::Monitor => Page::Desktop,
         }
@@ -230,6 +256,7 @@ pub struct Invalid {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Draft {
     pub detail: Detail,
+    pub theme: Theme,
     pub speeds: SpeedCorner,
     pub bright: String,
     pub fade: String,
@@ -238,6 +265,9 @@ pub struct Draft {
     pub longitude: String,
     pub desktop: bool,
     pub monitor: String,
+    pub excluded: Vec<String>,
+    pub show_memory: bool,
+    pub show_cpu: bool,
 }
 
 impl From<&Preferences> for Draft {
@@ -251,6 +281,7 @@ impl From<&Preferences> for Draft {
         };
         Self {
             detail: value.detail,
+            theme: value.theme,
             speeds: value.speeds,
             bright: value.bright_seconds.to_string(),
             fade: value.fade_seconds.to_string(),
@@ -259,6 +290,9 @@ impl From<&Preferences> for Draft {
             longitude: point.longitude.to_string(),
             desktop: value.desktop,
             monitor: value.monitor.clone(),
+            excluded: value.excluded.clone(),
+            show_memory: value.show_memory,
+            show_cpu: value.show_cpu,
         }
     }
 }
@@ -269,11 +303,15 @@ impl Draft {
         match page {
             Page::Map => {
                 self.detail = defaults.detail;
+                self.theme = defaults.theme;
                 self.speeds = defaults.speeds;
+                self.show_memory = defaults.show_memory;
+                self.show_cpu = defaults.show_cpu;
             }
             Page::Connections => {
                 self.bright = defaults.bright;
                 self.fade = defaults.fade;
+                self.excluded.clear();
             }
             Page::Location => {
                 self.manual = defaults.manual;
@@ -333,6 +371,25 @@ impl Draft {
                 reason: "The combined visibility duration is too large.",
             });
         }
+        if self.excluded.len() > 128
+            || self
+                .excluded
+                .iter()
+                .map(|path| path.len() + 10)
+                .sum::<usize>()
+                > 60 * 1024
+            || self.excluded.iter().enumerate().any(|(index, path)| {
+                !std::path::Path::new(path).is_absolute()
+                    || path.encode_utf16().count() > 32767
+                    || path.chars().any(char::is_control)
+                    || excludes(&self.excluded[..index], path)
+            })
+        {
+            return Err(Invalid {
+                field: Field::Excluded,
+                reason: "The filtered software list is invalid or too large. Restore entries and try again.",
+            });
+        }
         let coordinate = |text: &str, field, limit: f64| {
             text.trim()
                 .parse::<f64>()
@@ -363,14 +420,34 @@ impl Draft {
         }
         Ok(Preferences {
             detail: self.detail,
+            theme: self.theme,
             speeds: self.speeds,
             bright_seconds,
             fade_seconds,
             origin,
             desktop: self.desktop,
             monitor: self.monitor.clone(),
+            excluded: self.excluded.clone(),
+            show_memory: self.show_memory,
+            show_cpu: self.show_cpu,
         })
     }
+}
+
+pub fn excludes(paths: &[String], path: &str) -> bool {
+    if paths.is_empty() || path.is_empty() {
+        return false;
+    }
+    let path: Vec<u16> = path.encode_utf16().collect();
+    paths.iter().any(|excluded| {
+        let excluded: Vec<u16> = excluded.encode_utf16().collect();
+        // SAFETY: Both bounded UTF-16 slices remain local. Ordinal comparison
+        // follows Windows path casing without disk access or canonicalization.
+        unsafe {
+            windows::Win32::Globalization::CompareStringOrdinal(&excluded, &path, true)
+                == windows::Win32::Globalization::CSTR_EQUAL
+        }
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -456,6 +533,8 @@ mod tests {
         assert!(matching_pages("ade").is_empty());
         assert_eq!(matching_pages("  "), Page::ALL);
         assert!(caption_matches("L&ongitude (east +)", "long"));
+        assert_eq!(matching_pages("hidden software"), [Page::Connections]);
+        assert_eq!(matching_pages("memory cpu"), [Page::Map]);
     }
 
     #[test]
@@ -466,7 +545,9 @@ mod tests {
         draft.desktop = true;
         draft.monitor = r"\\.\DISPLAY8".into();
         draft.bright = "".into();
+        draft.excluded.push(r"C:\Software\browser.exe".into());
         draft.reset(Page::Connections);
+        assert!(draft.excluded.is_empty());
         assert_eq!(draft.latitude, "unfinished");
         assert!(draft.desktop);
         assert_eq!(draft.monitor, r"\\.\DISPLAY8");
@@ -525,5 +606,49 @@ mod tests {
         let id = settings.begin_save(desired.clone()).unwrap();
         settings.saved(id, Ok(()));
         assert_eq!(settings.committed, desired);
+    }
+
+    #[test]
+    fn software_exclusions_use_complete_windows_paths_with_ordinal_case() {
+        let paths = vec![r"C:\Données\Browser.exe".into()];
+        assert!(excludes(&paths, r"c:\données\BROWSER.EXE"));
+        assert!(!excludes(&paths, r"D:\Données\Browser.exe"));
+        assert!(!excludes(&paths, "Browser.exe"));
+        assert!(!excludes(&paths, ""));
+        let preferences = Preferences::default();
+        let mut draft = Draft::from(&preferences);
+        draft.excluded = paths;
+        draft.excluded.push(r"c:\données\BROWSER.EXE".into());
+        assert_eq!(
+            draft.validate(false, &preferences).unwrap_err().field,
+            Field::Excluded
+        );
+        draft.excluded = vec!["relative.exe".into()];
+        assert_eq!(
+            draft.validate(false, &preferences).unwrap_err().field,
+            Field::Excluded
+        );
+        draft.excluded = (0..3)
+            .map(|index| format!(r"C:\{index}{}", "a".repeat(21000)))
+            .collect();
+        assert_eq!(
+            draft.validate(false, &preferences).unwrap_err().field,
+            Field::Excluded
+        );
+    }
+
+    #[test]
+    fn map_reset_restores_status_preferences_without_changing_exclusions() {
+        let preferences = Preferences::default();
+        let mut draft = Draft::from(&preferences);
+        draft.show_memory = true;
+        draft.show_cpu = true;
+        draft.excluded.push(r"C:\Software\browser.exe".into());
+        let accepted = draft.validate(false, &preferences).unwrap();
+        assert!(accepted.show_memory && accepted.show_cpu);
+        assert!(draft.differs_from_defaults(Page::Map));
+        draft.reset(Page::Map);
+        assert!(!draft.show_memory && !draft.show_cpu);
+        assert_eq!(draft.excluded, accepted.excluded);
     }
 }

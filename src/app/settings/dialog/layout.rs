@@ -96,36 +96,47 @@ impl Dialog<'_> {
                     (width - left - inset).max(1),
                     bounds.bottom - bounds.top,
                 );
-                top += y(32);
+                top += (bounds.bottom - bounds.top).max(y(14)) + y(12);
                 let height = native::wrapped_height(control::item(window, IDC_NOTE), content_width)
-                    .max(y(58));
+                    .max(y(10));
                 place(IDC_NOTE, inset, top, content_width, height);
                 top += height + y(8);
             } else {
                 let height =
                     native::wrapped_height(control::item(window, IDC_SAVER_STATUS), content_width)
-                        .max(y(36));
+                        .max(y(10));
                 place(IDC_SAVER_STATUS, inset, top, content_width, height);
                 top += height + y(8);
-                for (id, preferred) in [
-                    (IDC_INSTALL_SAVER, 126),
-                    (IDC_SAVER_WINDOWS, 220),
-                    (IDC_PREVIEW_SAVER, 90),
-                ] {
-                    let button_width = x(preferred).min(content_width);
-                    let height = native::wrapped_height(
-                        control::item(window, id),
-                        (button_width - x(12)).max(1),
-                    )
+                let actions = [IDC_INSTALL_SAVER, IDC_SAVER_WINDOWS, IDC_PREVIEW_SAVER];
+                let captions = actions.map(|id| control::text(control::item(window, id)));
+                let button_width = self.fonts.get().map_or(x(220), |fonts| {
+                    native::text_width(
+                        shell,
+                        fonts.normal,
+                        &captions.each_ref().map(String::as_str),
+                    ) + x(14)
+                });
+                let button_width = button_width.max(x(126)).min(content_width);
+                let button_height = actions
+                    .iter()
+                    .map(|id| {
+                        native::wrapped_height(
+                            control::item(window, *id),
+                            (button_width - x(14)).max(1),
+                        )
+                    })
+                    .max()
+                    .unwrap_or(0)
                     .max(y(10))
-                        + y(6);
-                    place(id, inset, top, button_width, height);
-                    top += height + y(7);
+                    + y(8);
+                for id in actions {
+                    place(id, inset, top, button_width, button_height);
+                    top += button_height + y(6);
                 }
                 top += y(7);
                 let height =
                     native::wrapped_height(control::item(window, IDC_IMMEDIATE), content_width)
-                        .max(y(52));
+                        .max(y(10));
                 place(IDC_IMMEDIATE, inset, top, content_width, height);
                 top += height + y(8);
             }
@@ -143,6 +154,7 @@ impl Dialog<'_> {
                 &[
                     (IDC_DETAIL_LABEL, IDC_DETAIL, None),
                     (IDC_SPEEDS_LABEL, IDC_SPEEDS, None),
+                    (IDC_MAP_THEME_LABEL, IDC_MAP_THEME, None),
                 ],
                 106,
                 150,
@@ -220,30 +232,50 @@ impl Dialog<'_> {
         match page {
             Page::Map => {
                 top += y(10);
-                let height = text_height(IDC_NOTE, 42);
+                let height = text_height(IDC_NOTE, 10);
                 place(IDC_NOTE, inset, top, content_width, height);
                 top += height + y(8);
                 place(IDC_LOCATION_SETTINGS, inset, top, x(90), y(16));
                 top += y(24);
+                place(IDC_STATUS_SECTION, 0, top, width, y(12));
+                top += y(20);
+                for id in [IDC_SHOW_MEMORY, IDC_SHOW_CPU] {
+                    let height = native::wrapped_height(
+                        control::item(window, id),
+                        (content_width - x(12)).max(1),
+                    )
+                    .max(y(14));
+                    place(id, inset, top, content_width, height);
+                    top += height + y(6);
+                }
+                top += y(2);
             }
             Page::Connections => {
                 top += y(10);
                 place(IDC_TRAFFIC, 0, top, width, y(12));
                 top += y(20);
-                let height = text_height(IDC_NOTE, 48);
+                let height = text_height(IDC_NOTE, 10);
                 place(IDC_NOTE, inset, top, content_width, height);
                 top += height + y(8);
+                place(
+                    IDC_SOFTWARE_FILTER,
+                    inset,
+                    top,
+                    x(110).min(content_width),
+                    y(18),
+                );
+                top += y(26);
             }
             Page::Location => {
-                let height = text_height(IDC_ORIGIN_STATUS, 22);
+                let height = text_height(IDC_ORIGIN_STATUS, 10);
                 place(IDC_ORIGIN_STATUS, inset, top, content_width, height);
                 top += height + y(4);
-                let height = text_height(IDC_NOTE, 30);
+                let height = text_height(IDC_NOTE, 10);
                 place(IDC_NOTE, inset, top, content_width, height);
                 top += height + y(7);
                 place(IDC_LOCATION_DATA, 0, top, width, y(12));
                 top += y(19);
-                let height = text_height(IDC_DATA_STATUS, 26);
+                let height = text_height(IDC_DATA_STATUS, 10);
                 place(IDC_DATA_STATUS, inset, top, content_width, height);
                 top += height + y(4);
                 place(IDC_GET_CITY, inset, top, x(90), y(16));
@@ -254,7 +286,7 @@ impl Dialog<'_> {
                     place(IDC_CANCEL_CITY_DATA, x(104), top, x(90), y(16));
                 }
                 top += y(22);
-                let height = text_height(IDC_IMMEDIATE, 28);
+                let height = text_height(IDC_IMMEDIATE, 10);
                 place(IDC_IMMEDIATE, inset, top, content_width, height);
                 top += height + y(4);
             }

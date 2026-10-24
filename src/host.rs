@@ -3,6 +3,7 @@ use std::{
     cell::{Cell, OnceCell, RefCell},
     mem::size_of,
     rc::Rc,
+    time::Instant,
 };
 use windows::{
     Win32::{
@@ -10,7 +11,7 @@ use windows::{
         Graphics::Gdi::{BeginPaint, DeleteObject, EndPaint, HFONT, InvalidateRect, PAINTSTRUCT},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Controls::{ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx, SB_SETTEXTW},
+            Controls::{ICC_BAR_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx},
             HiDpi::{GetDpiForWindow, SystemParametersInfoForDpi},
             WindowsAndMessaging::*,
         },
@@ -25,6 +26,7 @@ pub(crate) mod controls;
 pub(crate) mod desktop;
 pub(crate) mod dialog;
 mod exploration;
+mod fullscreen;
 mod hosting;
 pub(crate) mod ids;
 #[cfg(test)]
@@ -47,9 +49,11 @@ mod native_settings;
 mod native_shutdown;
 mod navigation;
 pub(crate) mod screensaver;
+mod status;
 mod tray;
 
 const TRAY_MESSAGE: u32 = WM_APP + 12;
+const NAVIGATION_TIMER: usize = 2;
 
 pub(crate) fn configuration_apartment() -> Result<impl Drop> {
     initialize_controls()?;
@@ -62,6 +66,7 @@ fn initialize_controls() -> Result<()> {
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {
             dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
             dwICC: ICC_BAR_CLASSES
+                | windows::Win32::UI::Controls::ICC_PROGRESS_CLASS
                 | windows::Win32::UI::Controls::ICC_LISTVIEW_CLASSES
                 | windows::Win32::UI::Controls::ICC_UPDOWN_CLASS,
         })
@@ -75,8 +80,12 @@ struct Host {
     window: Cell<HWND>,
     map_window: Cell<HWND>,
     status: Cell<HWND>,
+    status_controls: OnceCell<status::Controls>,
     fit: Cell<HWND>,
     zoom: Cell<HWND>,
+    maximize: Cell<HWND>,
+    navigation_until: Cell<Option<Instant>>,
+    fullscreen: RefCell<Option<fullscreen::Windowed>>,
     tooltip: Cell<HWND>,
     tooltip_text: RefCell<HSTRING>,
     restore_maximized: Cell<bool>,
@@ -86,6 +95,7 @@ struct Host {
     font: Cell<Option<HFONT>>,
     failure: RefCell<Option<Error>>,
     exploration: OnceCell<crate::app::exploration::Exploration>,
+    exploration_header: OnceCell<exploration::Header>,
     view: Cell<exploration::View>,
     stacked: Cell<bool>,
     side_fraction: Cell<f64>,
@@ -110,8 +120,12 @@ pub fn run(app: Rc<Application>) -> Result<()> {
         window: Cell::new(HWND::default()),
         map_window: Cell::new(HWND::default()),
         status: Cell::new(HWND::default()),
+        status_controls: OnceCell::new(),
         fit: Cell::new(HWND::default()),
         zoom: Cell::new(HWND::default()),
+        maximize: Cell::new(HWND::default()),
+        navigation_until: Cell::new(None),
+        fullscreen: RefCell::new(None),
         tooltip: Cell::new(HWND::default()),
         tooltip_text: RefCell::new(HSTRING::new()),
         restore_maximized: Cell::new(false),
@@ -121,6 +135,7 @@ pub fn run(app: Rc<Application>) -> Result<()> {
         font: Cell::new(None),
         failure: RefCell::new(None),
         exploration: OnceCell::new(),
+        exploration_header: OnceCell::new(),
         view: Cell::new(exploration::View::Map),
         stacked: Cell::new(false),
         side_fraction: Cell::new(0.55),
@@ -207,7 +222,11 @@ pub fn run(app: Rc<Application>) -> Result<()> {
                 Default::default(),
                 w!("msctls_statusbar32"),
                 PCWSTR::null(),
-                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(windows::Win32::UI::Controls::SBARS_TOOLTIPS),
+                WS_CHILD
+                    | WS_VISIBLE
+                    | WS_CLIPCHILDREN
+                    | WS_CLIPSIBLINGS
+                    | WINDOW_STYLE(windows::Win32::UI::Controls::SBARS_TOOLTIPS),
                 0,
                 0,
                 1,
@@ -218,11 +237,13 @@ pub fn run(app: Rc<Application>) -> Result<()> {
                 None,
             )?;
             host.status.set(status);
+            host.create_status_controls(instance, window, status)?;
             let exploration =
                 crate::app::exploration::Exploration::create(window, ids::IDC_CONNECTIONS)?;
             let table = exploration.window();
             let _ = host.exploration.set(exploration);
             host.accessibility.name(table, w!("Connections"))?;
+            host.create_exploration_header(instance, window)?;
             host.create_navigation(instance, window)?;
             host.create_tooltip(instance, window, map)?;
             host.update_font()?;
@@ -348,19 +369,30 @@ impl Host {
     }
 
     fn save_window_placement(&self) {
-        let mut placement = WINDOWPLACEMENT {
+        let windowed = self
+            .fullscreen
+            .borrow()
+            .as_ref()
+            .map(|saved| saved.placement);
+        let mut placement = windowed.unwrap_or(WINDOWPLACEMENT {
             length: size_of::<WINDOWPLACEMENT>() as u32,
             ..Default::default()
-        };
-        // SAFETY: Read our live top-level HWND into initialized stack storage.
-        if unsafe { GetWindowPlacement(self.window.get(), &mut placement) }.is_ok() {
+        });
+        if windowed.is_some()
+            // SAFETY: Read our live top-level HWND into initialized stack storage.
+            || unsafe { GetWindowPlacement(self.window.get(), &mut placement) }.is_ok()
+        {
             self.app
                 .save_window_placement(crate::app::placement::Placement {
                     left: placement.rcNormalPosition.left,
                     top: placement.rcNormalPosition.top,
                     right: placement.rcNormalPosition.right,
                     bottom: placement.rcNormalPosition.bottom,
-                    maximized: self.restore_maximized.get(),
+                    maximized: if windowed.is_some() {
+                        placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
+                    } else {
+                        self.restore_maximized.get()
+                    },
                 });
         }
     }
@@ -385,6 +417,7 @@ impl Host {
                 return Ok(());
             }
             SendMessageW(self.status.get(), WM_SIZE, None, None);
+            self.refresh_status_bar()?;
             let mut client = RECT::default();
             let mut status = RECT::default();
             let mut previous = RECT::default();
@@ -395,7 +428,7 @@ impl Host {
             let height = (client.bottom - (status.bottom - status.top)).max(0);
             let (map_rect, table_rect) =
                 self.exploration_layout(width, height, GetDpiForWindow(window), fit);
-            self.place_exploration(table_rect)?;
+            self.place_exploration(table_rect);
             if self.view.get() == exploration::View::Table {
                 self.refresh_navigation();
                 return Ok(());
@@ -450,10 +483,12 @@ impl Host {
             if let Some(exploration) = self.exploration.get() {
                 exploration.font(font);
             }
+            self.exploration_font(font);
             for control in [
                 self.status.get(),
                 self.fit.get(),
                 self.zoom.get(),
+                self.maximize.get(),
                 self.tooltip.get(),
             ] {
                 if !control.is_invalid() {
@@ -465,6 +500,7 @@ impl Host {
                     );
                 }
             }
+            self.status_font(font)?;
             if let Some(previous) = self.font.replace(Some(font)) {
                 let _ = DeleteObject(previous.into());
             }
@@ -476,25 +512,6 @@ impl Host {
         if self.window.get().is_invalid() || self.status.get().is_invalid() {
             return;
         }
-        let mut activity_warning = self
-            .activity
-            .borrow()
-            .as_ref()
-            .and_then(|activity| activity.warning().map(str::to_owned))
-            .unwrap_or_default();
-        if let Some(notice) = self.notice.borrow().as_ref() {
-            activity_warning.push(' ');
-            activity_warning.push_str(notice);
-        }
-        let text = HSTRING::from(format!(
-            "{} — {} {}",
-            self.app
-                .map
-                .graphics_mode()
-                .unwrap_or("Graphics unavailable"),
-            self.app.status(),
-            activity_warning
-        ));
         let map = self.map_window.get();
         if !map.is_invalid() {
             let description = self
@@ -521,30 +538,8 @@ impl Host {
                 }
             }
         }
-        // SAFETY: This is our live status control on the UI thread. Reading its
-        // current text avoids resetting or repainting an unchanged native value.
-        unsafe {
-            let mut current = vec![0; GetWindowTextLengthW(self.status.get()).max(0) as usize + 1];
-            let length = GetWindowTextW(self.status.get(), &mut current).max(0) as usize;
-            if current[..length] == text[..] {
-                return;
-            }
-        }
-        // SAFETY: SendMessage consumes this text synchronously. No application
-        // borrow remains live and the common control owns its displayed copy.
-        unsafe {
-            SendMessageW(
-                self.status.get(),
-                SB_SETTEXTW,
-                None,
-                Some(LPARAM(text.as_ptr() as isize)),
-            );
-            SendMessageW(
-                self.status.get(),
-                windows::Win32::UI::Controls::SB_SETTIPTEXTW,
-                None,
-                Some(LPARAM(text.as_ptr() as isize)),
-            );
+        if let Err(error) = self.refresh_status_bar() {
+            self.fail(error);
         }
     }
 
@@ -753,12 +748,47 @@ unsafe extern "system" fn main_proc(
             }
             WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_SETTINGCHANGE => {
                 host.refresh_appearance();
+                host.refresh_status();
+            }
+            WM_TIMER if wparam.0 == NAVIGATION_TIMER => {
+                if let Some(until) = host.navigation_until.get()
+                    && let Some(remaining) = until.checked_duration_since(Instant::now())
+                {
+                    // A queued wake from the previous zoom must not expire a
+                    // deadline renewed by more recent input.
+                    // SAFETY: Renew only this live window's UI-thread timer.
+                    unsafe {
+                        SetTimer(
+                            Some(window),
+                            NAVIGATION_TIMER,
+                            remaining.as_millis().clamp(1, u32::MAX as u128) as u32,
+                            None,
+                        );
+                    }
+                    return LRESULT(0);
+                }
+                // SAFETY: This one-shot belongs only to the native zoom/Fit HUD.
+                unsafe {
+                    let _ = KillTimer(Some(window), NAVIGATION_TIMER);
+                }
+                host.navigation_until.set(None);
+                host.refresh_navigation();
+                host.apply_map_update(crate::map::Update {
+                    changed: true,
+                    capture: host.app.map.capture(),
+                });
+                return LRESULT(0);
             }
             WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {
-                if let Some(activity) = host.activity.borrow_mut().as_mut() {
-                    activity.message(message, wparam, lparam);
-                }
+                let idle = host
+                    .activity
+                    .borrow_mut()
+                    .as_mut()
+                    .is_some_and(|activity| activity.message(message, wparam, lparam));
                 host.refresh_activity();
+                if idle {
+                    host.app.map.trim();
+                }
                 return LRESULT(1);
             }
             activity::FOREGROUND_CHANGED => {
@@ -770,6 +800,10 @@ unsafe extern "system" fn main_proc(
             }
             WM_COMMAND => {
                 let id = wparam.0 as u16;
+                if id == ids::IDC_MAXIMIZE {
+                    host.toggle_maximize();
+                    return LRESULT(0);
+                }
                 if id == ids::IDM_CAPTURE {
                     host.app.start_capture();
                     return LRESULT(0);
@@ -884,6 +918,7 @@ unsafe extern "system" fn main_proc(
                 return LRESULT(0);
             }
             WM_DESTROY => {
+                host.detach_status();
                 if let Some(table) = host.exploration.get() {
                     host.accessibility.detach(table.window());
                     if let Some(rows) = table.take_rows() {
@@ -897,6 +932,7 @@ unsafe extern "system" fn main_proc(
                 host.status.set(HWND::default());
                 host.fit.set(HWND::default());
                 host.zoom.set(HWND::default());
+                host.maximize.set(HWND::default());
                 host.tooltip.set(HWND::default());
                 // SAFETY: Only the main presentation ends this UI message loop.
                 unsafe {

@@ -284,12 +284,14 @@ impl Fonts {
 pub fn font(window: HWND, font: HFONT) {
     // SAFETY: Font stays owned by the feature through this HWND's use.
     unsafe {
-        SendMessageW(
-            window,
-            WM_SETFONT,
-            Some(WPARAM(font.0 as usize)),
-            Some(LPARAM(1)),
-        );
+        if SendMessageW(window, WM_GETFONT, None, None).0 != font.0 as isize {
+            SendMessageW(
+                window,
+                WM_SETFONT,
+                Some(WPARAM(font.0 as usize)),
+                Some(LPARAM(1)),
+            );
+        }
     }
 }
 

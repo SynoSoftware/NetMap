@@ -1,9 +1,8 @@
 # NetMap software specification
 
-Status: Stage 1 acceptance remains open; Stage 2 implementation is authorized and underway.
-The native map, Settings, local geolocation and TCP/UDP collector are present;
-source privilege restrictions and remaining visual/resource gates are recorded
-below. Written 2026-10-22; reviewed 2026-10-23.
+Status: Both stages have integrated implementations and packaged builds;
+acceptance remains open. The checkpoint below separates delivered behavior from
+the evidence still required. Written 2026-10-22; reviewed 2026-10-23.
 
 This document owns intended product behavior, scope, technical constraints and
 acceptance criteria. It does not claim that implementation or platform checks
@@ -17,6 +16,152 @@ The [Settings specification](settings.md) owns the dialog's content tree, search
 resets, editing behavior and Goz shell porting requirements.
 
 ## Implementation status
+
+### Current acceptance checkpoint (2026-10-24)
+
+Use this checkpoint before acting on older work proposals in the history below.
+The acceptance build preceding the current user bug batch is D38B1074; its EXE/SCR, ZIP and installer hashes are
+rechecked against the packaged files. The installer has not been installed.
+The retained integrated review and affected delta reviews are complete; no
+further broad review of that unchanged implementation is required. The active
+bug batch below requires its own build and focused verification.
+
+| Required result | Evidence established | Acceptance still open |
+| --- | --- | --- |
+| Map appearance, navigation and effects | Matched source/native image families, navigation checks and twelve final-build trim/resume cases; the latter preserve the previous images byte for byte. [Map evidence](../verification/matched-map.md). | Full matched 200/larger-observation and 4K performance coverage: preserved reference runs time out. Do not repeat them unchanged or call a native-only result matched parity. Physical precision-touchpad and mixed-DPI journeys remain unverified. |
+| Whole-PC observations and truthful measured activity | Controlled IPv4/IPv6 TCP/UDP and short-child checks; real final-build broker rows, authenticated epoch replacement, exact selection clearance and natural collector exits. [Collection evidence](../verification/connections.md). | Broad physical-interface attribution, remaining scoped/external traffic and full lifecycle/resource coverage. Controlled loopback success does not prove every adapter/process case. Wrong-logon/remote-peer rejection is not exercised by the broker run. |
+| Efficient, bounded memory use | Ownership/allocation investigation, cold/warm measurements, repeated map/host lifetimes, MMDB residency and GPU retirement evidence; final-test 200-observation idle/active/mixed lifetime journeys complete at 1080p/4K with all 18 GPU detach checkpoints zero. No further material source-owned duplication identified in the reviewed renderer path. [Resource evidence](../verification/matched-map.md#native-200-observation-resource-coverage). | Complete product totals across concurrent live hosts/collector, 1,000-observation native coverage and unexplained sustained growth, if observed. The old lower-than-reference ceiling is superseded; neither arbitrary caps nor exhaustive attribution of every driver allocation is required. |
+| Searchable native Settings | Draft/Apply/reset/search/validation, held-save/reopen/fallback, dataset transactions, five-page accessibility readback and repeated resource checks. [Settings](../verification/settings.md) and [integrated results](../verification/stage2.md). | Physical keyboard/screen-reader, High Contrast and actual mixed-DPI behavior. Readback and simulated layout checks retain their narrower scope. |
+| Desktop and screen saver hosting | Shared map, controlled desktop recovery/host cycles, preview resize/teardown, full-screen geometry and ordinary/modal foreground suspension. [Hosting evidence](../verification/stage2.md). | Actual Explorer restart/icon interaction, standard Windows saver selection/configuration, physical dismissal, display sleep/sign-in and actual device removal/recovery. Final broker run m's saver-only duration remains incomplete despite its passing independent source checks. |
+| Connection exploration | Controlled native cells, map/list grouping, exact identity/expiry and split/focus integration; final-release real loopback same-tuple reconnect, ended/live coexistence and exact selection retirement. [Live reconnect evidence](../verification/stage2.md#live-same-tuple-reconnect-and-selection-retirement). | Physical keyboard/accessibility retains the Settings/hosting limitations above. Ordinary TCP table coverage does not establish ETW byte attribution. |
+| Build and distribution | Final Release, 107 ordinary tests, formatting, Release all-targets Clippy, portable ZIP and compiled Inno Setup installer. | Installer execution and Windows integration acceptance; compilation is not installation evidence. |
+
+Remaining work must close one of these concrete gaps. Do not restart completed
+checks because an unrelated interactive phase failed. Desktop-dependent checks
+must respect the user's working session; no new consent prompt, system setting
+change, Explorer restart or GPU reset follows from this checkpoint. Neither
+stage is accepted while its required evidence is missing.
+
+Execution checkpoint at 2026-10-24 15:59 UTC: all owned native checks are
+terminal. Session input occurred 171 ms before the read-only idle query, so
+desktop-dependent acceptance remains deferred to avoid interrupting work.
+A bounded inspection of the disposable reference confirms that its timeout
+waits for the renderer's rebuild-pending flag despite arriving prepared frames;
+it does not establish a cause or justify a changed capture yet. No new product
+defect or safe replacement for the missing physical/reference evidence is
+established. Continue from the open criteria above when the required environment
+is available; do not repeat completed resource checks or unchanged source runs.
+
+### Implementation history
+
+The user bug batch is built as `5D8D5258` with 123 passing optimized regressions,
+successful native Settings/Host checks and a compiled portable/installer package.
+[Bug-batch evidence](../verification/user-bugs.md) owns its exact hashes and
+validation limits. It adds executable exclusions/restoration, process inspection,
+captured totals, clearer native UI and traffic-source ranking, plus load-path
+accumulation and explicit unknown-owner endpoint traffic. It does not silently
+accept the older platform gaps or claim a new elevated bandwidth measurement.
+
+Active user bug batch (2026-10-24): Enable whole-PC capture must request
+administrator consent for unavailable tracing and report cancellation or failure.
+Reuse the existing collector command; preserve a usable
+ordinary UI after cancellation and keep saver/preview/configuration unattended.
+City transfers need native progress, clear compressed/installed size labels,
+responsive cancellation and a readable grouped status bar. The user also reports
+intermittent UI stalls and requests a subagent diagnosis against rust-win32-ui
+and Goz's `docs/plans/window-architecture.md`.
+Lead owns `app.rs`, `app/status.rs`, `app/work.rs`, capture integration, documents
+and all builds/runs. The status-bar implementer owns `host.rs` and `host/status.rs`;
+it consumes `Application::status_bar() -> app::status::Summary` and invokes the
+existing `IDM_CANCEL_CITY` command. The download implementer owns `geolocation/dataset.rs`
+and `app/work/http.rs` and reports required Application/Work changes to lead.
+A separate read-only reviewer traces UI waits and long work, without broad
+architecture redesign or duplicate review of unchanged subsystems. One coherent
+build/check batch follows compatible fixes; existing evidence remains preserved.
+
+Final test A026FE47 completes all 36 native 200-observation resource checkpoints
+off-screen in 460.03 seconds, with valid allocation counters and all eighteen
+renderer-detach GPU totals zero. The existing wrapper's explicit native-only
+mode imports complete source destination manifests while preserving that source's
+timing failure; it produces no matched comparison. All six scene/extent model
+checks pass. One of 54 GPU timing batches retains two pending samples. No
+production change or rebuild is needed. See [native resource coverage](../verification/matched-map.md#native-200-observation-resource-coverage)
+for measurements and limits. The failed 1,000-observation source export lacks
+complete destination manifests and is rejected before launch; do not invent its
+missing expectations or treat the 200-observation result as that workload.
+
+The final-release live exploration journey now passes off-screen in
+`V:/temp/netmap-native-exploration-20261024-e/`: ten native/UIA checks, exact
+same-tuple reconnect, selected ended/live coexistence, expiry without selection
+retargeting and normal app/helper exits. A socket-only reproduction identifies
+the earlier 10048 as harness disposal ordering; closing the zero-linger sockets
+before their TcpClient wrappers fixes it without changing production code.
+The existing script's off-screen option checks placement before show and during
+the journey; no UAC, global input or Explorer change occurs. Physical input and
+scanout are outside this result. See [the scoped evidence](../verification/stage2.md#live-same-tuple-reconnect-and-selection-retirement).
+
+Memory policy update (settled, 2026-10-24): the user replaces the strict
+lower-than-reference memory gate with efficient, bounded memory use. The
+[resource acceptance criteria](#resource-acceptance) below own the revised
+contract. Preserve measured reference differences as diagnostics; earlier
+shortfall/waiver and strict-reduction conclusions in this history are superseded.
+This change does not accept unverified resource lifetimes or other stage gates.
+The actual packaged Host completes a focused off-screen notification journey
+with unchanged map HWND/view/geometry, current restricted-capture status and
+normal exit. Initial/resumed memory samples have warmup/live-fact confounds;
+they do not establish savings or a leak bound. See
+[idle evidence](../verification/matched-map.md#idle-driver-trimming-and-resumed-rendering).
+Current broker source integration is verified on D38B1074/A026FE47 in run m:
+all nine measured native cells, pause with retained exact selection, complete new
+authenticated epoch with selection cleared, both valid sequence records, final
+fixture exit zero and two natural collector exits zero. Last-subscriber process
+exit to collector exit observations are 6.65 and 8.00 seconds; collector 1's trace
+is absent from the elevated inventory before collector 2 starts. The saver exits
+zero after only 250 ms of observed subscriber-only time, so that phase and the
+overall wrapper remain incomplete. The corrected wrapper records independent
+`BrokerSourcePassed=true` without converting the saver result into a pass.
+All owned runs are terminal; no additional UAC or desktop operation is launched.
+
+Execution correction (settled, 2026-10-24): the user directs completion without
+more procedural questions. The earlier blocked checkpoint is superseded.
+Lead owns broker integration, all builds/processes and this plan; the retained
+renderer owner owns only routes.rs/device.rs for an evidence-led memory batch.
+Reuse frozen fixtures and existing checks. Collect compatible fixes before a
+build, do not repeat the integrated review, and do not request a memory waiver
+as a substitute for engineering work. Elevation remains limited to the actual
+collector requirement; no installer, GPU reset or system mutation is added.
+Current outcome batch: the corrected frozen broker attempt k waits at Windows
+consent without starting a supervisor/collector/saver. Lead stops only its exact
+owned wrapper and writes the existing stop marker, preventing delayed approval
+from starting work. No repeated prompt is launched. The retained renderer owner
+finds no further source-owned duplicate in routes/device; blanket active-frame
+purges could evict required glow caches. One cfg(test)-only cache-budget probe
+tests spare-pool retention through the existing off-screen active100/4K fixture
+before any production cache policy is considered. Optimized test FFF5154D builds
+in 96 seconds and passes 107 ordinary tests; formatting/all-targets Release
+Clippy pass. The optional 64-MiB budget is applied once and read back exactly in
+`V:/temp/netmap-cache64-offscreen-20261024-a/`; this experiment is not production
+policy. The experiment completes in 53.70 seconds: private mean 158.379 MiB
+versus prior uncapped 160.342 MiB; dedicated GPU allocation remains 128.141 MiB.
+This small difference does not justify a cap or close acceptance, so the hook is
+removed. Lead is sole builder. A separate bounded scope trace confirms both cold controls
+exclude decoded World; no geography-byte subtraction is justified.
+The retained product batch instead adds documented DXGI trimming only on the
+existing display/session/power available-to-unavailable edge. Frame wakes retire
+first; caches, targets, view and selection stay owned. A focused independent
+delta review is clean. Formatting/Release all-targets Clippy pass; final test
+build A026FE47 completes in 196 seconds and passes 107 ordinary tests. All twelve
+existing off-screen trim/resume cases pass in 28.60 seconds; every resumed BMP
+is byte-identical to its preserved pre-trim counterpart, and retained cache
+identities/target count are unchanged. No active-frame cache purge or scheduler
+is added. The normal production build completes in 71 seconds; Release D38B1074
+is 1,547,776 bytes, with byte-identical EXE/SCR, ZIP and compiled per-user Inno
+Setup installer in `artifacts/packages/20261024-143633-436-853752ab/`.
+Installer SHA-256 595869ED092FE4FD6F624A62C798D5FF8FE1F3B352E2679216AD70276195E0E1;
+ZIP E4E0355E104D2C0260C07672315523C1C9B91D6DCEA7724B86B96C2728531581.
+The installer is built, not installed. Idle savings are not quantified; current
+physical/broker and active-memory acceptance gaps remain open. All owned runs
+are terminal, and no further consent or desktop operation is launched.
 
 Current batch (2026-10-24): collector token queries and renderer allocation
 changes are built together. Formatting and all-targets Release Clippy pass;
@@ -66,11 +211,60 @@ background, use off-screen rendering where the check remains equivalent, and
 batch the necessary attended desktop/saver/input journeys into brief announced
 sessions. Preserve their acceptance criteria; avoid visible test launches while
 the user is working. All owned native test windows have exited.
-Current acceptance is blocked pending the user's availability for that brief
-attended batch. The user explicitly requests waiting until they say they are
-ready; do not launch desktop checks before then. Resume with preserved test
-AA0DEEBB and packaged A461327D, not another build or broad review. The memory
-shortfall and unverified physical/platform cases remain incomplete.
+The user resumes unattended work and requests no questions. Keep UAC and
+attended desktop checks deferred until they explicitly say they are ready.
+The existing resource fixture now has an opt-in off-screen host position, with
+actual native bounds checked outside the virtual desktop. Optimized test
+70876E40 builds once in 114 seconds and passes 107 ordinary tests; formatting,
+all-targets Release Clippy and wrapper parsing pass. Twelve visual counterparts
+complete off-screen in 23.96 seconds; root inspects all twelve native images.
+See [quiet rendering](../verification/matched-map.md#quiet-native-rendering).
+Production/package A461327D is unchanged. Off-screen control/device/map
+diagnostics complete with three checkpoints each: mean Private Bytes is 2.08,
+57.03 and 160.34 MiB respectively. This gives a 158.26-MiB deterministic map
+increment and identifies a 54.94-MiB blank-device startup increment, without
+proving on-screen equivalence or meeting lighter-memory acceptance. No new
+source matrix or profiler/elevated session runs.
+The test-only broker restart now shares its existing retirement queue and
+transfers that queue's join handle to the continuing Work owner. Creating a
+second queue could otherwise leave duplicate guards pinning each other.
+Formatting/all-targets Release Clippy pass. The user then authorizes UAC;
+optimized test 6B152D32 includes this correction and passes 107 ordinary tests
+(27 native opt-ins ignored). See the focused broker outcome below. Physical
+presentation, the complete broker journey and lighter-memory acceptance remain
+incomplete.
+The affected 100-observation idle/active/mixed resource-cycle journey now also
+completes off-screen on 70876E40: 36 checkpoints across 1080p/4K, with zero GPU
+allocation after all 18 detaches. Attached private cycle 0→2 changes range from
+−0.20 to +3.93 MiB; this single process does not establish leak freedom. One GPU
+timestamp batch has explicit gaps. See the quiet-rendering evidence above.
+No larger source baseline is retried and on-screen memory acceptance stays open.
+Latest attended checkpoint: user-authorized UAC runs h/i stop before collector
+startup on trace-inventory timeout/nonzero exit. The wrapper now preserves that
+command's raw output and exit status without changing its five-second bound.
+Run `V:/temp/netmap-native-broker-20261024-j/` on packaged A461327D and test
+6B152D32 reaches measured traffic in all nine native cells, actual production
+Capture complete status, rejected ordinary pipe writes and the corrected paused
+phase with selection retained. The saver exits during subscriber-only survival,
+so replacement-source/selection-clearance and complete acceptance remain open.
+Collector 1 exits naturally with code zero; no second collector starts. All
+owned processes are closed. No further screen-covering attempt is launched in
+this batch. Both stages remain incomplete; preserve the physical/platform and
+resource/reference gates rather than replacing them with off-screen passes.
+Offline follow-up moves ordinary product-window closure before saver startup;
+the measured native fixture bridges the collector subscription until the saver
+starts. This avoids closing another visible window during the saver's
+deactivation-sensitive phase. The eleven-second survival and five-second grace
+assertions are unchanged. Parsing/diff checks pass, but this revised order has
+not run natively and the cause of run j's dismissal remains unproven. No rebuild,
+UAC retry or additional review round is launched for this script-only change.
+Resumption checkpoint: three subsequent goal turns leave the same attended and
+resource-acceptance blockers unresolved. No owned build/test/collector is live.
+The goal is marked blocked, not complete. Resume with an idle attended broker/
+Windows session using the preserved 6B152D32 fixture and corrected wrapper, plus
+the user's resource-acceptance decision on the measured 14–15 MiB shortfall.
+Preserve larger-reference failures and all other physical/platform gates; neither
+this decision nor a broker pass by itself completes either stage.
 
 Earlier release/package checkpoint: A60AF2EB (1,540,608-byte
 EXE and byte-identical SCR). Settings accessibility passes all seven checkpoints
@@ -905,10 +1099,12 @@ The person should recognize the same map and be able to move around it in the
 same way. The work is a port with a new observation source, followed by new
 presentation modes and deeper connection exploration.
 
-The port must also pursue a lighter application, especially lower memory use
-than the existing map. Preserve the complete map while reducing avoidable
-allocation and retained resources; Rust alone is not evidence of improvement.
-The [resource acceptance criteria](#resource-acceptance) require that comparison.
+The port must use memory efficiently, with retained resources proportionate to
+the required map, observations and active presentation targets. Preserve the
+complete behavior while removing avoidable allocation, duplication and retention;
+Rust alone is not evidence of efficiency. Follow the measurable ownership and
+lifetime requirements in [resource acceptance](#resource-acceptance), using the
+existing map's measurements as comparative evidence rather than a fixed ceiling.
 
 Deliver it in two stages, in this order:
 
@@ -1175,6 +1371,10 @@ lock/sign-in behavior.
 
 In the ordinary window, clicking a destination marker or route opens the
 connections represented there.
+The table has a persistent destination caption and an **All connections** button
+above its rows. Clear remains reachable when the filter has no rows. Escape first
+clears row/destination selection, then returns to Map; F2, F3 and F4 select Map,
+Both and Table respectively.
 Country detail includes that country's observations; coordinate detail includes
 that location; an estimated destination clearly identifies its country-level
 precision. Clicking a representative population point never claims exact
@@ -1182,7 +1382,13 @@ knowledge of a connection's city.
 
 The connection list shows application/process name where accessible, PID,
 protocol, local and remote address/port, TCP state or UDP last-seen time,
-country/city precision and measured receive/send rates where available. All
+separate Country and City columns and measured receive/send rates where available.
+Do not put approximate coordinates in those cells. Compact state labels retain
+full TCP state or UDP last-seen information in the native row infotip. Show
+cumulative received/sent bytes for both connection and process, accumulated from
+accepted traffic during the current capture. Process totals survive connection
+retirement while that process remains current; loss/restricted coverage stays
+explicit and does not become a fabricated zero. All
 connections is the unfiltered entry, including unplottable endpoints. Selecting
 a row highlights the corresponding destination/route through the existing map
 selection mechanism. Escape/clear returns to all observations without moving
@@ -1200,6 +1406,66 @@ fitted-scale arrangement decision and per-orientation split proportions. All
 lists, counts, descriptions and map highlights read the same accepted snapshot.
 This stage explores local connection facts; packet content, remote-machine
 inspection, firewall controls and historical traffic recording are outside it.
+
+Captured traffic remains useful when application attribution is unavailable.
+Retain remote/local endpoints and observed bytes as explicit endpoint-traffic
+observations, with no invented process or TCP lifetime. Unknown-owner activity
+does not authorize process actions or software exclusions. It has bounded idle
+retention and reuses the normal map, table and geolocation pipeline. Missing
+measurements must not suppress other known activity in a shared destination.
+Under partial coverage, positive captured rates are lower bounds and are labeled
+accordingly; absent measurements remain unavailable. Byte conservation includes
+unknown-owner activity exactly once, separately from process totals.
+
+The map's traffic readout ranks the largest current receive sources and send
+destinations, with rate, remote IP, available city/country and application. Show
+received traffic moving toward this PC and sent traffic toward the destination;
+the legend and numeric labels explain the direction. Aggregate repeated sockets
+for the same endpoint/application and avoid double-counting the map's country and
+coordinate group representations. The table defaults to highest received rate,
+supports native rate-column sorting, and keeps those numeric columns visible
+before secondary diagnostics. A user receiving 13 MiB/s can identify contributing
+remote endpoints even when their owning application cannot be established.
+
+Event ingestion and identity settlement must keep pace independently of the
+two-second presentation cadence. Draining native events or resolving a partial
+batch must not reset the pending byte interval. Publication retains the worst
+coverage and all loss deltas across its accumulation passes; a later clean pass
+cannot erase a gap. Transient trace-statistics failures and old malformed records
+must not permanently poison later clean measurement intervals.
+
+Double-click/Enter on a known live process opens Process Explorer with that PID;
+when unavailable, open Task Manager and explain that PID selection is manual.
+The native process menu offers Explore process, Terminate process and a VirusTotal
+SHA-256 lookup. Termination validates native creation time against the same held
+process handle. VirusTotal opens a browser report and never uploads the executable.
+PID 0 is **Owner not reported**, with an explanation that a closed TCP table entry
+may no longer identify its original executable. Preserve previously observed
+owners for their genuine process/connection identity; never infer an owner from
+an endpoint, a reused PID or a remote address.
+
+**Filter out this software** hides that executable's observations from both map
+and table, without changing collection or whole-PC traffic totals. Match the full
+reported executable path using Windows ordinal case-insensitive comparison, not
+PID or basename. Unknown paths cannot be silently assigned to a filter. A map
+marker/guide shared by applications lists the contributing executables for the
+user to choose. Settings > Connections > Filtered software lists saved paths and
+restores selected/all entries through the ordinary draft/Apply transaction.
+The connection-menu addition saves through the same preference owner.
+
+The map has a native Maximize/Restore button. F11 toggles borderless full screen
+on the same window; leaving it restores the previous style, placement and view.
+The zoom/Fit overlay expires three seconds after the last zoom; feed updates do
+not renew it. Speed readouts support all four corners. System/Light/Dark changes
+the map palette only; native controls retain their supported Windows appearance,
+and High Contrast remains authoritative.
+
+The main status bar groups capture health, compact network rates/counts and active
+operation state. City downloads expose native progress and Cancel, distinguish
+compressed transfer size from installed dataset size, and show Cancelling until
+cleanup finishes. Optional Settings toggles show NetMap private memory and CPU
+share of all logical processors; label the process scope and retain full details
+in native accessibility/tooltip text. Do not treat these as collector or PC totals.
 
 From the desktop, Open map enters this normal-window exploration experience.
 Desktop icons retain their input behavior. Exploration never runs on the lock
@@ -1415,21 +1681,40 @@ do not add an alternative implementation that silently becomes the default.
 
 ## Resource acceptance
 
-Matched reference scenes must show no unexplained performance regression and no
-growth across repeated settled navigation or host-lifetime cycles. Establish
-TinyTorrent2's memory baseline before implementing the renderer. Demonstrate a
-repeatable reduction in steady-state private bytes for matched map workloads,
-beyond run-to-run variation, with working set, mapped dataset residency and
-dedicated/shared GPU memory reported alongside it. Moving allocations to another
-process or memory category does not establish a reduction.
+The memory goal is efficient, bounded use for the required behavior and workload,
+not a fixed byte count or a claim of globally optimal memory use. Acceptance
+requires:
+
+- One authoritative owner for each retained resource, with no known material
+  waste from duplication, unused frameworks or repeated allocations on frequent
+  paths. Optimize measured costs rather than adding machinery for trivial savings.
+- Caches and retained observations justified by a concrete behavior or measured
+  responsiveness benefit, with explicit invalidation and retirement. Their bounds
+  follow the workload, retention policy, viewport and active targets; this does
+  not require arbitrary numeric caps or dropping required connection facts.
+- Resources no longer needed are released through the owning lifetime. Account
+  for driver/allocator retention and warmup separately from application-owned
+  resources; investigate unexplained sustained growth across repeated settled
+  navigation and host-lifetime cycles.
+- Representative cold, warm, active, idle and repeated-lifetime measurements of
+  private bytes, working set, mapped dataset residency and dedicated/shared GPU
+  memory. Record the workload, target sizes, process scope and limitations so
+  the measurements can be reproduced and regressions investigated.
+
+Matched reference scenes must show no unexplained performance regression.
+Keep TinyTorrent2's baseline and report comparisons, including higher native
+measurements and differences in runtime/presentation scope. Being above its
+private-byte increment is not by itself a failure or proof of avoidable memory.
+Moving allocations to another process or memory category is not an optimization.
 
 Distinguish the map's contribution from the complete TinyTorrent2 application's
 cost. Report total NetMap memory, including any collector process, and measure
 the added cost of live whole-PC collection separately from deterministic map
 fixtures. A comparison against unrelated torrent features alone cannot establish
-that the map became lighter. If reduction cannot be demonstrated, report the
-measured shortfall and its cause for the user's decision before accepting the
-lighter-memory objective; bounded memory alone does not satisfy it.
+map efficiency. Assess observed costs against retained responsibilities and
+lifetime evidence, and record any concrete waste, unexplained growth or missing
+measurement as unresolved. An identified inefficiency requires a justified fix;
+an unverified area requires evidence rather than an invented target.
 
 Record actual executable size, bundled assets, optional data and runtime
 dependencies separately. Resource savings must preserve the required map

@@ -8,16 +8,16 @@ use std::{
 use windows::core::GUID;
 
 use super::super::{
-    Bytes, Counts, Coverage, Endpoint, Life, Observation, ObservationId, ProcessId, Publication,
-    Rates, Snapshot, TcpState, Tuple, Window,
-    processes::{MAX_NAME_BYTES, valid_name},
+    Bytes, Counts, Coverage, Endpoint, Life, Observation, ObservationId, Process, ProcessId,
+    Publication, Rates, Snapshot, TcpState, Tuple, Window,
+    processes::{MAX_NAME_BYTES, MAX_PATH_BYTES, valid_name, valid_path},
 };
 
 pub(super) const MAX_FRAME: usize = 16 * 1024 * 1024;
 const MAX_OBSERVATIONS: usize = 100_000;
 const MAX_LIMITATION: usize = 16 * 1024;
 const MAGIC: &[u8; 8] = b"NMAPPIPE";
-pub(super) const VERSION: u32 = 2;
+pub(super) const VERSION: u32 = 3;
 const TCP_STATES: [TcpState; 11] = [
     TcpState::Closed,
     TcpState::SynSent,
@@ -46,7 +46,7 @@ pub(super) struct Decoded {
     pub frequency: i64,
     pub snapshot: Snapshot,
     pub limitation: Option<Arc<str>>,
-    pub names: HashMap<ProcessId, Box<str>>,
+    pub processes: HashMap<ProcessId, Process>,
 }
 
 struct Writer(Vec<u8>);
@@ -142,6 +142,7 @@ pub(super) fn encode(
         snapshot.counts.udp,
         snapshot.counts.inactive_udp,
         snapshot.counts.transferring,
+        snapshot.counts.unattributed,
     ] {
         out.u32(u32::try_from(count).map_err(|_| invalid())?);
     }
@@ -150,8 +151,11 @@ pub(super) fn encode(
     out.u32(snapshot.observations.len() as u32);
     for row in snapshot.observations.iter() {
         out.u64(row.id.0);
-        out.u32(row.tuple.process.pid);
-        out.u64(row.tuple.process.generation);
+        out.byte(u8::from(row.tuple.process.is_some()));
+        if let Some(process) = row.tuple.process {
+            out.u32(process.pid);
+            out.u64(process.generation);
+        }
         out.endpoint(row.tuple.local);
         out.endpoint(row.tuple.remote);
         match row.life {
@@ -168,27 +172,45 @@ pub(super) fn encode(
                 out.byte(3);
                 out.duration(last_seen)?;
             }
+            Life::ObservedTraffic {
+                protocol,
+                last_seen,
+            } => {
+                out.byte(4);
+                out.byte(u8::from(protocol == super::super::Protocol::Udp));
+                out.duration(last_seen)?;
+            }
         }
         out.duration(row.introduced)?;
         out.bytes(row.bytes);
+        out.bytes(row.total_bytes);
+        out.bytes(row.process_bytes);
         out.rates(row.rates);
     }
     let processes: HashSet<_> = snapshot
         .observations
         .iter()
-        .map(|row| row.tuple.process)
+        .filter_map(|row| row.tuple.process)
         .collect();
-    if publication.names.len() > processes.len() {
+    if publication.processes.len() > processes.len() {
         return Err(invalid());
     }
-    out.u32(publication.names.len() as u32);
-    for (process, name) in publication.names.iter() {
+    out.u32(publication.processes.len() as u32);
+    for (process, metadata) in publication.processes.iter() {
+        let name = metadata.name.as_deref().unwrap_or("");
+        let path = metadata.path.as_deref().unwrap_or("");
         if !processes.contains(process)
-            || !valid_name(name)
+            || (!name.is_empty() && !valid_name(name))
+            || metadata.name.as_deref() == Some("")
+            || metadata.created == Some(0)
+            || metadata
+                .path
+                .as_deref()
+                .is_some_and(|path| !valid_path(path))
             || out
                 .0
                 .len()
-                .checked_add(16 + name.len())
+                .checked_add(29 + name.len() + path.len())
                 .is_none_or(|length| length > MAX_FRAME + 4)
         {
             return Err(invalid());
@@ -197,6 +219,12 @@ pub(super) fn encode(
         out.u64(process.generation);
         out.u32(name.len() as u32);
         out.0.extend(name.as_bytes());
+        out.u32(path.len() as u32);
+        out.0.extend(path.as_bytes());
+        out.byte(u8::from(metadata.created.is_some()));
+        if let Some(created) = metadata.created {
+            out.u64(created);
+        }
     }
     if out.0.len() - 4 > MAX_FRAME {
         return Err(invalid());
@@ -314,6 +342,7 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Decoded> {
         udp: input.u32()? as usize,
         inactive_udp: input.u32()? as usize,
         transferring: input.u32()? as usize,
+        unattributed: input.u32()? as usize,
     };
     let length = input.u32()? as usize;
     if length > MAX_LIMITATION {
@@ -328,6 +357,7 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Decoded> {
             .checked_add(counts.ended_tcp)
             .and_then(|sum| sum.checked_add(counts.udp))
             .and_then(|sum| sum.checked_add(counts.inactive_udp))
+            .and_then(|sum| sum.checked_add(counts.unattributed))
             != Some(length)
         || counts.transferring > length
     {
@@ -341,14 +371,21 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Decoded> {
         if id.0 == 0 || !identities.insert(id) {
             return Err(invalid());
         }
-        let process = ProcessId {
-            pid: input.u32()?,
-            generation: input.u64()?,
+        let process = match input.byte()? {
+            0 => None,
+            1 => {
+                let process = ProcessId {
+                    pid: input.u32()?,
+                    generation: input.u64()?,
+                };
+                if process.generation == 0 {
+                    return Err(invalid());
+                }
+                processes.insert(process);
+                Some(process)
+            }
+            _ => return Err(invalid()),
         };
-        if process.generation == 0 {
-            return Err(invalid());
-        }
-        processes.insert(process);
         let tuple = Tuple {
             process,
             local: input.endpoint()?,
@@ -363,11 +400,20 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Decoded> {
             3 => Life::ExpiredUdp {
                 last_seen: input.duration()?,
             },
+            4 => Life::ObservedTraffic {
+                protocol: match input.byte()? {
+                    0 => super::super::Protocol::Tcp,
+                    1 => super::super::Protocol::Udp,
+                    _ => return Err(invalid()),
+                },
+                last_seen: input.duration()?,
+            },
             _ => return Err(invalid()),
         };
         let introduced = input.duration()?;
         if introduced > interval.end
-            || matches!(life, Life::Udp { last_seen } | Life::ExpiredUdp { last_seen } if last_seen > interval.end)
+            || matches!(life, Life::Udp { last_seen } | Life::ExpiredUdp { last_seen } | Life::ObservedTraffic { last_seen, .. } if last_seen > interval.end)
+            || matches!(life, Life::ObservedTraffic { .. }) != process.is_none()
         {
             return Err(invalid());
         }
@@ -377,6 +423,8 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Decoded> {
             life,
             introduced,
             bytes: input.bytes()?,
+            total_bytes: input.bytes()?,
+            process_bytes: input.bytes()?,
             rates: input.rates()?,
         });
     }
@@ -384,7 +432,7 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Decoded> {
     if length > processes.len() {
         return Err(invalid());
     }
-    let mut names = HashMap::with_capacity(length);
+    let mut metadata = HashMap::with_capacity(length);
     for _ in 0..length {
         let process = ProcessId {
             pid: input.u32()?,
@@ -395,7 +443,41 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Decoded> {
             return Err(invalid());
         }
         let name = std::str::from_utf8(input.take(length)?).map_err(|_| invalid())?;
-        if !valid_name(name) || names.insert(process, Box::<str>::from(name)).is_some() {
+        if !name.is_empty() && !valid_name(name) {
+            return Err(invalid());
+        }
+        let name = (!name.is_empty()).then(|| Box::<str>::from(name));
+        let length = input.u32()? as usize;
+        if length > MAX_PATH_BYTES {
+            return Err(invalid());
+        }
+        let path = std::str::from_utf8(input.take(length)?).map_err(|_| invalid())?;
+        if !path.is_empty() && !valid_path(path) {
+            return Err(invalid());
+        }
+        let path = (!path.is_empty()).then(|| Box::<str>::from(path));
+        let created = match input.byte()? {
+            0 => None,
+            1 => {
+                let created = input.u64()?;
+                if created == 0 {
+                    return Err(invalid());
+                }
+                Some(created)
+            }
+            _ => return Err(invalid()),
+        };
+        if metadata
+            .insert(
+                process,
+                Process {
+                    name,
+                    path,
+                    created,
+                },
+            )
+            .is_some()
+        {
             return Err(invalid());
         }
     }
@@ -419,7 +501,7 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Decoded> {
             ambiguous_events,
         },
         limitation,
-        names,
+        processes: metadata,
     })
 }
 
@@ -433,10 +515,10 @@ mod tests {
         let row = Observation {
             id: ObservationId(7),
             tuple: Tuple {
-                process: ProcessId {
+                process: Some(ProcessId {
                     pid: 42,
                     generation: 9,
-                },
+                }),
                 local: Endpoint::new("[fe80::1%12]:50000".parse().unwrap()),
                 remote: Endpoint::new("[fe80::2%12]:443".parse().unwrap()),
             },
@@ -447,6 +529,14 @@ mod tests {
             bytes: Bytes {
                 received: 12,
                 sent: 17,
+            },
+            total_bytes: Bytes {
+                received: 120,
+                sent: 170,
+            },
+            process_bytes: Bytes {
+                received: 1200,
+                sent: 1700,
             },
             rates: None,
         };
@@ -473,9 +563,13 @@ mod tests {
             }),
             sampled: Instant::now(),
             limitation: Some("source uncertainty".into()),
-            names: Arc::new(HashMap::from([(
-                row.tuple.process,
-                Box::<str>::from("worker-Δ.exe"),
+            processes: Arc::new(HashMap::from([(
+                row.tuple.process.unwrap(),
+                Process {
+                    name: Some("worker-Δ.exe".into()),
+                    path: Some(r"C:\Apps\worker-Δ.exe".into()),
+                    created: Some(123456),
+                },
             )])),
         };
         let epoch = GUID::from_u128(1234);
@@ -495,7 +589,24 @@ mod tests {
         assert_eq!(decoded.snapshot.interval, publication.snapshot.interval);
         assert_eq!(decoded.snapshot.bytes, publication.snapshot.bytes);
         assert_eq!(decoded.limitation, publication.limitation);
-        assert_eq!(decoded.names, *publication.names);
+        assert_eq!(decoded.processes, *publication.processes);
+        let process = publication.snapshot.observations[0].tuple.process.unwrap();
+        let original_path = publication.processes[&process].path.as_deref().unwrap();
+        let mut corrupt_path = frame.to_vec();
+        let offset = corrupt_path
+            .windows(original_path.len())
+            .position(|bytes| bytes == original_path.as_bytes())
+            .unwrap();
+        corrupt_path[offset] = b'\n';
+        assert!(decode(&corrupt_path[4..]).is_err());
+        for path in ["relative.exe", "C:relative.exe", "C:\\Apps\\bad\nname.exe"] {
+            let mut malformed_path = publication.clone();
+            Arc::make_mut(&mut malformed_path.processes)
+                .get_mut(&process)
+                .unwrap()
+                .path = Some(path.into());
+            assert!(encode(&malformed_path, epoch, 8, 100, 10).is_err());
+        }
         assert!(decoded.snapshot.rates.is_none());
         for length in 0..frame.len() - 4 {
             assert!(decode(&frame[4..4 + length]).is_err());
@@ -518,16 +629,23 @@ mod tests {
         });
         let frame = encode(&invalid_rates, epoch, 8, 100, 10).unwrap();
         assert!(decode(&frame[4..]).is_err());
-        let mut malformed_name = encode(&publication, epoch, 8, 100, 10).unwrap().to_vec();
-        *malformed_name.last_mut().unwrap() = b'/';
-        assert!(decode(&malformed_name[4..]).is_err());
+        let mut malformed_name = publication.clone();
+        Arc::make_mut(&mut malformed_name.processes)
+            .get_mut(&publication.snapshot.observations[0].tuple.process.unwrap())
+            .unwrap()
+            .name = Some("invalid/name.exe".into());
+        assert!(encode(&malformed_name, epoch, 8, 100, 10).is_err());
         let mut foreign_name = publication.clone();
-        foreign_name.names = Arc::new(HashMap::from([(
+        foreign_name.processes = Arc::new(HashMap::from([(
             ProcessId {
                 pid: 42,
                 generation: 999,
             },
-            Box::<str>::from("successor.exe"),
+            Process {
+                name: Some("successor.exe".into()),
+                path: Some(r"C:\Apps\successor.exe".into()),
+                created: Some(789),
+            },
         )]));
         assert!(encode(&foreign_name, epoch, 8, 100, 10).is_err());
     }
@@ -542,22 +660,32 @@ mod tests {
             Life::ExpiredUdp {
                 last_seen: Duration::ZERO,
             },
+            Life::ObservedTraffic {
+                protocol: super::super::super::Protocol::Tcp,
+                last_seen: Duration::ZERO,
+            },
+            Life::ObservedTraffic {
+                protocol: super::super::super::Protocol::Udp,
+                last_seen: Duration::ZERO,
+            },
         ]);
         let rows: Vec<_> = lives
             .enumerate()
             .map(|(index, life)| Observation {
                 id: ObservationId(index as u64 + 1),
                 tuple: Tuple {
-                    process: ProcessId {
+                    process: (!matches!(life, Life::ObservedTraffic { .. })).then_some(ProcessId {
                         pid: 42,
                         generation: 1,
-                    },
+                    }),
                     local: Endpoint::new("127.0.0.1:50000".parse().unwrap()),
                     remote: Endpoint::new("192.168.1.2:443".parse().unwrap()),
                 },
                 life,
                 introduced: Duration::ZERO,
                 bytes: Bytes::default(),
+                total_bytes: Bytes::default(),
+                process_bytes: Bytes::default(),
                 rates: Some(Rates {
                     received: 0.0,
                     sent: 0.0,
@@ -572,6 +700,7 @@ mod tests {
                     udp: 1,
                     inactive_udp: 1,
                     transferring: 0,
+                    unattributed: 2,
                 },
                 observations: rows.clone().into(),
                 interval: Window {
@@ -590,7 +719,7 @@ mod tests {
             }),
             sampled: Instant::now(),
             limitation: None,
-            names: Arc::new(HashMap::new()),
+            processes: Arc::new(HashMap::new()),
         };
         let frame = encode(&publication, GUID::from_u128(1), 1, 0, 1).unwrap();
         let decoded = decode(&frame[4..]).unwrap();
@@ -623,7 +752,7 @@ mod tests {
             }),
             sampled: Instant::now(),
             limitation: None,
-            names: Arc::new(HashMap::new()),
+            processes: Arc::new(HashMap::new()),
         };
         let mut frame = encode(&publication, GUID::from_u128(1), 1, 0, 1)
             .unwrap()

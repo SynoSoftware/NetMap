@@ -40,9 +40,13 @@ Settings
 |   |-- Map                     | Heading: Map
 |   |                           |-- Display
 |   |                           |   |-- Detail: Countries / Cities [combo]
-|   |                           |   `-- Speeds: Top-left / Bottom-left /
-|   |                           |               Bottom-right [combo]
-|   |                           |-- Note: Windows appearance and motion settings apply
+|   |                           |   |-- Speeds: Top-left / Top-right / Bottom-left /
+|   |                           |   |           Bottom-right [combo]
+|   |                           |   |-- Map theme: Windows default / Light / Dark [combo]
+|   |                           |   |-- Show memory use in the status bar [checkbox]
+|   |                           |   `-- Show CPU use in the status bar [checkbox]
+|   |                           |-- Note: native controls retain Windows appearance;
+|   |                           |         Windows contrast and motion settings apply
 |   |                           `-- Reset [page button, lower right]
 |   |-- Connections             | Heading: Connections
 |   |                           |-- New connections
@@ -52,6 +56,8 @@ Settings
 |   |                           |   `-- Explanation: measured send/receive moves
 |   |                           |       toward destination/origin; it does not
 |   |                           |       restart establishment brightness
+|   |                           |-- Filtered software… [native list dialog]
+|   |                           |   `-- Executable paths; Restore selected / Restore all
 |   |                           `-- Reset
 |   `-- Location                | Heading: Location
 |                               |-- Map origin

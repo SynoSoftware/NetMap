@@ -5,7 +5,14 @@ use windows::{
     core::Result,
 };
 
-pub(super) fn read() -> Result<Palette> {
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Palettes {
+    pub system: Palette,
+    pub light: Palette,
+    pub dark: Palette,
+}
+
+pub(super) fn read() -> Result<Palettes> {
     // SAFETY: This registered worker initializes and balances its own WinRT
     // apartment; all UISettings interfaces drop before uninitialization.
     unsafe {
@@ -16,15 +23,24 @@ pub(super) fn read() -> Result<Palette> {
         let background = settings.GetColorValue(UIColorType::Background)?;
         let dark =
             u32::from(background.R) + u32::from(background.G) + u32::from(background.B) < 384;
-        let accent = settings.GetColorValue(if dark {
-            UIColorType::AccentLight3
-        } else {
-            UIColorType::AccentDark2
-        })?;
-        Ok(Palette::new(
-            dark,
-            argb(u32::from_be_bytes([accent.A, accent.R, accent.G, accent.B])),
-        ))
+        let palette = |dark| -> Result<Palette> {
+            let accent = settings.GetColorValue(if dark {
+                UIColorType::AccentLight3
+            } else {
+                UIColorType::AccentDark2
+            })?;
+            Ok(Palette::new(
+                dark,
+                argb(u32::from_be_bytes([accent.A, accent.R, accent.G, accent.B])),
+            ))
+        };
+        let light = palette(false)?;
+        let dark_palette = palette(true)?;
+        Ok(Palettes {
+            system: if dark { dark_palette } else { light },
+            light,
+            dark: dark_palette,
+        })
     })();
     // SAFETY: All apartment-affine objects were scoped inside the closure.
     unsafe {

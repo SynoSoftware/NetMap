@@ -32,6 +32,7 @@ pub(crate) mod native_checks;
 mod origin;
 pub(crate) mod placement;
 pub(crate) mod settings;
+pub(crate) mod status;
 mod storage;
 pub(crate) mod work;
 pub const REFRESH_MESSAGE: u32 = WM_APP + 2;
@@ -51,7 +52,10 @@ pub struct Application {
     monitors: RefCell<Vec<(String, bool)>>,
     saver_status: RefCell<String>,
     saver_pending: Cell<bool>,
-    capture_pending: Cell<bool>,
+    capture: RefCell<CaptureRequest>,
+    palettes: Cell<work::Palettes>,
+    process_action: RefCell<Option<String>>,
+    usage: Cell<work::resources::Usage>,
     connection_source: Cell<Option<work::Source>>,
     source_reset: Cell<bool>,
     work: RefCell<work::Work>,
@@ -87,6 +91,14 @@ struct SceneKey {
 enum City {
     Idle,
     Running { id: u64, phase: Phase },
+    Cancelling { id: u64 },
+    Failed(String),
+}
+
+enum CaptureRequest {
+    Idle,
+    Requesting,
+    Connecting,
     Failed(String),
 }
 
@@ -185,7 +197,7 @@ impl Application {
     }
 
     #[cfg(test)]
-    pub(crate) fn native_broker_pause(&self) -> std::io::Result<()> {
+    pub(crate) fn native_broker_pause(&self) {
         // The native check calls this outside callbacks and retains the same
         // accepted facts, selection and Endpoint across source replacement.
         self.collection_allowed.set(false);
@@ -231,7 +243,10 @@ impl Application {
             monitors: RefCell::new(Vec::new()),
             saver_status: RefCell::new("Checking screen saver availability…".into()),
             saver_pending: Cell::new(false),
-            capture_pending: Cell::new(false),
+            capture: RefCell::new(CaptureRequest::Idle),
+            palettes: Cell::new(work::Palettes::default()),
+            process_action: RefCell::new(None),
+            usage: Cell::new(work::resources::Usage::default()),
             connection_source: Cell::new(None),
             source_reset: Cell::new(false),
             work: RefCell::new(work::Work::new()),
@@ -288,11 +303,29 @@ impl Application {
     }
 
     fn accept_reply(&self, reply: work::Reply, now: Instant) {
+        let settings_changed = !matches!(
+            &reply,
+            work::Reply::Connections(_)
+                | work::Reply::Scene { .. }
+                | work::Reply::Palette(_)
+                | work::Reply::ProcessAction(_)
+        );
         let mut redraw = false;
         match reply {
             work::Reply::CaptureCommand(result) => {
-                self.capture_pending.set(false);
-                self.status.replace(match result { Ok(()) => "Whole-PC collection was requested. Waiting for the collector's verified snapshot…".into(), Err(error) => format!("Could not enable whole-PC collection: {error}") });
+                let connected =
+                    matches!(self.connection_source.get(), Some(work::Source::Broker(_)));
+                self.capture.replace(match result {
+                    Ok(()) if connected => CaptureRequest::Idle,
+                    Ok(()) => CaptureRequest::Connecting,
+                    Err(error) => CaptureRequest::Failed(error),
+                });
+            }
+            work::Reply::ProcessAction(result) => {
+                self.process_action.replace(Some(match result {
+                    Ok(message) => message,
+                    Err(error) => format!("Process action failed: {error}"),
+                }));
             }
             work::Reply::HostingInfo { monitors, saver } => {
                 self.monitors.replace(monitors);
@@ -315,11 +348,16 @@ impl Application {
                 *self.placement.borrow_mut() = placement::Restore::Ready(value);
             }
             work::Reply::Palette(palette) => {
-                let mut appearance = self.map.appearance();
-                appearance.palette = palette;
-                redraw |= self.map.set_appearance(appearance);
+                self.palettes.set(palette);
+                redraw |= self.apply_theme();
             }
             work::Reply::Connections(Ok(update)) => {
+                self.usage.set(update.usage);
+                if matches!(update.source, work::Source::Broker(_))
+                    || update.publication.snapshot.coverage == Coverage::Complete
+                {
+                    self.capture.replace(CaptureRequest::Idle);
+                }
                 if self.connection_source.replace(Some(update.source)) != Some(update.source) {
                     self.scene.set(None);
                     self.presented_scene.set(None);
@@ -331,9 +369,15 @@ impl Application {
                         update.publication.snapshot.interval.end,
                         update.publication.sampled,
                     );
+                    redraw |= self.map.set_traffic(Arc::from(""));
                 }
-                if let Some(previous) = self.exploration_rows.replace(Some(update.rows)) {
-                    self.retire_rows(previous);
+                if update.excluded.as_ref() == self.settings.borrow().committed.excluded.as_slice()
+                {
+                    if let Some(previous) = self.exploration_rows.replace(Some(update.rows)) {
+                        self.retire_rows(previous);
+                    }
+                } else {
+                    self.retire_rows(update.rows);
                 }
                 let publication = update.publication;
                 let snapshot = &publication.snapshot;
@@ -372,12 +416,13 @@ impl Application {
                     String::new()
                 };
                 *self.status.borrow_mut() = format!(
-                    "{coverage} · {} observed connections ({} TCP, {} ended TCP, {} UDP, {} inactive UDP); {} transferring with measured traffic. {traffic}{uncertain}{}",
+                    "{coverage} · {} observations ({} TCP, {} ended TCP, {} UDP, {} inactive UDP, {} endpoint traffic); {} transferring with measured traffic. {traffic}{uncertain}{}",
                     snapshot.observations.len(),
                     snapshot.counts.tcp,
                     snapshot.counts.ended_tcp,
                     snapshot.counts.udp,
                     snapshot.counts.inactive_udp,
+                    snapshot.counts.unattributed,
                     snapshot.counts.transferring,
                     publication
                         .limitation
@@ -395,6 +440,7 @@ impl Application {
                 id,
                 model,
                 rows,
+                traffic,
                 at,
                 sampled,
             } => {
@@ -414,6 +460,7 @@ impl Application {
                         self.retire_rows(previous);
                     }
                     redraw |= self.present_model(model, at, sampled);
+                    redraw |= self.map.set_traffic(traffic);
                     self.presented_scene.set(Some(id));
                     self.reconcile_inspection();
                 } else {
@@ -422,6 +469,7 @@ impl Application {
                 }
             }
             work::Reply::Preferences(result) => {
+                self.scene.set(None);
                 let loading = matches!(self.settings.borrow().phase, settings::Phase::Loading);
                 let success = result.is_ok();
                 self.settings.borrow_mut().loaded(result);
@@ -436,11 +484,15 @@ impl Application {
             }
             work::Reply::PreferencesSaved { id, result } => {
                 let before = self.settings.borrow().committed.origin;
+                let excluded = self.settings.borrow().committed.excluded.clone();
                 let accepted = self.settings.borrow_mut().saved(id, result);
                 let settings = self.settings.borrow();
                 let choice = settings.committed.origin;
                 let success = accepted && settings.error.is_none();
                 drop(settings);
+                if success && self.settings.borrow().committed.excluded != excluded {
+                    self.scene.set(None);
+                }
                 if success && (choice != before || self.origin.borrow().needs_preferences()) {
                     self.origin.borrow_mut().configure(choice, now);
                 }
@@ -479,7 +531,7 @@ impl Application {
                 }
             }
             work::Reply::CityFinished { id, result } => {
-                if matches!(*self.city.borrow(), City::Running { id: current, .. } if current == id)
+                if matches!(*self.city.borrow(), City::Running { id: current, .. } | City::Cancelling { id: current } if current == id)
                 {
                     self.city.replace(match result {
                         Ok(()) | Err(DatasetError::Cancelled) => City::Idle,
@@ -489,8 +541,12 @@ impl Application {
             }
         }
         redraw |= self.reconcile_origin(now);
+        redraw |= self.apply_theme();
         {
             let settings = self.settings.borrow();
+            self.work
+                .borrow_mut()
+                .configure_exclusions(&settings.committed.excluded);
             let highlight = Highlight {
                 bright: Duration::from_secs(settings.committed.bright_seconds),
                 fade: Duration::from_secs(settings.committed.fade_seconds),
@@ -520,7 +576,9 @@ impl Application {
         }
         self.prepare_scene();
         self.refresh_presentation(redraw);
-        self.refresh_settings();
+        if settings_changed {
+            self.refresh_settings();
+        }
     }
 
     fn refresh_presentation(&self, redraw: bool) {
@@ -553,12 +611,12 @@ impl Application {
         let Some(world) = self.map.world() else {
             return;
         };
-        let Some((snapshot, sampled, names)) =
+        let Some((snapshot, sampled, processes)) =
             self.connections.borrow().as_ref().map(|publication| {
                 (
                     Arc::clone(&publication.snapshot),
                     publication.sampled,
-                    Arc::clone(&publication.names),
+                    Arc::clone(&publication.processes),
                 )
             })
         else {
@@ -592,7 +650,8 @@ impl Application {
                 world,
                 snapshot,
                 sampled,
-                names,
+                processes,
+                excluded: Arc::from(self.settings.borrow().committed.excluded.as_slice()),
                 cities,
                 meridian: viewport.meridian,
                 scale: viewport.scale,
@@ -611,26 +670,26 @@ impl Application {
 
     pub fn status(&self) -> String {
         let mut status = self.status.borrow().clone();
+        match &*self.capture.borrow() {
+            CaptureRequest::Requesting => status.push_str(" Requesting administrator permission…"),
+            CaptureRequest::Connecting => status.push_str(" Waiting for the elevated collector…"),
+            CaptureRequest::Failed(error) => status.push_str(&format!(" {error}")),
+            CaptureRequest::Idle => {}
+        }
+        if let Some(message) = &*self.process_action.borrow() {
+            status.push_str(&format!(" {message}"));
+        }
         if let Some(error) = &self.settings.borrow().error {
             status.push_str(&format!(" {error}"));
         }
-        if let Some(publication) = self.connections.borrow().as_ref() {
-            let current = self.scene.get().is_some_and(|key| {
-                key.snapshot == Arc::as_ptr(&publication.snapshot) as usize
-                    && self
-                        .locations
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|report| report.version == key.version)
-            });
-            if current && self.presented_scene.get() == Some(self.scene_generation.get()) {
-                let unlocated = self.map.unlocated();
-                let located = publication
-                    .snapshot
-                    .observations
-                    .len()
-                    .saturating_sub(unlocated);
+        if self.connections.borrow().is_some() {
+            if let Some((located, unlocated)) = self.location_counts() {
                 status.push_str(&format!(" {located} located; {unlocated} unmapped."));
+                let traffic = self.map.traffic_description();
+                if !traffic.is_empty() {
+                    status.push_str(" Captured sources: ");
+                    status.push_str(&traffic.replace('\n', "; "));
+                }
             } else {
                 status.push_str(" Locations updating.");
             }
@@ -774,6 +833,83 @@ impl Application {
         self.source_reset.replace(false)
     }
 
+    pub(crate) fn exploration_filter_description(&self) -> Option<String> {
+        self.exploration_filter
+            .borrow()
+            .as_ref()
+            .and_then(|place| self.map.place_name(place))
+    }
+
+    pub(crate) fn inspect_process(&self, id: crate::connections::ObservationId) {
+        let target = self
+            .exploration_rows
+            .borrow()
+            .as_ref()
+            .and_then(|rows| rows.process(id));
+        if let Some(target) = target {
+            self.process_action(work::process::Action::Explore, target);
+        }
+    }
+
+    pub(crate) fn process_action(
+        &self,
+        action: work::process::Action,
+        target: work::process::Target,
+    ) {
+        let result = self
+            .work
+            .borrow_mut()
+            .process_action(action, target, self.wake.get());
+        self.process_action.replace(Some(match result {
+            Ok(()) => "Working on the selected process…".into(),
+            Err(error) => format!("Process action failed: {error}"),
+        }));
+        self.refresh_presentation(false);
+    }
+
+    pub(crate) fn exclude_software(&self, path: &str) {
+        let settings = self.preferences();
+        if !matches!(settings.phase, settings::Phase::Ready) {
+            self.process_action.replace(Some(
+                "Wait for the current settings save, then filter this software.".into(),
+            ));
+        } else if !settings::excludes(&settings.committed.excluded, path) {
+            let mut desired = settings.committed;
+            desired.excluded.push(path.to_string());
+            if self.save_preferences(desired).is_some() {
+                self.process_action.take();
+            } else {
+                self.process_action.replace(Some(
+                    "Could not add this software filter. Check Settings for details.".into(),
+                ));
+            }
+        }
+        self.refresh_presentation(false);
+    }
+
+    pub(crate) fn software_at(
+        &self,
+        position: Option<windows_numerics::Vector2>,
+    ) -> Vec<(String, Box<str>)> {
+        let place = position
+            .and_then(|position| self.map.hit(position))
+            .and_then(|key| self.map.place(&key))
+            .or_else(|| {
+                if position.is_none() {
+                    self.selected_place()
+                } else {
+                    None
+                }
+            });
+        let Some(place) = place else {
+            return Vec::new();
+        };
+        self.exploration_rows
+            .borrow()
+            .as_ref()
+            .map_or_else(Vec::new, |rows| rows.software(&place))
+    }
+
     pub fn discover_desktop(&self) {
         // A ready answer may still be awaiting Host's posted refresh. Retire it
         // before accepting a new topology request, not just while Work is busy.
@@ -838,18 +974,18 @@ impl Application {
     }
 
     pub fn start_capture(&self) {
-        if self.capture_pending.get() {
+        if matches!(*self.capture.borrow(), CaptureRequest::Requesting) {
             return;
         }
-        let result = self.work.borrow_mut().start_capture(self.wake.get());
+        let owner = self.presentation.get().unwrap_or(self.wake.get());
+        let result = self.work.borrow_mut().start_capture(self.wake.get(), owner);
         match result {
             Ok(()) => {
-                self.capture_pending.set(true);
-                self.status
-                    .replace("Requesting permission for whole-PC collection…".into());
+                self.capture.replace(CaptureRequest::Requesting);
             }
             Err(error) => {
-                self.status.replace(error.to_string());
+                self.capture
+                    .replace(CaptureRequest::Failed(error.to_string()));
             }
         }
         self.refresh_presentation(false);
@@ -879,10 +1015,11 @@ impl Application {
     pub fn city_status(&self) -> Option<String> {
         match &*self.city.borrow() {
             City::Idle => None,
+            City::Cancelling { .. } => Some("Cancelling city download…".into()),
             City::Failed(error) => Some(format!("City data: {error}.")),
             City::Running { phase, .. } => Some(match phase {
                 Phase::Downloading { bytes, total } => format!(
-                    "Downloading city data: {:.1} MiB{}.",
+                    "Downloading city archive: {:.1} MiB{} compressed.",
                     *bytes as f64 / 1048576.0,
                     total
                         .map(|total| format!(" of {:.1} MiB", total as f64 / 1048576.0))
@@ -898,7 +1035,11 @@ impl Application {
     }
 
     pub fn can_download_city(&self) -> bool {
-        self.locations.borrow().is_some() && !matches!(*self.city.borrow(), City::Running { .. })
+        self.locations.borrow().is_some()
+            && !matches!(
+                *self.city.borrow(),
+                City::Running { .. } | City::Cancelling { .. }
+            )
     }
 
     pub fn can_cancel_city(&self) -> bool {
@@ -946,6 +1087,13 @@ impl Application {
     pub fn cancel_city(&self) {
         if self.can_cancel_city() {
             self.work.borrow().cancel_city();
+            let id = match *self.city.borrow() {
+                City::Running { id, .. } => id,
+                _ => return,
+            };
+            self.city.replace(City::Cancelling { id });
+            self.refresh_presentation(false);
+            self.refresh_settings();
         }
     }
 
@@ -1163,16 +1311,18 @@ mod tests {
         let observation = Observation {
             id: ObservationId(1),
             tuple: Tuple {
-                process: ProcessId {
+                process: Some(ProcessId {
                     pid: 1,
                     generation: 1,
-                },
+                }),
                 local: Endpoint::new("127.0.0.1:1".parse().unwrap()),
                 remote: Endpoint::new("8.8.8.8:443".parse().unwrap()),
             },
             life: Life::Tcp(TcpState::Established),
             introduced: Duration::ZERO,
             bytes: Bytes::default(),
+            total_bytes: Bytes::default(),
+            process_bytes: Bytes::default(),
             rates: None,
         };
         let model = Model::arrange(

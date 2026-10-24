@@ -25,6 +25,7 @@ type Latest = Arc<Mutex<Option<Result<ConnectionUpdate, String>>>>;
 /// switching source retires old identities and never merges measurement clocks.
 pub(super) fn run(
     mut highlight: Highlight,
+    mut excluded: Arc<[String]>,
     requests: mpsc::Receiver<ConnectionCommand>,
     consumers: mpsc::SyncSender<(u64, etw::Consumer)>,
     latest: Latest,
@@ -39,9 +40,17 @@ pub(super) fn run(
     let mut rows: Option<Arc<Rows>> = None;
     let mut next_probe = Instant::now();
     let mut next_sample = Instant::now();
+    let mut next_accumulate = Instant::now();
+    let mut usage = super::resources::Sampler::new();
     while !retired.load(Ordering::Acquire) {
         while let Ok(command) = requests.try_recv() {
-            command.apply(&mut highlight, &mut rows, source, collector.as_mut());
+            command.apply(
+                &mut highlight,
+                &mut excluded,
+                &mut rows,
+                source,
+                collector.as_mut(),
+            );
         }
         if client.is_none() && Instant::now() >= next_probe {
             next_probe = Instant::now() + Duration::from_secs(5);
@@ -69,8 +78,13 @@ pub(super) fn run(
                         rows = None;
                     }
                     source = Some(current);
-                    let update =
-                        ConnectionUpdate::prepare(received.publication, current, rows.as_deref());
+                    let update = ConnectionUpdate::prepare(
+                        received.publication,
+                        current,
+                        rows.as_deref(),
+                        Arc::clone(&excluded),
+                        usage.sample(),
+                    );
                     publish(&latest, &reporter, Ok(update));
                 }
                 Err(error) => {
@@ -106,20 +120,42 @@ pub(super) fn run(
         }
         if let Some(collector) = collector.as_mut() {
             collector.poll();
+            if Instant::now() >= next_accumulate {
+                if let Err(error) = collector.accumulate() {
+                    publish(
+                        &latest,
+                        &reporter,
+                        Err(format!("Traffic collection update failed: {error}")),
+                    );
+                }
+                next_accumulate = Instant::now() + Collector::ACCUMULATE_INTERVAL;
+            }
             if Instant::now() >= next_sample {
                 let current = Source::Local(generation);
                 let result = collector
                     .sample(highlight)
                     .map(|publication| {
-                        ConnectionUpdate::prepare(publication, current, rows.as_deref())
+                        ConnectionUpdate::prepare(
+                            publication,
+                            current,
+                            rows.as_deref(),
+                            Arc::clone(&excluded),
+                            usage.sample(),
+                        )
                     })
                     .map_err(|error| error.to_string());
                 publish(&latest, &reporter, result);
                 next_sample = Instant::now() + Duration::from_secs(2);
             }
         }
-        match requests.recv_timeout(Duration::from_millis(50)) {
-            Ok(command) => command.apply(&mut highlight, &mut rows, source, collector.as_mut()),
+        match requests.recv_timeout(Collector::POLL_INTERVAL) {
+            Ok(command) => command.apply(
+                &mut highlight,
+                &mut excluded,
+                &mut rows,
+                source,
+                collector.as_mut(),
+            ),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -130,12 +166,17 @@ impl ConnectionCommand {
     fn apply(
         self,
         highlight: &mut Highlight,
+        excluded: &mut Arc<[String]>,
         rows: &mut Option<Arc<Rows>>,
         source: Option<Source>,
         collector: Option<&mut Collector>,
     ) {
         match self {
             Self::Configure(value) => *highlight = value,
+            Self::Exclude(value) => {
+                *excluded = value;
+                *rows = None;
+            }
             Self::Rows(owner, value) if source == Some(owner) => *rows = Some(value),
             Self::Failed(generation, error) if source == Some(Source::Local(generation)) => {
                 if let Some(collector) = collector {

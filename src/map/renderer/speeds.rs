@@ -7,6 +7,7 @@ use crate::{
     connections::Rates,
     map::{Prepared, SpeedCorner},
 };
+use std::sync::Arc;
 use windows::{
     Win32::Graphics::{
         Direct2D::{D2D1_DRAW_TEXT_OPTIONS_CLIP, ID2D1SolidColorBrush},
@@ -19,6 +20,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 pub(super) struct Speeds {
     factory: IDWriteFactory,
     format: IDWriteTextFormat,
+    detail_format: IDWriteTextFormat,
     caption: IDWriteTextLayout,
     ink: ID2D1SolidColorBrush,
     down: ID2D1SolidColorBrush,
@@ -28,8 +30,12 @@ pub(super) struct Speeds {
 
 struct Value {
     rates: Option<Rates>,
+    traffic: Arc<str>,
     available: f32,
+    lines: usize,
     layout: IDWriteTextLayout,
+    detail: Option<IDWriteTextLayout>,
+    detail_y: f32,
     width: f32,
     height: f32,
 }
@@ -52,8 +58,13 @@ impl Speeds {
             };
             let format = create(20.0)?;
             format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            let detail_format = create(13.0)?;
+            detail_format.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            detail_format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, 18.0, 14.0)?;
             let caption = factory.CreateTextLayout(
-                &"Speed".encode_utf16().collect::<Vec<_>>(),
+                &"Captured traffic · ↓ receive · ↑ send"
+                    .encode_utf16()
+                    .collect::<Vec<_>>(),
                 &create(12.0)?,
                 256.0,
                 20.0,
@@ -62,6 +73,7 @@ impl Speeds {
             Ok(Self {
                 factory,
                 format,
+                detail_format,
                 caption,
                 ink: device.context.CreateSolidColorBrush(&color, None)?,
                 down: device.context.CreateSolidColorBrush(&color, None)?,
@@ -73,7 +85,8 @@ impl Speeds {
 
     pub fn prepare(&mut self, prepared: &Prepared) -> Result<()> {
         let colors = prepared.appearance.colors();
-        let available = (prepared.viewport.size.X - 32.0).max(1.0);
+        let available = (prepared.viewport.size.X - 32.0).clamp(1.0, 560.0);
+        let lines = ((prepared.viewport.size.Y - 84.0) / 18.0).clamp(0.0, 7.0) as usize;
         // SAFETY: Brushes/layouts belong to this render thread; effects retain
         // their brush references. Rates are formatted only when facts change.
         unsafe {
@@ -81,7 +94,10 @@ impl Speeds {
             self.down.SetColor(&colors.download);
             self.up.SetColor(&colors.upload);
             if self.value.as_ref().is_some_and(|value| {
-                value.rates == prepared.speeds.rates && value.available == available
+                value.rates == prepared.speeds.rates
+                    && value.traffic == prepared.traffic
+                    && value.available == available
+                    && value.lines == lines
             }) {
                 return Ok(());
             }
@@ -119,12 +135,66 @@ impl Speeds {
             }
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
+            self.caption.SetMaxWidth(available)?;
+            let mut caption = DWRITE_TEXT_METRICS::default();
+            self.caption.GetMetrics(&mut caption)?;
+            let detail_y = metrics.height + 24.0;
+            let text = prepared
+                .traffic
+                .lines()
+                .take(lines)
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut detail_metrics = DWRITE_TEXT_METRICS::default();
+            let detail = if text.is_empty() {
+                None
+            } else {
+                let detail = self.factory.CreateTextLayout(
+                    &text.encode_utf16().collect::<Vec<_>>(),
+                    &self.detail_format,
+                    available,
+                    lines as f32 * 18.0,
+                )?;
+                let mut start = 0;
+                for line in text.lines() {
+                    let length = line.encode_utf16().count() as u32;
+                    let brush = if line.starts_with('↓') {
+                        &self.down
+                    } else if line.starts_with('↑') {
+                        &self.up
+                    } else {
+                        &self.ink
+                    };
+                    detail.SetDrawingEffect(
+                        brush,
+                        DWRITE_TEXT_RANGE {
+                            startPosition: start,
+                            length,
+                        },
+                    )?;
+                    start += length + 1;
+                }
+                detail.GetMetrics(&mut detail_metrics)?;
+                Some(detail)
+            };
             self.value = Some(Value {
                 rates: prepared.speeds.rates,
+                traffic: Arc::clone(&prepared.traffic),
                 available,
+                lines,
                 layout,
-                width: metrics.width.min(available),
-                height: metrics.height + 20.0,
+                detail,
+                detail_y,
+                width: metrics
+                    .width
+                    .max(caption.width)
+                    .max(detail_metrics.width)
+                    .min(available),
+                height: if detail_metrics.height > 0.0 {
+                    detail_y + detail_metrics.height
+                } else {
+                    metrics.height + 20.0
+                },
             });
         }
         Ok(())
@@ -139,12 +209,16 @@ impl Speeds {
             return;
         }
         let x = match prepared.speeds.corner {
-            SpeedCorner::BottomRight => (size.X - 16.0 - value.width).max(16.0),
-            _ => 16.0,
+            SpeedCorner::TopRight | SpeedCorner::BottomRight => {
+                (size.X - 16.0 - value.width).max(16.0)
+            }
+            SpeedCorner::TopLeft | SpeedCorner::BottomLeft => 16.0,
         };
         let mut y = match prepared.speeds.corner {
-            SpeedCorner::TopLeft => 16.0,
-            _ => (size.Y - 16.0 - value.height).max(16.0),
+            SpeedCorner::TopLeft | SpeedCorner::TopRight => 16.0,
+            SpeedCorner::BottomLeft | SpeedCorner::BottomRight => {
+                (size.Y - 16.0 - value.height).max(16.0)
+            }
         };
         if let Some(bounds) = prepared.navigation_bounds
             && x < bounds.right
@@ -157,7 +231,7 @@ impl Speeds {
                 return;
             }
         }
-        // SAFETY: Main BeginDraw is live and both text layouts are retained.
+        // SAFETY: Main BeginDraw is live and the text layouts are retained.
         unsafe {
             device.context.SetTransform(&Matrix3x2::identity());
             device.context.DrawTextLayout(
@@ -166,6 +240,14 @@ impl Speeds {
                 &self.ink,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
             );
+            if let Some(detail) = &value.detail {
+                device.context.DrawTextLayout(
+                    Vector2::new(x, y + value.detail_y),
+                    detail,
+                    &self.ink,
+                    D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                );
+            }
             device.context.DrawTextLayout(
                 Vector2::new(x, y + 20.0),
                 &value.layout,

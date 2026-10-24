@@ -173,6 +173,7 @@ pub fn build(
         }
         other => other?,
     }
+    check_cancel(cancelled)?;
     output.sync_all()?;
     drop(output);
     check_cancel(cancelled)?;
@@ -197,10 +198,12 @@ pub fn build(
         output.write_all(&buffer[..count])?;
         progress(Phase::Unpacking { bytes: total });
     }
+    check_cancel(cancelled)?;
     output.sync_all()?;
     drop(output);
     check_cancel(cancelled)?;
     progress(Phase::Validating);
+    check_cancel(cancelled)?;
     validate(&candidate)?;
     check_cancel(cancelled)?;
     Ok(candidate)

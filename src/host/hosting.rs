@@ -40,6 +40,10 @@ impl Host {
     }
 
     pub(super) fn use_desktop(&self) {
+        if let Err(error) = self.restore_fullscreen() {
+            self.hosting_error(error.to_string());
+            return;
+        }
         self.cancel_split();
         if self.on_desktop() {
             return;

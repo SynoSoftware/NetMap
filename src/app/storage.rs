@@ -55,8 +55,10 @@ impl<'a> File<'a> {
 
 fn read(path: &Path) -> io::Result<String> {
     let mut text = String::new();
-    fs::File::open(path)?.take(4097).read_to_string(&mut text)?;
-    if text.len() > 4096 {
+    fs::File::open(path)?
+        .take(65537)
+        .read_to_string(&mut text)?;
+    if text.len() > 65536 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Saved file is too large",

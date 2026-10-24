@@ -188,6 +188,12 @@ impl Renderer {
         removed
     }
 
+    pub fn trim(&self) {
+        if let Some(device) = &self.device {
+            device.trim();
+        }
+    }
+
     #[cfg(test)]
     pub fn paint(
         &mut self,

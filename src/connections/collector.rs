@@ -6,7 +6,8 @@ use std::{
 };
 
 use super::{
-    Bytes, Coverage, Event, Highlight, Model, ProcessId, Protocol, Snapshot, Table, TcpRow, Tuple,
+    Bytes, Coverage, Event, Highlight, Model, Process, ProcessId, Protocol, Snapshot, Table,
+    TcpRow, Tuple,
     etw::{self, Clock, Kind},
     processes::{Census, Processes},
     tables,
@@ -17,7 +18,7 @@ pub(crate) struct Publication {
     pub snapshot: Arc<Snapshot>,
     pub sampled: Instant,
     pub limitation: Option<Arc<str>>,
-    pub names: Arc<HashMap<ProcessId, Box<str>>>,
+    pub processes: Arc<HashMap<ProcessId, Process>>,
 }
 
 /// One native source coordinator. Work launches its consumer separately; this
@@ -35,9 +36,16 @@ pub(crate) struct Collector {
     discarded: u64,
     loss_boundary: std::time::Duration,
     unresolved_system: Bytes,
+    census: Option<Census>,
+    coverage: Coverage,
+    interval_limitation: Option<Arc<str>>,
+    malformed: u64,
+    native_losses: (u64, u64),
 }
 
 impl Collector {
+    pub const ACCUMULATE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+    pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
     #[cfg(test)]
     pub(crate) fn trace_name(&self) -> Option<String> {
         self.session.as_ref().map(etw::Session::trace_name)
@@ -64,6 +72,11 @@ impl Collector {
             discarded: 0,
             loss_boundary: std::time::Duration::ZERO,
             unresolved_system: Bytes::default(),
+            census: None,
+            coverage: Coverage::Complete,
+            interval_limitation: None,
+            malformed: 0,
+            native_losses: (0, 0),
         };
         let consumer = match etw::Session::start().and_then(|session| {
             let (consumer, events, control) = session.consumer(clock)?;
@@ -108,7 +121,7 @@ impl Collector {
         }
     }
 
-    pub fn sample(&mut self, highlight: Highlight) -> io::Result<Publication> {
+    pub fn accumulate(&mut self) -> io::Result<()> {
         let before = Census::read(self.clock);
         if let Ok(census) = &before {
             self.processes.observe(census);
@@ -120,10 +133,10 @@ impl Collector {
         }
         self.poll();
         let now = self.clock.now()?;
-        let sampled = Instant::now();
-        let (losses, malformed) = self.losses();
+        let (losses, malformed, trace_limitation) = self.losses();
         let lost = losses != self.last_losses;
-        if lost {
+        let continuity_uncertain = lost || trace_limitation.is_some();
+        if continuity_uncertain {
             self.loss_boundary = now;
             self.processes.invalidate_trace(now);
             self.model.gap(self.loss_boundary);
@@ -150,7 +163,7 @@ impl Collector {
             if let Some(process) = process {
                 rows.push(TcpRow {
                     tuple: Tuple {
-                        process,
+                        process: Some(process),
                         local: row.local,
                         remote: row.remote,
                     },
@@ -171,7 +184,7 @@ impl Collector {
             complete: complete_table,
             rows,
         });
-        if lost {
+        if continuity_uncertain {
             // Include openings and table rows first seen in this lost batch.
             self.model.gap(self.loss_boundary);
         }
@@ -184,6 +197,7 @@ impl Collector {
             || self.limitation.is_some()
             || !complete_table
             || malformed != 0
+            || trace_limitation.is_some()
         {
             Coverage::Restricted
         } else {
@@ -211,19 +225,49 @@ impl Collector {
                 })
             });
         let attribution = self.take_attribution_limitation();
+        let limitation = census_error
+            .or_else(|| self.limitation.clone())
+            .or(table_limitation)
+            .or(trace_limitation)
+            .or_else(|| {
+                if malformed != 0 {
+                    Some(
+                        "Unsupported or malformed trace records; traffic coverage is incomplete."
+                            .into(),
+                    )
+                } else if self.session.is_some() && !self.processes.has_rundown() {
+                    Some(
+                        "Waiting for process lifecycle rundown; traffic coverage is warming up."
+                            .into(),
+                    )
+                } else {
+                    attribution
+                }
+            });
+        self.coverage = interval_coverage(self.coverage, coverage);
+        if self.interval_limitation.is_none() {
+            self.interval_limitation = limitation;
+        }
+        self.census = after.ok();
+        Ok(())
+    }
+
+    pub fn sample(&mut self, highlight: Highlight) -> io::Result<Publication> {
+        self.accumulate()?;
+        let now = self.clock.now()?;
+        let sampled = Instant::now();
+        let coverage = std::mem::replace(&mut self.coverage, Coverage::Complete);
         let snapshot = Arc::new(self.model.publish(now, highlight, coverage));
-        let names = self
-            .processes
-            .names(&snapshot.observations, after.as_ref().ok(), self.clock);
+        self.model
+            .retain_processes(|process| self.processes.is_current(process));
+        let processes =
+            self.processes
+                .metadata(&snapshot.observations, self.census.as_ref(), self.clock);
         Ok(Publication {
             snapshot,
             sampled,
-            names,
-            limitation: census_error.or_else(|| self.limitation.clone()).or(table_limitation).or_else(|| {
-                if malformed != 0 { Some("Unsupported or malformed trace records; traffic coverage is incomplete.".into()) }
-                else if self.session.is_some() && !self.processes.has_rundown() { Some("Waiting for process lifecycle rundown; traffic coverage is warming up.".into()) }
-                else { attribution }
-            }),
+            processes,
+            limitation: self.interval_limitation.take(),
         })
     }
 
@@ -251,26 +295,30 @@ impl Collector {
         }
     }
 
-    fn losses(&mut self) -> ((u64, u64), u64) {
+    fn losses(&mut self) -> ((u64, u64), u64, Option<Arc<str>>) {
         let mut losses = (self.discarded, 0);
         let mut malformed = 0;
+        let mut limitation = None;
         if let Some(control) = &self.control {
             let (dropped, invalid) = control.losses();
             losses.0 += dropped + invalid;
-            malformed = invalid;
+            malformed = invalid.saturating_sub(self.malformed);
+            self.malformed = invalid;
         }
         if let Some(session) = &mut self.session {
             match session.statistics() {
                 Ok(stats) => {
-                    losses.0 += u64::from(stats.events_lost);
-                    losses.1 = u64::from(stats.buffers_lost);
+                    self.native_losses =
+                        (u64::from(stats.events_lost), u64::from(stats.buffers_lost));
                 }
                 Err(error) => {
-                    self.limitation = Some(format!("Trace coverage unavailable: {error}").into())
+                    limitation = Some(format!("Trace coverage unavailable: {error}").into())
                 }
             }
         }
-        (losses, malformed)
+        losses.0 += self.native_losses.0;
+        losses.1 = self.native_losses.1;
+        (losses, malformed, limitation)
     }
 
     fn accept(&mut self, fact: etw::Fact) {
@@ -304,7 +352,7 @@ impl Collector {
             return;
         };
         let tuple = Tuple {
-            process,
+            process: Some(process),
             local: fact.local,
             remote: fact.remote,
         };
@@ -344,6 +392,25 @@ impl Collector {
     }
 }
 
+fn interval_coverage(previous: Coverage, next: Coverage) -> Coverage {
+    match (previous, next) {
+        (
+            Coverage::Lost { events, buffers },
+            Coverage::Lost {
+                events: more_events,
+                buffers: more_buffers,
+            },
+        ) => Coverage::Lost {
+            events: events + more_events,
+            buffers: buffers + more_buffers,
+        },
+        (lost @ Coverage::Lost { .. }, _) | (_, lost @ Coverage::Lost { .. }) => lost,
+        (Coverage::Restricted, _) | (_, Coverage::Restricted) => Coverage::Restricted,
+        (Coverage::WarmingUp, _) | (_, Coverage::WarmingUp) => Coverage::WarmingUp,
+        _ => Coverage::Complete,
+    }
+}
+
 impl Drop for Collector {
     fn drop(&mut self) {
         // This worker closes consumption and its own session. Consumer retains
@@ -377,7 +444,97 @@ mod tests {
             discarded: 0,
             loss_boundary: Duration::ZERO,
             unresolved_system: Bytes::default(),
+            census: None,
+            coverage: Coverage::Complete,
+            interval_limitation: None,
+            malformed: 0,
+            native_losses: (0, 0),
         }
+    }
+
+    #[test]
+    fn subpasses_settle_more_than_the_raw_buffer_limit_without_resetting_the_two_second_byte_interval()
+     {
+        let mut source = source();
+        for moment in [Duration::ZERO, Duration::from_secs(3)] {
+            source.processes.observe(&Census {
+                window: Window {
+                    begin: moment,
+                    end: moment,
+                },
+                sequences: HashMap::from([(42, 100)]),
+            });
+        }
+        let fact = |at, kind| etw::Fact {
+            at,
+            pid: 42,
+            protocol: Protocol::Tcp,
+            local: Endpoint::new("127.0.0.1:40000".parse().unwrap()),
+            remote: Endpoint::new("127.0.0.1:443".parse().unwrap()),
+            kind,
+        };
+        source.accept(fact(Duration::from_millis(1), Kind::Opened));
+        let (sender, receiver) = std::sync::mpsc::sync_channel(4096);
+        source.events = Some(receiver);
+        for pass in 0..8 {
+            for _ in 0..2 {
+                for _ in 0..4096 {
+                    sender
+                        .try_send(etw::Record::Network(fact(
+                            Duration::from_millis(100 + pass * 200),
+                            Kind::Transfer(Bytes {
+                                received: 1,
+                                sent: 2,
+                            }),
+                        )))
+                        .unwrap();
+                }
+                source.poll();
+            }
+            let pending = source.pending.drain(..).collect();
+            source.accept_network(pending, Duration::from_secs(3));
+            source.coverage = interval_coverage(
+                source.coverage,
+                if pass == 2 {
+                    Coverage::Lost {
+                        events: 1,
+                        buffers: 0,
+                    }
+                } else {
+                    Coverage::Complete
+                },
+            );
+        }
+        assert_eq!(source.discarded, 0);
+        assert!(source.pending.is_empty());
+        let publication = source.model.publish(
+            Duration::from_secs(2),
+            Highlight {
+                bright: Duration::from_secs(10),
+                fade: Duration::from_secs(20),
+            },
+            source.coverage,
+        );
+        assert_eq!(
+            publication.coverage,
+            Coverage::Lost {
+                events: 1,
+                buffers: 0
+            }
+        );
+        assert_eq!(
+            publication.bytes,
+            Bytes {
+                received: 65536,
+                sent: 131072
+            }
+        );
+        assert_eq!(publication.total_bytes, publication.bytes);
+        assert_eq!(publication.observations[0].bytes, publication.bytes);
+        assert_eq!(
+            publication.observations[0].rates,
+            publication.bytes.rates(Duration::from_secs(2))
+        );
     }
 
     #[test]
@@ -522,7 +679,11 @@ mod tests {
         let mut assigned: Vec<_> = snapshot
             .observations
             .iter()
-            .map(|row| (row.tuple.process.pid, row.bytes.received))
+            .filter_map(|row| {
+                row.tuple
+                    .process
+                    .map(|process| (process.pid, row.bytes.received))
+            })
             .collect();
         assigned.sort_unstable();
         assert_eq!(assigned, [(4, 20), (42, 150), (43, 200), (43, 300)]);
@@ -587,6 +748,7 @@ mod tests {
             missing
                 .observations
                 .iter()
+                .filter(|row| row.tuple.process.is_some())
                 .all(|row| !row.bytes.active() && row.rates.is_none())
         );
         source.accept(fact(7, Kind::Opened));

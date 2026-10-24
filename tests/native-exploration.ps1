@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string] $Executable,
-    [Parameter(Mandatory)][string] $EvidenceDirectory
+    [Parameter(Mandatory)][string] $EvidenceDirectory,
+    [switch] $Offscreen
 )
 
 # Real TCP/table/UIA journey. Only owned loopback sockets and the launched app
@@ -34,6 +35,10 @@ using System.Text;
 public sealed class ExplorationReadChangedException : Exception {
     public ExplorationReadChangedException(string message) : base(message) { }
 }
+[ComImport, Guid("618736E0-3C3D-11CF-810C-00AA00389B71"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+interface ExplorationStatusHelp {
+    [DispId(-5008)] string this[[MarshalAs(UnmanagedType.Struct)] object child] { [return: MarshalAs(UnmanagedType.BStr)] get; }
+}
 public static class ExplorationProof {
     delegate bool Callback(IntPtr window, IntPtr parameter);
     [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
@@ -48,10 +53,38 @@ public static class ExplorationProof {
     [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr window, int id);
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr window, int command);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect bounds);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+    [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr window, uint objectId, ref Guid interfaceId, [MarshalAs(UnmanagedType.Interface)] out ExplorationStatusHelp accessible);
     [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GuiInfo info);
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
     [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr wparam, IntPtr lparam, uint flags, uint timeout, out IntPtr result);
     public static uint Owner(IntPtr window) { uint owner; GetWindowThreadProcessId(window, out owner); return owner; }
+    public static string Status(IntPtr window, uint process) {
+        if (Owner(window) != process) throw new Exception("Owned status window retired");
+        var status = GetDlgItem(window,1001);
+        if (status == IntPtr.Zero || Owner(status) != process) throw new Exception("Owned status control retired");
+        var read = System.Threading.Tasks.Task.Run(() => {
+            var iid = typeof(ExplorationStatusHelp).GUID;
+            ExplorationStatusHelp accessible;
+            Marshal.ThrowExceptionForHR(AccessibleObjectFromWindow(status,0xfffffffc,ref iid,out accessible));
+            try { return accessible[0] ?? ""; }
+            finally { Marshal.ReleaseComObject(accessible); }
+        });
+        if (!read.Wait(2000)) throw new Exception("Owned accessible status read timed out");
+        return read.GetAwaiter().GetResult();
+    }
+    public static bool Outside(IntPtr window, uint process) {
+        Rect bounds;
+        return Owner(window) == process && GetWindowRect(window,out bounds) && bounds.Right <= GetSystemMetrics(76)-32;
+    }
+    public static void StageOutside(IntPtr window, uint process) {
+        Rect bounds;
+        if (Owner(window) != process || IsWindowVisible(window) || GetSystemMetrics(78)<=0 || GetSystemMetrics(79)<=0 || !GetWindowRect(window,out bounds)) throw new Exception("Cannot stage hidden owned window");
+        int width=checked(bounds.Right-bounds.Left);
+        if (width<=0 || !SetWindowPos(window,IntPtr.Zero,checked(GetSystemMetrics(76)-width-32),GetSystemMetrics(77),0,0,0x15) || !Outside(window,process)) throw new Exception("Owned offscreen placement failed");
+    }
     public static string ClassName(IntPtr window, uint process) {
         if (window == IntPtr.Zero || Owner(window) != process) throw new Exception("Owned class-query window retired");
         var name = new StringBuilder(256);
@@ -170,7 +203,7 @@ function Cell-Text($Element) {
     $Element.Current.Name
 }
 function Grid-Cell([int] $Index, [int] $Column) {
-    if ($Index -lt 0 -or $Column -lt 0 -or $Column -ge 9) { throw 'Invalid harness cell index' }
+    if ($Index -lt 0 -or $Column -lt 0 -or $Column -ge 14) { throw 'Invalid harness cell index' }
     if ($Index -ge $script:grid.Current.RowCount) { throw [ExplorationReadChangedException]::new('Row retired or reindexed before cell read') }
     try {
         $script:grid.GetItem($Index, $Column)
@@ -196,7 +229,7 @@ function Is-Controlled($Row, [string] $State = '') {
 function Read-Row([int] $Index) {
     $count = $script:grid.Current.RowCount
     $cells = @()
-    for ($column = 0; $column -lt 9; $column++) {
+    for ($column = 0; $column -lt 14; $column++) {
         $cells += Read-Cell $Index $column
     }
     foreach ($column in 1, 2, 3, 4, 5) {
@@ -260,7 +293,7 @@ function Selected-Rows {
 function Assert-Selected([string] $State) {
     $selected = @(Selected-Rows)
     if ($selected.Count -ne 1 -or -not (Is-Controlled $selected[0] $State)) {
-        if ($State -eq 'Ended' -and $selected.Count -eq 0 -and @(Tuple-Rows | Where-Object { $_.Cells[5] -eq 'Ended' }).Count -eq 0) {
+        if ($State -eq 'Closed' -and $selected.Count -eq 0 -and @(Tuple-Rows | Where-Object { $_.Cells[5] -eq 'Closed' }).Count -eq 0) {
             throw [ExplorationReadChangedException]::new('Ended row retired between scan and selected-row read')
         }
         throw "Selection changed its controlled connection/state; expected $State"
@@ -319,13 +352,13 @@ try {
     $script:selection = $null
     if (-not $table.TryGetCurrentPattern([System.Windows.Automation.GridPattern]::Pattern, [ref]$script:grid)) { throw 'Native owner-data ListView lacks accessible GridPattern; journey blocked' }
     if (-not $table.TryGetCurrentPattern([System.Windows.Automation.SelectionPattern]::Pattern, [ref]$script:selection)) { throw 'Native owner-data ListView lacks SelectionPattern; journey blocked' }
-    if ($script:grid.Current.ColumnCount -ne 9) { throw 'Native exploration column count is not nine' }
+    if ($script:grid.Current.ColumnCount -ne 14) { throw 'Native exploration column count is not fourteen' }
     if ($table.Current.Name -cne 'Connections') { throw 'Native exploration accessible name is not Connections' }
     $result.Checks += 'Map/Table/Both visibility and focus; accessible Connections name'
     Save-State
     $script:initial = $null
     Wait-Until {
-        $candidates = @(Tuple-Rows | Where-Object { $_.Cells[5] -eq 'Established' })
+        $candidates = @(Tuple-Rows | Where-Object { $_.Cells[5] -eq 'Open' })
         if ($candidates.Count -ne 1) { return $false }
         $script:initial = $candidates[0]
         return $true
@@ -333,28 +366,31 @@ try {
     $result.Rows += $script:initial
     if ($script:initial.Cells[0] -eq 'Name unavailable' -or $script:initial.Cells[0] -notlike ($inputState.TrafficProcessName + '*')) { throw 'Accessible controlled process name missing or mismatched' }
     if ($script:initial.Cells[2] -ne 'TCP' -or $script:initial.Cells[6] -notmatch 'loopback') { throw 'Controlled TCP/loopback reason missing' }
-    foreach ($column in 7, 8) {
+    foreach ($column in 8, 9) {
         if ($script:initial.Cells[$column] -notmatch '^(Unavailable|[0-9]+ B/s)$') { throw 'Rate is neither measured nor explicitly unavailable' }
+    }
+    foreach ($column in 10, 11, 12, 13) {
+        if ($script:initial.Cells[$column] -notmatch '^(Unavailable|[0-9]+ B)$') { throw 'Observed byte total is neither numeric nor explicitly unavailable' }
     }
     $result.Checks += 'Ready process/PID/tuple/protocol/loopback reason and explicit rate availability'
     Save-State
-    Select-Controlled 'Established'
+    Select-Controlled 'Open'
     [ExplorationProof]::Post($tableWindow, $ownerId, 0x100, 0x1b)
     Wait-Until { @(Selected-Rows).Count -eq 0 } 'Queued Escape did not clear the native selection'
     $result.Checks += 'Queued Escape clears native row selection'
     Save-State
-    Select-Controlled 'Established'
+    Select-Controlled 'Open'
     Command 116
     Wait-Until { @(Selected-Rows).Count -eq 0 } 'All connections did not clear selection'
     $result.Checks += 'All connections clears native row selection'
     Save-State
     Command 114
-    Select-Controlled 'Established'
+    Select-Controlled 'Open'
     $hold = [DateTime]::UtcNow.AddSeconds(22)
     $script:readDeadline = $hold
     try {
         do {
-            Wait-Until { Assert-Selected 'Established'; return $true } 'Live selected row could not be read consistently'
+            Wait-Until { Assert-Selected 'Open'; return $true } 'Live selected row could not be read consistently'
             Start-Sleep -Milliseconds 250
         } while ([DateTime]::UtcNow -lt $hold)
     } finally { $script:readDeadline = $null }
@@ -376,20 +412,20 @@ try {
     Wait-Until { Test-Path -LiteralPath (Join-Path $EvidenceDirectory 'fresh.json') } 'Owned fresh TCP did not complete'
     $script:fresh = $null
     Wait-Until {
-        $fresh = @(Tuple-Rows | Where-Object { $_.Cells[5] -eq 'Established' })
+        $fresh = @(Tuple-Rows | Where-Object { $_.Cells[5] -eq 'Open' })
         if ($fresh.Count -ne 1) { return $false }
         if (@(Selected-Rows).Count -ne 0) { throw 'Fresh same-tuple identity inherited retired row selection' }
         $script:fresh = $fresh[0]
         return $true
     } 'Fresh controlled TCP row did not appear'
-    Select-Controlled 'Established'
+    Select-Controlled 'Open'
     $result.Checks += 'Fresh same-tuple TCP appears without inheriting retired row selection'
     Save-State
     Phase 'close-short'
     Wait-Until {
-        $ended = @(Tuple-Rows | Where-Object { $_.Cells[5] -eq 'Ended' })
+        $ended = @(Tuple-Rows | Where-Object { $_.Cells[5] -eq 'Closed' })
         if ($ended.Count -ne 1) { return $false }
-        Assert-Selected 'Ended'
+        Assert-Selected 'Closed'
         $result.Rows += $ended[0]
         return $true
     } 'Closed controlled TCP did not retain its selected ended row'
@@ -399,8 +435,8 @@ try {
     Wait-Until { Test-Path -LiteralPath (Join-Path $EvidenceDirectory 'reconnected.json') } 'Owned same-tuple reconnect did not complete'
     Wait-Until {
         $rows = @(Tuple-Rows)
-        if (@($rows | Where-Object { $_.Cells[5] -eq 'Established' }).Count -ne 1 -or @($rows | Where-Object { $_.Cells[5] -eq 'Ended' }).Count -ne 1) { return $false }
-        Assert-Selected 'Ended'
+        if (@($rows | Where-Object { $_.Cells[5] -eq 'Open' }).Count -ne 1 -or @($rows | Where-Object { $_.Cells[5] -eq 'Closed' }).Count -ne 1) { return $false }
+        Assert-Selected 'Closed'
         $result.Rows += $rows
         return $true
     } 'Ended and reconnected same-tuple rows did not coexist without retargeting selection'
@@ -408,11 +444,11 @@ try {
     Save-State
     Wait-Until {
         $rows = @(Tuple-Rows)
-        if (@($rows | Where-Object { $_.Cells[5] -eq 'Ended' }).Count -ne 0) { Assert-Selected 'Ended'; return $false }
-        if (@($rows | Where-Object { $_.Cells[5] -eq 'Established' }).Count -ne 1) { throw 'Live same-tuple successor disappeared at ended-row retirement' }
+        if (@($rows | Where-Object { $_.Cells[5] -eq 'Closed' }).Count -ne 0) { Assert-Selected 'Closed'; return $false }
+        if (@($rows | Where-Object { $_.Cells[5] -eq 'Open' }).Count -ne 1) { throw 'Live same-tuple successor disappeared at ended-row retirement' }
         $selected = @(Selected-Rows)
         if ($selected.Count -ne 0) {
-            if ($selected.Count -eq 1 -and (Is-Controlled $selected[0] 'Ended')) { throw [ExplorationReadChangedException]::new('Ended row scan and selection read straddled an update') }
+            if ($selected.Count -eq 1 -and (Is-Controlled $selected[0] 'Closed')) { throw [ExplorationReadChangedException]::new('Ended row scan and selection read straddled an update') }
             throw 'Retired row selection moved to its same-tuple successor'
         }
         $result.Rows += $rows
@@ -442,6 +478,7 @@ $result = [ordered]@{
     ExecutableSHA256 = (Get-FileHash -LiteralPath $Executable).Hash
     StartedUtc = [DateTime]::UtcNow.ToString('o')
     Passed = $false
+    Offscreen = [bool]$Offscreen
     Scope = 'Ordinary-token app; owned loopback TCP and exact HWNDs; UIA client with 120-second watchdog. No UAC, global input, Explorer or other applications changed.'
 }
 try {
@@ -467,12 +504,23 @@ try {
         if ($app.HasExited) { throw 'Owned app exited during startup' }
         $window = [ExplorationProof]::Find($app.Id)
         if ($window -ne [IntPtr]::Zero) {
+            if ($Offscreen -and -not [ExplorationProof]::IsWindowVisible($window)) {
+                if ([ExplorationProof]::Status($window,$app.Id) -notmatch 'Manual origin: 0, 0') {
+                    Start-Sleep -Milliseconds 100
+                    continue
+                }
+                # Startup restores placement before preferences/world. Consume
+                # its one-shot reply before moving the still-hidden window.
+                [ExplorationProof]::Send($window,$app.Id,0x8002) | Out-Null
+                [ExplorationProof]::StageOutside($window,$app.Id)
+            }
             [ExplorationProof]::ShowWindow($window, 4) | Out-Null
             if ([ExplorationProof]::IsWindowVisible($window)) { break }
         }
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $deadline)
     if ($window -eq [IntPtr]::Zero -or -not [ExplorationProof]::IsWindowVisible($window)) { throw 'Owned ordinary window did not initialize' }
+    if ($Offscreen -and -not [ExplorationProof]::Outside($window,$app.Id)) { throw 'Owned window was not outside the virtual desktop' }
     $inputState = [ordered]@{
         ProcessId = $app.Id
         Window = $window.ToInt64()
@@ -488,12 +536,17 @@ try {
     $handled = [Collections.Generic.HashSet[string]]::new()
     do {
         if ($app.HasExited) { throw 'Owned app exited during exploration journey' }
+        if ($Offscreen -and -not [ExplorationProof]::Outside($window,$app.Id)) { throw 'Owned window left its offscreen position' }
         $phasePath = Join-Path $EvidenceDirectory 'phase.txt'
         if (Test-Path -LiteralPath $phasePath) {
             $phase = (Get-Content -LiteralPath $phasePath -Raw).Trim()
             if (($phase -in @('close-target', 'close-short')) -and $handled.Add($phase)) {
                 $client.Client.LingerState = [Net.Sockets.LingerOption]::new($true, 0)
                 $server.Client.LingerState = [Net.Sockets.LingerOption]::new($true, 0)
+                # TcpClient.Dispose performs shutdown first. Close the sockets
+                # directly so zero linger aborts without creating TIME_WAIT.
+                $client.Client.Dispose()
+                $server.Client.Dispose()
                 $client.Dispose(); $client = $null
                 $server.Dispose(); $server = $null
             }

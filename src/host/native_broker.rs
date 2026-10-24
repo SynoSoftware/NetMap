@@ -144,29 +144,27 @@ fn journey(host: &Host) -> Result<()> {
             if publication.snapshot.coverage != Coverage::Complete {
                 return Ok(false);
             }
-            let Some((index, row)) =
-                publication
-                    .snapshot
-                    .observations
-                    .iter()
-                    .enumerate()
-                    .find(|(_, row)| {
-                        row.tuple.process.pid == std::process::id()
-                            && row.tuple.local == local
-                            && row.tuple.remote == remote
-                            && row.life == Life::Tcp(TcpState::Established)
-                            && row.bytes.received > 0
-                            && row.bytes.sent > 0
-                            && row
-                                .rates
-                                .is_some_and(|rates| rates.received > 0.0 && rates.sent > 0.0)
-                    })
-            else {
+            let Some(row) = publication.snapshot.observations.iter().find(|row| {
+                row.tuple
+                    .process
+                    .is_some_and(|process| process.pid == std::process::id())
+                    && row.tuple.local == local
+                    && row.tuple.remote == remote
+                    && row.life == Life::Tcp(TcpState::Established)
+                    && row.bytes.received > 0
+                    && row.bytes.sent > 0
+                    && row
+                        .rates
+                        .is_some_and(|rates| rates.received > 0.0 && rates.sent > 0.0)
+            }) else {
                 return Ok(false);
             };
             host.refresh_exploration();
             let table = table(host)?;
-            let cells = (0..9)
+            let index = table
+                .position(row.id)
+                .ok_or_else(|| failure("Accepted observation missing from sorted table"))?;
+            let cells = (0..14)
                 .map(|column| text(table.window(), index, column))
                 .collect::<Result<Vec<_>>>()?;
             require(
@@ -184,21 +182,29 @@ fn journey(host: &Host) -> Result<()> {
             )?;
             let rates = row.rates.unwrap();
             require(
-                cells[7] == format!("{:.0} B/s", rates.received)
-                    && cells[8] == format!("{:.0} B/s", rates.sent),
+                cells[8] == format!("{:.0} B/s", rates.received)
+                    && cells[9] == format!("{:.0} B/s", rates.sent),
                 "Native measured rates differ from accepted broker facts",
             )?;
             let name = publication
-                .names
-                .get(&row.tuple.process)
+                .processes
+                .get(&row.tuple.process.unwrap())
+                .and_then(|process| process.name.as_deref())
                 .ok_or_else(|| failure("Broker process instance name unavailable"))?;
             require(
-                cells[0] == name.as_ref() && !cells[0].is_empty(),
+                cells[0] == name && !cells[0].is_empty(),
                 "Native process name differs from accepted process instance",
             )?;
             require(
-                cells[5] == "Established",
+                cells[5] == "Open",
                 "Native state differs from accepted established TCP connection",
+            )?;
+            require(
+                cells[10] == format!("{} B", row.total_bytes.received)
+                    && cells[11] == format!("{} B", row.total_bytes.sent)
+                    && cells[12] == format!("{} B", row.process_bytes.received)
+                    && cells[13] == format!("{} B", row.process_bytes.sent),
+                "Native cumulative totals differ from accepted broker facts",
             )?;
             let item = LVITEMW {
                 mask: LVIF_STATE,
@@ -225,7 +231,7 @@ fn journey(host: &Host) -> Result<()> {
                 "Native selection did not retain exact accepted ID",
             )?;
             println!(
-                "NETMAP_BROKER_CASE {{\"phase\":\"measured\",\"epoch\":\"{epoch:?}\",\"id\":{},\"pid\":{},\"rx\":{},\"tx\":{},\"rates\":true,\"native_cells\":9}}",
+                "NETMAP_BROKER_CASE {{\"phase\":\"measured\",\"epoch\":\"{epoch:?}\",\"id\":{},\"pid\":{},\"rx\":{},\"tx\":{},\"rates\":true,\"native_cells\":14}}",
                 row.id.0,
                 std::process::id(),
                 row.bytes.received,
@@ -243,9 +249,7 @@ fn journey(host: &Host) -> Result<()> {
         "Wrapper did not request subscription retirement",
     )?;
     let (epoch1, selected) = first.unwrap();
-    host.app
-        .native_broker_pause()
-        .map_err(|e| failure(&e.to_string()))?;
+    host.app.native_broker_pause();
     require(
         table(host)?.selected() == Some(selected),
         "Pausing subscription changed retained exact selection",
@@ -317,9 +321,7 @@ fn journey(host: &Host) -> Result<()> {
         || Ok(finish.ready()),
         "Wrapper did not finish subscriber lifetime check",
     )?;
-    host.app
-        .native_broker_pause()
-        .map_err(|e| failure(&e.to_string()))?;
+    host.app.native_broker_pause();
     println!("NETMAP_BROKER_CASE {{\"phase\":\"finished\",\"ordinary_window\":true}}");
     Ok(())
 }

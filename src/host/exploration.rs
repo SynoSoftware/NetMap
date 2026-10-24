@@ -15,7 +15,70 @@ pub(super) struct SplitDrag {
     pointer: i32,
 }
 
+pub(super) struct Header {
+    filter: HWND,
+    pub(super) clear: HWND,
+}
+
 impl Host {
+    pub(super) fn create_exploration_header(
+        &self,
+        instance: HINSTANCE,
+        window: HWND,
+    ) -> Result<()> {
+        use windows::Win32::System::SystemServices::{SS_CENTERIMAGE, SS_ENDELLIPSIS};
+        // SAFETY: Ordinary native siblings use the main window's command route,
+        // font, layout and lifetime. All connections remains the sole clear command.
+        unsafe {
+            let filter = CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("All connections"),
+                WS_CHILD | WS_CLIPSIBLINGS | WINDOW_STYLE(SS_CENTERIMAGE.0 | SS_ENDELLIPSIS.0),
+                0,
+                0,
+                1,
+                1,
+                Some(window),
+                Some(HMENU(ids::IDC_EXPLORATION_FILTER as usize as *mut _)),
+                Some(instance),
+                None,
+            )?;
+            let clear = CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                w!("&All connections"),
+                WS_CHILD | WS_TABSTOP | WS_CLIPSIBLINGS,
+                0,
+                0,
+                1,
+                1,
+                Some(window),
+                Some(HMENU(ids::IDM_ALL_CONNECTIONS as usize as *mut _)),
+                Some(instance),
+                None,
+            )?;
+            let _ = self.exploration_header.set(Header { filter, clear });
+        }
+        Ok(())
+    }
+
+    pub(super) fn exploration_font(&self, font: HFONT) {
+        if let Some(header) = self.exploration_header.get() {
+            // SAFETY: Host switches these controls before releasing the old font.
+            unsafe {
+                for window in [header.filter, header.clear] {
+                    SendMessageW(
+                        window,
+                        WM_SETFONT,
+                        Some(WPARAM(font.0 as usize)),
+                        Some(LPARAM(1)),
+                    );
+                }
+            }
+        }
+    }
+
     pub(super) fn exploration_layout(
         &self,
         width: i32,
@@ -87,42 +150,52 @@ impl Host {
         }
     }
 
-    pub(super) fn place_exploration(&self, rect: RECT) -> Result<()> {
+    pub(super) fn place_exploration(&self, rect: RECT) {
         let Some(table) = self.exploration.get() else {
-            return Ok(());
+            return;
         };
-        // SAFETY: Both children belong to this UI thread; their native controls
-        // paint themselves and retain selection, column widths and scroll.
-        unsafe {
-            let _ = ShowWindow(
-                self.map_window.get(),
-                if self.view.get() == View::Table {
-                    SW_HIDE
-                } else {
-                    SW_SHOWNOACTIVATE
-                },
-            );
-            let _ = ShowWindow(
-                table.window(),
-                if self.view.get() == View::Map {
-                    SW_HIDE
-                } else {
-                    SW_SHOWNOACTIVATE
-                },
-            );
-            if self.view.get() != View::Map {
-                SetWindowPos(
-                    table.window(),
-                    None,
-                    rect.left,
-                    rect.top,
-                    (rect.right - rect.left).max(0),
-                    (rect.bottom - rect.top).max(0),
-                    SWP_NOZORDER | SWP_NOACTIVATE,
-                )?;
-            }
+        controls::visible(self.map_window.get(), self.view.get() != View::Table);
+        let visible = self.view.get() != View::Map;
+        controls::visible(table.window(), visible);
+        if let Some(header) = self.exploration_header.get() {
+            controls::visible(header.filter, visible);
+            controls::visible(header.clear, visible);
         }
-        Ok(())
+        if visible {
+            // SAFETY: Layout queries only the Host's live UI-thread window.
+            let dpi = unsafe { GetDpiForWindow(self.window.get()) }.max(96) as i32;
+            let px = |value: i32| value * dpi / 96;
+            let header_bottom = (rect.top + px(36)).min(rect.bottom);
+            let mut rectangles = vec![(
+                table.window(),
+                RECT {
+                    top: header_bottom,
+                    ..rect
+                },
+            )];
+            if let Some(header) = self.exploration_header.get() {
+                let clear_left = (rect.right - px(132)).max(rect.left);
+                rectangles.push((
+                    header.filter,
+                    RECT {
+                        left: rect.left + px(8),
+                        top: rect.top + px(4),
+                        right: (clear_left - px(8)).max(rect.left + px(8)),
+                        bottom: header_bottom - px(4),
+                    },
+                ));
+                rectangles.push((
+                    header.clear,
+                    RECT {
+                        left: clear_left,
+                        top: rect.top + px(4),
+                        right: rect.right - px(4),
+                        bottom: header_bottom - px(4),
+                    },
+                ));
+            }
+            controls::place(self.window.get(), &rectangles);
+        }
     }
 
     pub(super) fn refresh_exploration(&self) {
@@ -150,6 +223,22 @@ impl Host {
             if let Some(id) = selected {
                 self.app.reconcile_row_place(rows.place(id));
             }
+        }
+        if let Some(header) = self.exploration_header.get() {
+            let filter = self.app.exploration_filter_description();
+            controls::set_text(
+                header.filter,
+                &filter.unwrap_or_else(|| "All connections".into()),
+            );
+            controls::enable(
+                header.clear,
+                self.app.exploration_filter().is_some()
+                    || self.app.selected_place().is_some()
+                    || self
+                        .exploration
+                        .get()
+                        .is_some_and(|table| table.selected().is_some()),
+            );
         }
     }
 
@@ -217,6 +306,27 @@ impl Host {
         self.app.clear_inspection();
     }
 
+    pub(super) fn escape_exploration(&self) {
+        let selected = self.app.selected_place().is_some()
+            || self.app.exploration_filter().is_some()
+            || self
+                .exploration
+                .get()
+                .is_some_and(|table| table.selected().is_some());
+        let fullscreen = self.fullscreen.borrow().is_some();
+        if selected {
+            self.clear_exploration();
+        } else if self.view.get() != View::Map {
+            self.exploration_command(ids::IDM_MAP_ONLY);
+        } else if fullscreen {
+            if let Err(error) = self.restore_fullscreen() {
+                self.fail(error);
+            }
+        } else {
+            self.clear_exploration();
+        }
+    }
+
     pub(super) fn exploration_notification(&self, lparam: LPARAM) -> Option<LRESULT> {
         if lparam.0 == 0 {
             return None;
@@ -230,7 +340,10 @@ impl Host {
                 let place = id.and_then(|id| self.app.exploration_rows()?.place(id));
                 self.app.select_place(place);
             }
-            Some(Event::Clear) => self.clear_exploration(),
+            Some(Event::Clear) => self.escape_exploration(),
+            Some(Event::Inspect(id)) => self.app.inspect_process(id),
+            Some(Event::ProcessAction(action, target)) => self.app.process_action(action, target),
+            Some(Event::Exclude(path)) => self.app.exclude_software(&path),
             None => {}
         }
         Some(result)

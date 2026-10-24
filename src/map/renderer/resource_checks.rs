@@ -286,15 +286,24 @@ struct Window(HWND);
 
 impl Window {
     fn new(parent: Option<HWND>, width: u32, height: u32) -> Self {
+        let offscreen = parent.is_none()
+            && std::env::var("NETMAP_MAP_RESOURCE_OFFSCREEN").as_deref() == Ok("1");
+        // SAFETY: Read the current virtual-desktop extent without changing it.
+        let desktop_left = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let left = if offscreen {
+            desktop_left.saturating_sub(width as i32 + 1)
+        } else {
+            0
+        };
         // SAFETY: System STATIC class has no application callback or borrowed
         // state. Parent and child are owned by this same fixture thread.
-        Self(unsafe {
+        let window = Self(unsafe {
             CreateWindowExW(
                 WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
                 w!("STATIC"),
                 w!("NetMap map resource acceptance"),
                 WS_VISIBLE | WS_CLIPCHILDREN | if parent.is_some() { WS_CHILD } else { WS_POPUP },
-                0,
+                left,
                 0,
                 width as i32,
                 height as i32,
@@ -304,7 +313,19 @@ impl Window {
                 None,
             )
             .unwrap()
-        })
+        });
+        if offscreen {
+            let mut bounds = RECT::default();
+            // SAFETY: Query only this just-created parent. Its children remain
+            // clipped by it; target sizes and production drawing are unchanged.
+            unsafe { GetWindowRect(window.0, &mut bounds).unwrap() };
+            assert!(bounds.right < desktop_left);
+            println!(
+                "NETMAP_RESOURCE_PLACEMENT {{\"left\":{},\"top\":{},\"right\":{},\"bottom\":{},\"desktop_left\":{desktop_left}}}",
+                bounds.left, bounds.top, bounds.right, bounds.bottom
+            );
+        }
+        window
     }
 
     fn extent(&self, width: u32, height: u32) {
@@ -455,16 +476,18 @@ impl Fixture {
                     scene.observations.push(Observation {
                         id: ObservationId(scene.observations.len() as u64 + 1),
                         tuple: Tuple {
-                            process: ProcessId {
+                            process: Some(ProcessId {
                                 pid: std::process::id(),
                                 generation: 1,
-                            },
+                            }),
                             local: Endpoint::new("127.0.0.1:40000".parse().unwrap()),
                             remote: Endpoint::new(fields[1].parse().unwrap()),
                         },
                         life: Life::Tcp(TcpState::Established),
                         introduced: Duration::ZERO,
                         bytes: Bytes::default(),
+                        total_bytes: Bytes::default(),
+                        process_bytes: Bytes::default(),
                         rates: Some(Rates {
                             received: fields[5].parse().unwrap(),
                             sent: fields[6].parse().unwrap(),
@@ -580,6 +603,7 @@ impl Scene {
         let preparation_ms = started.elapsed().as_secs_f64() * 1000.0;
         let preparation_cpu_ms = cpu(true) - before;
         let prepared = Prepared {
+            traffic: Arc::from(""),
             viewport,
             world: Some(world.clone()),
             model,
@@ -1316,6 +1340,11 @@ fn visual_images(directory: &Path) {
         run.settle(&mut renderer, &mut draws);
         run.draw(&mut renderer, &mut draws);
         run.draw(&mut renderer, &mut draws);
+        let retained = renderer.native_rendering().unwrap();
+        renderer.trim();
+        run.draw(&mut renderer, &mut draws);
+        assert_eq!(renderer.native_rendering().unwrap(), retained);
+        eprintln!("NETMAP_DRIVER_TRIM_RESUME {{\"id\":\"{id}\",\"retained_caches\":true}}");
         run.check(&renderer);
         image(&renderer, &directory.join(format!("native-{id}.bmp")));
         writeln!(output, "{{\"journey\":\"visual-image\",\"schema\":1,\"id\":\"{id}\",\"file\":\"native-{id}.bmp\",\"width\":{width},\"height\":{height},\"dpi\":{dpi},\"theme\":\"{}\",\"detail\":\"{}\",\"meridian\":{},\"zoom\":{},\"ratio\":{},\"center_x\":{},\"center_y\":{},\"requested_center_x\":{},\"requested_center_y\":{},\"full_turns\":{},\"destinations\":{},\"graphics_mode\":\"{}\",\"native_clock_seconds\":60,\"bright_seconds\":86400,\"fade_seconds\":0,\"scope\":\"Full production renderer including default Speeds; imported source palette/viewport/destinations/highlight; native establishment marks differ from source idle roles; no pixel threshold\"}}", fields[20], fields[21], value(4), value(5), value(6), value(10), value(11), value(15), value(16), fields[17], run.prepared.model.destinations.len(), renderer.graphics_mode()).unwrap();

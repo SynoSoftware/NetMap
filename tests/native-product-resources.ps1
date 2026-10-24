@@ -5,12 +5,14 @@ param(
     [Parameter(Mandatory)][string] $CityDatabase,
     [Parameter(Mandatory)][string] $EvidenceDirectory,
     [switch] $MappingsOnly,
+    [switch] $IdleTrimOnly,
     [ValidateRange(90, 600)][int] $TimeoutSeconds = 240
 )
 
 # Actual release-product accounting, separate from controlled renderer fixtures.
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($IdleTrimOnly -and $MappingsOnly) { throw 'IdleTrimOnly and MappingsOnly are separate focused journeys.' }
 if ([IntPtr]::Size -ne 8) { throw 'Use 64-bit PowerShell for the native memory structures.' }
 $Executable = (Resolve-Path -LiteralPath $Executable).Path
 $CityDatabase = (Resolve-Path -LiteralPath $CityDatabase).Path
@@ -54,6 +56,18 @@ public static class ProductResources {
     [DllImport("user32.dll")] static extern bool ShowWindowAsync(IntPtr window, int command);
     [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
     [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr window, out Rect rect);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr window, out Rect rect);
+    [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int width, int height, uint flags);
+    public static bool OffscreenSupported() { return GetSystemMetrics(78)>0 && GetSystemMetrics(79)>0 && GetSystemMetrics(76)>int.MinValue+65536; }
+    public static bool Outside(IntPtr window, uint process) {
+        return Owned(window,process) && GetWindowRect(window,out var rect) && rect.Right<=GetSystemMetrics(76)-32;
+    }
+    public static void StageOutside(IntPtr window, uint process) {
+        if (!OffscreenSupported() || !Owned(window,process) || IsWindowVisible(window) || !GetWindowRect(window,out var rect)) throw new InvalidOperationException("Cannot stage the hidden owned window safely");
+        int width=checked(rect.Right-rect.Left);
+        if (width<=0 || width>65500 || !SetWindowPos(window,IntPtr.Zero,checked(GetSystemMetrics(76)-width-32),GetSystemMetrics(77),0,0,0x15) || !Outside(window,process)) throw new InvalidOperationException("Owned offscreen placement was not established before show");
+    }
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassNameW(IntPtr window, StringBuilder text, int capacity);
     [DllImport("user32.dll", SetLastError=true)] public static extern uint GetGuiResources(IntPtr process, uint kind);
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr window, uint message, IntPtr wparam, IntPtr lparam);
@@ -78,8 +92,8 @@ public static class ProductResources {
     public static void Post(IntPtr window, uint process, uint message, long wparam=0) {
         if (!Owned(window,process) || !PostMessageW(window,message,(IntPtr)wparam,IntPtr.Zero)) throw new InvalidOperationException("Owned post failed");
     }
-    public static long Send(IntPtr window, uint process, uint message) {
-        if (!Owned(window,process) || SendMessageTimeoutW(window,message,IntPtr.Zero,IntPtr.Zero,2,2000,out var result)==IntPtr.Zero) throw new InvalidOperationException("Owned numeric query timed out");
+    public static long Send(IntPtr window, uint process, uint message, long wparam=0) {
+        if (!Owned(window,process) || SendMessageTimeoutW(window,message,(IntPtr)wparam,IntPtr.Zero,2,2000,out var result)==IntPtr.Zero) throw new InvalidOperationException("Owned numeric query timed out");
         return result.ToInt64();
     }
     public static string Text(IntPtr window, uint process) {
@@ -201,11 +215,13 @@ $result = [ordered]@{
         'https://learn.microsoft.com/en-us/windows/win32/api/psapi/nf-psapi-queryworkingsetex'
     )
     MappingsOnly = [bool]$MappingsOnly
+    IdleTrimOnly = [bool]$IdleTrimOnly
     Samples = @(); Lifecycles = @(); Arms = @(); Cleanup = @(); Passed = $false
 }
 if ($MappingsOnly) {
     $result.Scope = 'One fresh ordinary-token actual city-profile product after restricted/manual-origin/local-data and visible-window readiness; one named country/city MMDB residency query after one-second settle, then owned-parent close. Read-only allocation classification distinguishes data/direct-file views from pagefile/physical views; all unknown/API/name/query errors remain unavailable. No list, Settings, Preview, GPU or nineteen-phase rerun. No residency inferred from file size.'
 }
+if ($IdleTrimOnly) { $result.Scope = 'One actual country-profile Host, shown without activation wholly outside the virtual desktop after hidden startup/one-shot placement readiness. Owned synchronous session lock/duplicate lock/unlock messages only; CPU/private/working-set/GPU allocation samples and retained map geometry/view. No physical session/power change, input, Settings, saver, UAC or full resource acceptance.' }
 $owned = [Collections.Generic.List[Diagnostics.Process]]::new()
 $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
 $savedData = $env:LOCALAPPDATA
@@ -263,6 +279,7 @@ function GPU([int] $OwnedId) {
 }
 function Sample([string] $Phase, [Diagnostics.Process] $Target = $process) {
     Check-Deadline
+    if ($IdleTrimOnly) { Require ([ProductResources]::Outside($window,$process.Id)) 'Owned Host moved into the virtual desktop.' }
     Start-Sleep -Milliseconds 1000
     $Target.Refresh()
     Require (-not $Target.HasExited) "Owned target exited before sample $Phase."
@@ -271,6 +288,7 @@ function Sample([string] $Phase, [Diagnostics.Process] $Target = $process) {
     $values = @()
     for ($index=0; $index -lt 3; $index++) {
         if ($index) { Start-Sleep -Milliseconds 500 }
+        if ($IdleTrimOnly) { Require ([ProductResources]::Outside($window,$process.Id)) 'Owned Host moved on screen during sampling.' }
         $Target.Refresh()
         $values += [ordered]@{ TimeUtc=[DateTime]::UtcNow.ToString('o'); PrivateBytes=$Target.PrivateMemorySize64; WorkingSetBytes=$Target.WorkingSet64; Handles=$Target.HandleCount; GDI=[ProductResources]::GetGuiResources($Target.Handle,0); USER=[ProductResources]::GetGuiResources($Target.Handle,1) }
     }
@@ -282,7 +300,7 @@ function Sample([string] $Phase, [Diagnostics.Process] $Target = $process) {
     $table = [ProductResources]::GetDlgItem($window,1004)
     $mapBounds=[ProductResources+Rect]::new()
     Require ([ProductResources]::GetClientRect([ProductResources]::GetDlgItem($window,1000),[ref]$mapBounds)) 'Parent map dimensions unavailable.'
-    $sample = [ordered]@{ Arm=$arm; Phase=$Phase; ProcessId=$Target.Id; StartedUtc=$Target.StartTime.ToUniversalTime().ToString('o'); SampleStartUtc=$start.ToString('o'); SampleEndUtc=$end.ToString('o'); SampleWindowMs=$duration; CpuMs=$cpuDelta; SettleMs=1000; Values=$values; ParentStatus=$status; ParentVisible=[ProductResources]::IsWindowVisible($window); ParentRows=[ProductResources]::Send($table,$process.Id,0x1004); ParentTableVisible=[ProductResources]::IsWindowVisible($table); ParentMapBounds=$mapBounds; Mappings=[ProductResources]::ReadMappings($Target.Id); GPU=(GPU $Target.Id) }
+    $sample = [ordered]@{ Arm=$arm; Phase=$Phase; ProcessId=$Target.Id; StartedUtc=$Target.StartTime.ToUniversalTime().ToString('o'); SampleStartUtc=$start.ToString('o'); SampleEndUtc=$end.ToString('o'); SampleWindowMs=$duration; CpuMs=$cpuDelta; SettleMs=1000; Values=$values; ParentStatus=$status; ParentVisible=[ProductResources]::IsWindowVisible($window); ParentRows=[ProductResources]::Send($table,$process.Id,0x1004); ParentTableVisible=[ProductResources]::IsWindowVisible($table); ParentMapBounds=$mapBounds; Mappings=$(if ($IdleTrimOnly) { @{Error='Not queried in focused idle-trim journey.'} } else { [ProductResources]::ReadMappings($Target.Id) }); GPU=(GPU $Target.Id) }
     $result.Samples += $sample
     $sample | ConvertTo-Json -Depth 8 -Compress | Add-Content -LiteralPath (Join-Path $EvidenceDirectory 'samples.jsonl') -Encoding utf8NoBOM
 }
@@ -326,7 +344,7 @@ try {
     Require (-not $administrator) 'Use an ordinary Windows token.'
     Require ($result.ExecutableSHA256 -eq $result.PrivateExecutableSHA256 -and $result.ExecutableSHA256 -eq $result.PrivateSaverSHA256) 'Private EXE/SCR copy hashes differ.'
     Require (@($result.Assets | Where-Object { $_.SHA256 -ne $_.CopySHA256 }).Count -eq 0) 'Copied product asset hashes differ.'
-    $arms = if ($MappingsOnly) { @('city') } else { @('country','city') }
+    $arms = if ($IdleTrimOnly) { @('country') } elseif ($MappingsOnly) { @('city') } else { @('country','city') }
     foreach ($armName in $arms) {
         $arm = $armName
         $profileRoot = Join-Path $EvidenceDirectory $arm
@@ -340,19 +358,45 @@ try {
             Require ((Get-FileHash -LiteralPath (Join-Path $data 'city.mmdb')).Hash -eq $cityHash) 'Isolated city copy hash differs.'
         }
         $env:LOCALAPPDATA = $profileRoot
+        if ($IdleTrimOnly) { Require ([ProductResources]::OffscreenSupported() -and -not (Test-Path -LiteralPath (Join-Path $data 'window.txt'))) 'Safe fresh hidden/offscreen startup cannot be guaranteed; no product launched.' }
         $process = Start-Process -FilePath $privateExe -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $profileRoot 'stdout.txt') -RedirectStandardError (Join-Path $profileRoot 'stderr.txt')
         $owned.Add($process)
         $armRecord = [ordered]@{ Name=$arm; ProcessId=$process.Id; StartedUtc=$process.StartTime.ToUniversalTime().ToString('o'); ReadinessUtc=$null; ExitCode=$null }
         $result.Arms += $armRecord
         Wait-Ready { $script:window=[ProductResources]::Find($process.Id,1000); $window -ne [IntPtr]::Zero } 'Owned product map did not open.'
-        [ProductResources]::Show($window,$process.Id)
-        Wait-Ready { [ProductResources]::IsWindowVisible($window) } 'Owned nonactivating main-window show did not complete.'
+        if (-not $IdleTrimOnly) {
+            [ProductResources]::Show($window,$process.Id)
+            Wait-Ready { [ProductResources]::IsWindowVisible($window) } 'Owned nonactivating main-window show did not complete.'
+        }
         Wait-Ready {
             $text=[ProductResources]::Text([ProductResources]::GetDlgItem($window,1001),$process.Id)
             $text -match 'Capture restricted' -and $text -match 'Manual origin: 0, 0' -and $text -match 'located; .* unmapped' -and $text -notmatch 'Country data (is missing|unavailable)' -and
                 ($arm -ne 'city' -or $text -match 'City data ready')
         } 'Actual restricted facts/local location readiness did not settle.'
         $armRecord.ReadinessUtc=[DateTime]::UtcNow.ToString('o')
+        if ($IdleTrimOnly) {
+            [void][ProductResources]::Send($window,$process.Id,0x8002) # Consume any pending one-shot placement after ordered startup replies.
+            [ProductResources]::StageOutside($window,$process.Id)
+            [ProductResources]::Show($window,$process.Id)
+            Wait-Ready { [ProductResources]::Outside($window,$process.Id) -and [ProductResources]::IsWindowVisible($window) } 'Owned offscreen nonactivating show failed.'
+            $map=[ProductResources]::GetDlgItem($window,1000)
+            $viewPattern='View: [^;]+; latitude [^;]+; longitude -?\d+\.\d+\.'
+            $view=[regex]::Match([ProductResources]::Text($map,$process.Id),$viewPattern).Value
+            Require ($view.Length -gt 0) 'Owned map view description unavailable.'
+            $bounds=[ProductResources+Rect]::new(); Require ([ProductResources]::GetClientRect($map,[ref]$bounds)) 'Owned map geometry unavailable.'
+            foreach ($phase in @(@('idle-before',0),@('session-unavailable',7),@('duplicate-unavailable',7),@('session-resumed',8))) {
+                if ($phase[1]) { [void][ProductResources]::Send($window,$process.Id,0x2B1,$phase[1]) }
+                Sample $phase[0]
+                $current=[ProductResources+Rect]::new()
+                Require ([ProductResources]::Outside($window,$process.Id) -and [ProductResources]::GetDlgItem($window,1000) -eq $map -and [ProductResources]::GetClientRect($map,[ref]$current) -and $current.Right -eq $bounds.Right -and $current.Bottom -eq $bounds.Bottom -and [regex]::Match([ProductResources]::Text($map,$process.Id),$viewPattern).Value -eq $view) 'Host idle/resume changed map identity/view/geometry or offscreen placement.'
+            }
+            $result.IdleTrim=@{Window=$window.ToInt64(); Map=$map.ToInt64(); View=$view; MapBounds=$bounds; SelectionScope='Neutral initial inspection; no selection command issued.'; ResumedStatus=[ProductResources]::Text([ProductResources]::GetDlgItem($window,1001),$process.Id)}
+            Require ((Get-FileHash -LiteralPath $preferences).Hash -eq $preferenceHash) 'Idle notification journey changed preferences.'
+            [ProductResources]::Post($window,$process.Id,0x10)
+            Require ($process.WaitForExit(6000) -and $process.ExitCode -eq 0) 'Owned idle-trim Host did not exit normally.'
+            $armRecord.ExitCode=$process.ExitCode; $window=[IntPtr]::Zero
+            continue
+        }
         if ($MappingsOnly) {
             Start-Sleep -Milliseconds 1000
             Check-Deadline

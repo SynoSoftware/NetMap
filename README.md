@@ -3,7 +3,7 @@
 A lightweight native Windows app that visualizes your PC's TCP/UDP connections
 and live traffic on a world map, with desktop background and screensaver modes.
 Built in Rust with Win32, porting TinyTorrent2's map without its UI framework.
-**Current state: implementation in progress.**
+**Current state: both stages implemented; acceptance remains open.**
 The executable draws the bundled world in a native GPU window and loads its
 geography away from the UI thread. Mouse wheel/double-click zoom, drag pan,
 Plus/Minus, Ctrl+Arrow pan and Ctrl+0 Fit work with native menus and controls.
@@ -17,13 +17,23 @@ Automatic origin uses a bounded public-address HTTPS request and local location
 lookup; a saved Manual origin suppresses discovery. Origin changes preserve the
 geographic view during zoom/pan. Live connection plotting and basic inspection
 are integrated. The map follows Windows appearance/motion settings, shades
-country activity and displays whole-PC speeds in the saved corner.
+country activity and displays whole-PC speeds in any of four corners. Settings
+also offers System/Light/Dark map palettes and optional NetMap memory/CPU readouts.
+Native controls keep their Windows appearance. Zoom/Fit controls disappear three
+seconds after zooming; a native Maximize/Restore button and F11 control window size.
 Window position, restored bounds and maximized state survive restart separately
 from editable preferences. The map exposes a stable accessible name and current
 description through the native HWND accessibility proxy. A native virtual
 connection table exposes the same observations, including unplottable endpoints
 and their reasons. Map/table choices and a draggable split preserve native focus
-and selection behavior. Desktop mode is opt-in, with Open map and Exit in the
+and selection behavior. F2/F3/F4 choose Map/Both/Table; **All connections** and Escape
+clear destination filters. Country and City have separate columns, and per-flow
+and per-process captured byte totals accompany the rates. Double-click opens
+Process Explorer (or Task Manager); the process menu also offers termination and
+a VirusTotal SHA-256 report without file upload. **Filter out this software** hides
+an executable path from the map and table; restore it in Settings > Connections >
+Filtered software. Collection and whole-PC totals continue while software is hidden.
+Desktop mode is opt-in, with Open map and Exit in the
 notification area. The same executable is packaged as `netmap.scr` with `/s`,
 `/p` and `/c` launch paths.
 
@@ -32,9 +42,11 @@ the capture command requests elevation for the same collector in a separate
 process; ordinary viewers subscribe through a restricted read-only local pipe.
 Without tracing rights or a broker, NetMap shows TCP table observations and
 reports unavailable traffic rates/UDP coverage. Startup and saver activation
-never request elevation. Production ETW/broker proof and complete visual/resource
-acceptance remain in progress. Evidence is recorded in
-[verification evidence](docs/verification/native-source.md).
+never request elevation. Controlled production ETW and authenticated broker
+source-replacement checks pass under their recorded scopes. Complete Windows
+hosting, visual/performance and resource acceptance remains open; see the
+[current acceptance checkpoint](docs/plans/rust-map.md#current-acceptance-checkpoint-2026-10-24)
+and [collection evidence](docs/verification/connections.md).
 
 The build has one Cargo package, native `windows` bindings and the small
 `windows-numerics` value types, with default features disabled and only used
@@ -158,6 +170,25 @@ Use the test executable reported by Cargo. This ordinary-token check has bounded
 process cleanup and runs no installation, UAC or physical-input operation. Its
 fixture code is absent from the product binary; live collector/MMDB and resource
 acceptance remain separate checks.
+
+The real TCP exploration journey can keep its owned window off-screen while
+checking native rows, same-tuple reconnect and selection retirement:
+
+```powershell
+pwsh -File .\tests\native-exploration.ps1 -Executable <built-netmap.exe> -EvidenceDirectory <new-output-directory> -Offscreen
+```
+
+Resource checks reuse the exported source facts and destination manifests:
+
+```powershell
+pwsh -File .\tests\native-map-resources.ps1 -Executable <built-test.exe> -ReferenceDirectory <source-capture-directory> -EvidenceDirectory <new-output-directory> -Offscreen -NativeOnly
+```
+
+`-NativeOnly` measures native resource lifetimes without comparing source
+performance. It retains a failed source run's diagnostics and still requires
+complete input/destination manifests. Omit it for matched comparisons, which
+require the complete successful reference matrix. Off-screen checks do not
+establish physical input, scanout or on-screen resource equivalence.
 
 ## Package and installer
 

@@ -22,9 +22,15 @@ Datagrams observed between one process's local and remote endpoints. It does not
 establish the lifetime of a UDP socket or imply a TCP-style connection.
 
 **Observation**:
-The facts NetMap has captured about a TCP connection or an observed UDP flow,
+The facts NetMap has captured about a TCP connection, observed UDP flow or
+endpoint traffic,
 including available activity and location information. An observation can
 describe a recently ended connection as well as a current one.
+
+**Endpoint traffic**:
+Captured traffic between local and remote endpoints whose process or connection
+lifetime cannot be established. Its address, direction and observed bytes remain
+useful facts. It does not identify an application or prove a TCP connection lifetime.
 
 **Establishment highlight**:
 The initial bright appearance of a newly observed connection, followed by its

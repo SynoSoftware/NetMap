@@ -593,6 +593,47 @@ retain their separate scope.
   the preceding native run, stable lifetime counts and zero GPU allocations
   after detach. Full resource acceptance remains open.
 
+## Live same-tuple reconnect and selection retirement
+
+`V:/temp/netmap-native-exploration-20261024-e/result.json` passes the complete
+existing real-TCP/UI Automation journey on final production D38B1074. The app
+runs with an ordinary token and an isolated profile; both its process and the
+bounded UIA helper exit zero without cleanup fallback. Ten checks cover native
+Map/Table/Both focus and visibility, the Connections accessible name, all nine
+controlled cells, explicit unavailable rates, Escape/All clearing, a live row
+surviving its establishment highlight, and its retirement after closing.
+
+The later exact-tuple reconnect now succeeds. A freshly ended connection keeps
+its selected row while a new established connection with the same tuple appears.
+When the ended row expires, its selection clears and the live successor remains
+unselected. This exercises real table observations and native selection rather
+than injecting accepted facts. It does not inspect internal observation IDs or
+prove ETW byte attribution; rates correctly remain unavailable without a broker.
+
+The earlier error 10048 is reproduced without NetMap using only owned loopback
+sockets. Explicit initial binding and SO_REUSEADDR do not fix it. Directly
+disposing the zero-linger sockets before disposing their TcpClient wrappers
+allows both reconnects. This is consistent with
+[TcpClient disposal](https://github.com/dotnet/runtime/blob/main/src/libraries/System.Net.Sockets/src/System/Net/Sockets/TCPClient.cs),
+which calls shutdown before closing when no NetworkStream was created, and the
+[Winsock zero-linger close contract](https://learn.microsoft.com/en-us/windows/win32/api/winsock/nf-winsock-closesocket).
+The retained harness changes that ordering; production networking is unchanged.
+
+The existing script adds `-Offscreen`: after ordered startup replies, it stages
+its still-hidden owned window entirely left of the virtual desktop, then shows
+it without activation. It verifies actual window bounds before the journey and
+on each parent poll. The final UIA proxy also reports the table off-screen. The
+run uses no UAC, global input, Explorer or system-setting changes. Native focus
+readback and queued key messages are not physical keyboard or scanout proof.
+The run lasts about 65 seconds, with sixteen bounded retries for changing live
+rows. Its script SHA-256 is
+`C59732E10C50CDA90FCCF66726CD3726C28F2DE2488D55B9B55465605724171D`;
+the preserved script and generated helper sources make the journey reproducible.
+Parent-script parsing and legacy-client C# compilation pass. No Rust build or
+repeated integrated review is needed for this harness correction. The previous
+run d remains preserved as failed evidence, superseded only for the requirements
+this complete run exercises.
+
 ## Deferred unattended tooling boundaries
 
 2026-10-24. The lead executes installed `VSDiagnostics.exe help` with exit 0
@@ -632,7 +673,10 @@ authorization.
   attribution, with the recorder elevated and the preserved target ordinary.
   Zero-loss blank-device and full-map captures now complete; see
   [allocation attribution](matched-map.md#resumed-native-allocation-attribution-2026-10-24).
-  Changed-renderer savings remain unmeasured and memory acceptance remains unmet.
+  Changed-renderer ordinary-desktop diagnostics estimate 159.15 MiB map
+  contribution versus the earlier 183.67–184.39 MiB native result, still above
+  the reference's 144.05–144.92 MiB. Repeated matched-pair memory acceptance
+  remains unmet; off-screen measurements retain their separate scope.
 - Elevated collector regression/resource rerun and normal-client/elevated-broker
   ACL, source epoch, cancellation and final-subscriber lifetime checks.
   Raw/Collector regressions pass. Broker run f proves measured native rows,
@@ -650,3 +694,21 @@ authorization.
 
 No deferred item is a pass. Keep the original source timeout results and Stage 1
 resource limitations in [matched-map.md](matched-map.md).
+
+The resumed idle-memory batch builds production D38B1074 (1,547,776 bytes),
+byte-identical EXE/SCR, portable ZIP and installer under
+`artifacts/packages/20261024-143633-436-853752ab/`. Its existing twelve off-screen
+image cases render after actual DXGI trim with unchanged retained cache
+identities and byte-identical prior images; 107 ordinary tests and the focused
+idle-trim delta review pass. See [idle trim evidence](matched-map.md#idle-driver-trimming-and-resumed-rendering).
+This does not replace physical power/session or broker acceptance. Corrected
+broker attempt k never passes Windows consent and starts no collector; its exact
+owned wrapper is stopped with a stop marker preventing late collector startup.
+
+Final-artifact broker run m now passes its complete source sequence separately
+from saver survival: measured native rows, exact selection retention/clearance,
+complete authenticated source replacement, valid sequences and natural zero-code
+exits of both collectors and the ordinary fixture. It records
+`BrokerSourcePassed=true`; early saver exit zero keeps `SaverOnlyCompleted=false`
+and overall `Passed=false`. These distinct results and the earlier separately
+scoped saver-only success are retained in [connection evidence](connections.md#remaining-integration).

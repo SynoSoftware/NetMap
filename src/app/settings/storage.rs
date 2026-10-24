@@ -1,16 +1,17 @@
-use super::{Detail, Draft, Preferences, SpeedCorner};
+use super::{Detail, Draft, Preferences, SpeedCorner, Theme};
 use std::{io, path::Path};
 
 fn encode(value: &Preferences) -> String {
     let draft = Draft::from(value);
-    format!(
-        "NetMap preferences 1\ndetail={}\nspeeds={}\nbright={}\nfade={}\norigin={}\nlatitude={}\nlongitude={}\ndesktop={}\nmonitor={}\n",
+    let mut text = format!(
+        "NetMap preferences 1\ndetail={}\nspeeds={}\nbright={}\nfade={}\norigin={}\nlatitude={}\nlongitude={}\ndesktop={}\nmonitor={}\ntheme={}\nshow_memory={}\nshow_cpu={}\n",
         match value.detail {
             Detail::Countries => "countries",
             Detail::Cities => "cities",
         },
         match value.speeds {
             SpeedCorner::TopLeft => "top-left",
+            SpeedCorner::TopRight => "top-right",
             SpeedCorner::BottomLeft => "bottom-left",
             SpeedCorner::BottomRight => "bottom-right",
         },
@@ -21,7 +22,20 @@ fn encode(value: &Preferences) -> String {
         draft.longitude,
         draft.desktop,
         draft.monitor,
-    )
+        match value.theme {
+            Theme::System => "system",
+            Theme::Light => "light",
+            Theme::Dark => "dark",
+        },
+        value.show_memory,
+        value.show_cpu,
+    );
+    for path in &value.excluded {
+        text.push_str("excluded=");
+        text.push_str(path);
+        text.push('\n');
+    }
+    text
 }
 
 fn decode(text: &str) -> io::Result<Preferences> {
@@ -36,9 +50,12 @@ fn decode(text: &str) -> io::Result<Preferences> {
         return Err(invalid());
     }
     let mut fields = std::collections::HashMap::new();
+    let mut excluded = Vec::new();
     for line in lines {
         let (key, value) = line.split_once('=').ok_or_else(invalid)?;
-        if fields.insert(key, value).is_some() {
+        if key == "excluded" {
+            excluded.push(value.to_owned());
+        } else if fields.insert(key, value).is_some() {
             return Err(invalid());
         }
     }
@@ -50,8 +67,15 @@ fn decode(text: &str) -> io::Result<Preferences> {
     };
     let draft = Draft {
         detail,
+        theme: match fields.get("theme").copied() {
+            None | Some("system") => Theme::System,
+            Some("light") => Theme::Light,
+            Some("dark") => Theme::Dark,
+            _ => return Err(invalid()),
+        },
         speeds: match field("speeds")? {
             "top-left" => SpeedCorner::TopLeft,
+            "top-right" => SpeedCorner::TopRight,
             "bottom-left" => SpeedCorner::BottomLeft,
             "bottom-right" => SpeedCorner::BottomRight,
             _ => return Err(invalid()),
@@ -71,6 +95,17 @@ fn decode(text: &str) -> io::Result<Preferences> {
             _ => return Err(invalid()),
         },
         monitor: fields.get("monitor").copied().unwrap_or_default().into(),
+        excluded,
+        show_memory: match fields.get("show_memory").copied() {
+            None | Some("false") => false,
+            Some("true") => true,
+            _ => return Err(invalid()),
+        },
+        show_cpu: match fields.get("show_cpu").copied() {
+            None | Some("false") => false,
+            Some("true") => true,
+            _ => return Err(invalid()),
+        },
     };
     draft
         .validate(true, &Preferences::default())
@@ -94,6 +129,9 @@ fn read_current(file: &crate::app::storage::File<'_>) -> io::Result<Preferences>
 }
 
 pub fn save(directory: &Path, previous: &Preferences, desired: &Preferences) -> io::Result<()> {
+    let desired = Draft::from(desired)
+        .validate(true, desired)
+        .map_err(|invalid| io::Error::new(io::ErrorKind::InvalidInput, invalid.reason))?;
     // Another NetMap process must not interleave this small transaction. An
     // exclusive non-waiting open gives it a retryable error. The empty file
     // persists; the native handle owns the lock and cannot leave a stale lock.
@@ -103,7 +141,7 @@ pub fn save(directory: &Path, previous: &Preferences, desired: &Preferences) -> 
         Err(error) if error.kind() == io::ErrorKind::InvalidData => previous.clone(),
         Err(error) => return Err(error),
     };
-    file.commit(&encode(&previous), &encode(desired))
+    file.commit(&encode(&previous), &encode(&desired))
 }
 
 #[cfg(test)]
@@ -128,8 +166,16 @@ mod tests {
                 longitude: 123.25,
             }),
             detail: Detail::Cities,
+            speeds: SpeedCorner::TopRight,
+            theme: Theme::Dark,
             desktop: true,
             monitor: r"\\.\DISPLAY4".into(),
+            excluded: vec![
+                r"C:\Program Files\Browser\browser.exe".into(),
+                r"D:\Tools\app=name.exe".into(),
+            ],
+            show_memory: true,
+            show_cpu: true,
             ..Preferences::default()
         };
         assert_eq!(decode(&encode(&value)).unwrap(), value);
@@ -138,12 +184,35 @@ mod tests {
         assert!(decode(&(encode(&value) + "bright=20\n")).is_err());
         let legacy = encode(&Preferences::default())
             .lines()
-            .filter(|line| !line.starts_with("desktop=") && !line.starts_with("monitor="))
+            .filter(|line| {
+                !line.starts_with("desktop=")
+                    && !line.starts_with("monitor=")
+                    && !line.starts_with("theme=")
+                    && !line.starts_with("show_memory=")
+                    && !line.starts_with("show_cpu=")
+            })
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(decode(&legacy).unwrap(), Preferences::default());
+        assert!(decode(&encode(&value).replace("theme=dark", "theme=invalid")).is_err());
         assert!(decode(&encode(&value).replace("desktop=true", "desktop=1")).is_err());
         assert!(decode(&encode(&value).replace(r"\\.\DISPLAY4", "bad\0monitor")).is_err());
+        assert!(decode(&encode(&value).replace("show_cpu=true", "show_cpu=1")).is_err());
+        assert!(decode(&encode(&value).replace(r"D:\Tools\app=name.exe", "relative.exe")).is_err());
+    }
+
+    #[test]
+    fn accepted_software_paths_fit_the_bounded_saved_file() {
+        let desired = Preferences {
+            excluded: (0..128)
+                .map(|index| format!(r"C:\Software\{index}\{}.exe", "a".repeat(400)))
+                .collect(),
+            ..Preferences::default()
+        };
+        let accepted = Draft::from(&desired).validate(true, &desired).unwrap();
+        let text = encode(&accepted);
+        assert!(text.len() > 4096 && text.len() <= 65536);
+        assert_eq!(decode(&text).unwrap(), desired);
     }
 
     #[test]
