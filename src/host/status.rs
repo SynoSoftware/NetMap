@@ -164,10 +164,20 @@ impl Host {
             || "↓ —   ↑ —".into(),
             |rates| format!("↓ {}   ↑ {}", rate(rates.received), rate(rates.sent)),
         );
-        let counts = format!(
-            "{} observed · {} active",
-            summary.observations, summary.active
-        );
+        let counts = if self.view.get() == exploration::View::Table {
+            self.app
+                .exploration_rows()
+                .filter(|rows| rows.query() == &self.app.exploration_query())
+                .map_or_else(
+                    || "Updating view…".into(),
+                    |rows| format!("{} of {} observations", rows.matched(), rows.len()),
+                )
+        } else {
+            format!(
+                "{} observed · {} active",
+                summary.observations, summary.active
+            )
+        };
         let locations = summary
             .located
             .map(|(located, unmapped)| format!("{located} mapped · {unmapped} unmapped"));

@@ -17,7 +17,7 @@ pub(super) const MAX_FRAME: usize = 16 * 1024 * 1024;
 const MAX_OBSERVATIONS: usize = 100_000;
 const MAX_LIMITATION: usize = 16 * 1024;
 const MAGIC: &[u8; 8] = b"NMAPPIPE";
-pub(super) const VERSION: u32 = 3;
+pub(super) const VERSION: u32 = 4;
 const TCP_STATES: [TcpState; 11] = [
     TcpState::Closed,
     TcpState::SynSent,
@@ -50,6 +50,41 @@ pub(super) struct Decoded {
 }
 
 struct Writer(Vec<u8>);
+
+fn valid_processes(observed: &HashSet<ProcessId>, metadata: &HashMap<ProcessId, Process>) -> bool {
+    if observed
+        .iter()
+        .chain(metadata.keys())
+        .any(|process| process.pid == 0 || process.generation == 0)
+    {
+        return false;
+    }
+    let mut reached = HashSet::new();
+    let mut pending: Vec<_> = observed.iter().copied().collect();
+    while let Some(process) = pending.pop() {
+        if !reached.insert(process) {
+            continue;
+        }
+        if let Some(child) = metadata.get(&process)
+            && let Some(parent) = child.parent
+        {
+            let Some(ancestor) = metadata.get(&parent) else {
+                return false;
+            };
+            // Strict creation ordering also rules out cycles and self-links.
+            if parent.pid == process.pid
+                || !child
+                    .created
+                    .zip(ancestor.created)
+                    .is_some_and(|(child, parent)| parent < child)
+            {
+                return false;
+            }
+            pending.push(parent);
+        }
+    }
+    metadata.keys().all(|process| reached.contains(process))
+}
 
 impl Writer {
     fn byte(&mut self, value: u8) {
@@ -192,15 +227,14 @@ pub(super) fn encode(
         .iter()
         .filter_map(|row| row.tuple.process)
         .collect();
-    if publication.processes.len() > processes.len() {
+    if !valid_processes(&processes, &publication.processes) {
         return Err(invalid());
     }
     out.u32(publication.processes.len() as u32);
     for (process, metadata) in publication.processes.iter() {
         let name = metadata.name.as_deref().unwrap_or("");
         let path = metadata.path.as_deref().unwrap_or("");
-        if !processes.contains(process)
-            || (!name.is_empty() && !valid_name(name))
+        if (!name.is_empty() && !valid_name(name))
             || metadata.name.as_deref() == Some("")
             || metadata.created == Some(0)
             || metadata
@@ -210,7 +244,7 @@ pub(super) fn encode(
             || out
                 .0
                 .len()
-                .checked_add(29 + name.len() + path.len())
+                .checked_add(42 + name.len() + path.len())
                 .is_none_or(|length| length > MAX_FRAME + 4)
         {
             return Err(invalid());
@@ -224,6 +258,11 @@ pub(super) fn encode(
         out.byte(u8::from(metadata.created.is_some()));
         if let Some(created) = metadata.created {
             out.u64(created);
+        }
+        out.byte(u8::from(metadata.parent.is_some()));
+        if let Some(parent) = metadata.parent {
+            out.u32(parent.pid);
+            out.u64(parent.generation);
         }
     }
     if out.0.len() - 4 > MAX_FRAME {
@@ -378,7 +417,7 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Decoded> {
                     pid: input.u32()?,
                     generation: input.u64()?,
                 };
-                if process.generation == 0 {
+                if process.pid == 0 || process.generation == 0 {
                     return Err(invalid());
                 }
                 processes.insert(process);
@@ -429,7 +468,8 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Decoded> {
         });
     }
     let length = input.u32()? as usize;
-    if length > processes.len() {
+    // Even empty metadata needs identity, two lengths and two optional tags.
+    if length > input.0.len() / 22 {
         return Err(invalid());
     }
     let mut metadata = HashMap::with_capacity(length);
@@ -439,7 +479,7 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Decoded> {
             generation: input.u64()?,
         };
         let length = input.u32()? as usize;
-        if length > MAX_NAME_BYTES || !processes.contains(&process) {
+        if length > MAX_NAME_BYTES {
             return Err(invalid());
         }
         let name = std::str::from_utf8(input.take(length)?).map_err(|_| invalid())?;
@@ -467,6 +507,14 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Decoded> {
             }
             _ => return Err(invalid()),
         };
+        let parent = match input.byte()? {
+            0 => None,
+            1 => Some(ProcessId {
+                pid: input.u32()?,
+                generation: input.u64()?,
+            }),
+            _ => return Err(invalid()),
+        };
         if metadata
             .insert(
                 process,
@@ -474,6 +522,7 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Decoded> {
                     name,
                     path,
                     created,
+                    parent,
                 },
             )
             .is_some()
@@ -481,7 +530,7 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Decoded> {
             return Err(invalid());
         }
     }
-    if !input.0.is_empty() {
+    if !input.0.is_empty() || !valid_processes(&processes, &metadata) {
         return Err(invalid());
     }
     Ok(Decoded {
@@ -540,6 +589,10 @@ mod tests {
             },
             rates: None,
         };
+        let ancestor = ProcessId {
+            pid: 10,
+            generation: 8,
+        };
         let publication = Publication {
             snapshot: Arc::new(Snapshot {
                 counts: Counts {
@@ -563,14 +616,24 @@ mod tests {
             }),
             sampled: Instant::now(),
             limitation: Some("source uncertainty".into()),
-            processes: Arc::new(HashMap::from([(
-                row.tuple.process.unwrap(),
-                Process {
-                    name: Some("worker-Δ.exe".into()),
-                    path: Some(r"C:\Apps\worker-Δ.exe".into()),
-                    created: Some(123456),
-                },
-            )])),
+            processes: Arc::new(HashMap::from([
+                (
+                    row.tuple.process.unwrap(),
+                    Process {
+                        name: Some("worker-Δ.exe".into()),
+                        path: Some(r"C:\Apps\worker-Δ.exe".into()),
+                        created: Some(123456),
+                        parent: Some(ancestor),
+                    },
+                ),
+                (
+                    ancestor,
+                    Process {
+                        created: Some(1000),
+                        ..Default::default()
+                    },
+                ),
+            ])),
         };
         let epoch = GUID::from_u128(1234);
         let frame = encode(&publication, epoch, 8, 100, 10).unwrap();
@@ -590,6 +653,56 @@ mod tests {
         assert_eq!(decoded.snapshot.bytes, publication.snapshot.bytes);
         assert_eq!(decoded.limitation, publication.limitation);
         assert_eq!(decoded.processes, *publication.processes);
+        // Both occurrences (ancestor metadata identity and child parent) must
+        // remain exact, nonzero identities with a complete ancestor record.
+        let mut identity = ancestor.pid.to_le_bytes().to_vec();
+        identity.extend(ancestor.generation.to_le_bytes());
+        let positions: Vec<_> = frame
+            .windows(identity.len())
+            .enumerate()
+            .filter_map(|(offset, bytes)| (bytes == identity).then_some(offset))
+            .collect();
+        assert_eq!(positions.len(), 2);
+        for offset in positions {
+            for (start, length) in [(offset, 4), (offset + 4, 8)] {
+                let mut malformed = frame.to_vec();
+                malformed[start..start + length].fill(0);
+                assert!(decode(&malformed[4..]).is_err());
+            }
+        }
+        let child = publication.snapshot.observations[0].tuple.process.unwrap();
+        for parent in [
+            child,
+            ProcessId {
+                pid: 10,
+                generation: 999,
+            },
+        ] {
+            let mut malformed = publication.clone();
+            Arc::make_mut(&mut malformed.processes)
+                .get_mut(&child)
+                .unwrap()
+                .parent = Some(parent);
+            assert!(encode(&malformed, epoch, 8, 100, 10).is_err());
+        }
+        let mut cycle = publication.clone();
+        Arc::make_mut(&mut cycle.processes)
+            .get_mut(&ancestor)
+            .unwrap()
+            .parent = Some(child);
+        assert!(encode(&cycle, epoch, 8, 100, 10).is_err());
+        let mut unrelated = publication.clone();
+        Arc::make_mut(&mut unrelated.processes)
+            .get_mut(&child)
+            .unwrap()
+            .parent = None;
+        assert!(encode(&unrelated, epoch, 8, 100, 10).is_err());
+        let mut missing_creation = publication.clone();
+        Arc::make_mut(&mut missing_creation.processes)
+            .get_mut(&ancestor)
+            .unwrap()
+            .created = None;
+        assert!(encode(&missing_creation, epoch, 8, 100, 10).is_err());
         let process = publication.snapshot.observations[0].tuple.process.unwrap();
         let original_path = publication.processes[&process].path.as_deref().unwrap();
         let mut corrupt_path = frame.to_vec();
@@ -645,6 +758,7 @@ mod tests {
                 name: Some("successor.exe".into()),
                 path: Some(r"C:\Apps\successor.exe".into()),
                 created: Some(789),
+                parent: None,
             },
         )]));
         assert!(encode(&foreign_name, epoch, 8, 100, 10).is_err());

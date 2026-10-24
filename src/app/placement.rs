@@ -9,13 +9,22 @@ pub(crate) struct Placement {
     pub right: i32,
     pub bottom: i32,
     pub maximized: bool,
+    pub process_pane: bool,
+    /// Requested width at 96 DPI; a small window can temporarily clamp it.
+    pub process_width: u32,
 }
 
 impl Placement {
     fn encode(self) -> String {
         format!(
-            "NetMap window 1\n{},{},{},{}\n{}\n",
-            self.left, self.top, self.right, self.bottom, self.maximized
+            "NetMap window 2\n{},{},{},{}\n{}\n{},{}\n",
+            self.left,
+            self.top,
+            self.right,
+            self.bottom,
+            self.maximized,
+            self.process_pane,
+            self.process_width
         )
     }
 
@@ -23,9 +32,11 @@ impl Placement {
         let invalid =
             || io::Error::new(io::ErrorKind::InvalidData, "Invalid saved window placement");
         let mut lines = text.lines();
-        if lines.next() != Some("NetMap window 1") {
-            return Err(invalid());
-        }
+        let version = match lines.next() {
+            Some("NetMap window 1") => 1,
+            Some("NetMap window 2") => 2,
+            _ => return Err(invalid()),
+        };
         let mut coordinates = lines.next().ok_or_else(invalid)?.split(',');
         let mut coordinate = || {
             coordinates
@@ -34,7 +45,7 @@ impl Placement {
                 .parse::<i32>()
                 .map_err(|_| invalid())
         };
-        let value = Self {
+        let mut value = Self {
             left: coordinate()?,
             top: coordinate()?,
             right: coordinate()?,
@@ -44,9 +55,20 @@ impl Placement {
                 .ok_or_else(invalid)?
                 .parse()
                 .map_err(|_| invalid())?,
+            process_pane: true,
+            process_width: 240,
         };
+        if version == 2 {
+            let (visible, width) = lines
+                .next()
+                .and_then(|line| line.split_once(','))
+                .ok_or_else(invalid)?;
+            value.process_pane = visible.parse().map_err(|_| invalid())?;
+            value.process_width = width.parse().map_err(|_| invalid())?;
+        }
         if coordinates.next().is_some()
             || lines.next().is_some()
+            || !(120..=1200).contains(&value.process_width)
             || value
                 .right
                 .checked_sub(value.left)
@@ -106,10 +128,16 @@ mod tests {
             right: -600,
             bottom: 500,
             maximized: true,
+            process_pane: false,
+            process_width: 320,
         };
         assert_eq!(Placement::decode(&value.encode()).unwrap(), value);
         assert!(Placement::decode("NetMap window 1\n1,2,1,4\nfalse\n").is_err());
         assert!(Placement::decode("NetMap window 1\n-2147483648,0,2147483647,4\nfalse\n").is_err());
         assert!(Placement::decode(&(value.encode() + "extra\n")).is_err());
+        let old = Placement::decode("NetMap window 1\n-1800,-300,-600,500\ntrue\n").unwrap();
+        assert!(old.process_pane);
+        assert_eq!(old.process_width, 240);
+        assert!(Placement::decode("NetMap window 2\n0,0,800,600\nfalse\ntrue,0\n").is_err());
     }
 }

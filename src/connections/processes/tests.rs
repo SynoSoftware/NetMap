@@ -10,6 +10,7 @@ fn census(begin: u64, end: u64, entries: &[(u32, u64)]) -> Census {
             end: at(end),
         },
         sequences: entries.iter().copied().collect(),
+        parents: HashMap::new(),
     }
 }
 fn fact(time: u64, pid: u32, key: u64, kind: ProcessKind) -> ProcessFact {
@@ -19,6 +20,203 @@ fn fact(time: u64, pid: u32, key: u64, kind: ProcessKind) -> ProcessFact {
         key: Some(key),
         kind,
     }
+}
+
+fn observed(process: ProcessId) -> Observation {
+    use crate::connections::{Bytes, Endpoint, Life, ObservationId, Tuple};
+    Observation {
+        id: ObservationId(1),
+        tuple: Tuple {
+            process: Some(process),
+            local: Endpoint::new("127.0.0.1:50000".parse().unwrap()),
+            remote: Endpoint::new("127.0.0.1:443".parse().unwrap()),
+        },
+        life: Life::EndedTcp,
+        introduced: at(5),
+        bytes: Bytes::default(),
+        total_bytes: Bytes::default(),
+        process_bytes: Bytes::default(),
+        rates: None,
+    }
+}
+
+fn created(time: Option<u64>) -> Process {
+    Process {
+        created: time,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn verified_ancestors_publish_without_connections_and_keep_their_identity_after_exit() {
+    let mut processes = Processes::default();
+    let mut first = census(1, 2, &[(10, 100), (20, 200), (30, 300)]);
+    first.parents.insert(20, 10);
+    processes.observe(&first);
+    let parent = processes.sequence(10, 100).unwrap();
+    let child = processes.sequence(20, 200).unwrap();
+    let unrelated = processes.sequence(30, 300).unwrap();
+    processes.accept_metadata(&first, &first, vec![(child, 200, created(Some(2000)))]);
+    assert_eq!(processes.metadata[&child].parent, None);
+    assert!(
+        processes
+            .interests(&HashSet::from([child]), Some(&first))
+            .contains(&parent)
+    );
+
+    // A cached child is resolved when the parent's metadata arrives later.
+    processes.accept_metadata(
+        &first,
+        &first,
+        vec![
+            (parent, 100, created(Some(1000))),
+            (unrelated, 300, created(Some(500))),
+        ],
+    );
+    assert_eq!(processes.metadata[&child].parent, Some(parent));
+    let clock = Clock::new().unwrap();
+    let published = processes.metadata(&[observed(child)], None, clock);
+    assert_eq!(published.len(), 2);
+    assert_eq!(published[&parent].created, Some(1000));
+    assert!(!published.contains_key(&unrelated));
+
+    processes.observe(&census(3, 4, &[(20, 200)]));
+    let published = processes.metadata(&[observed(child)], None, clock);
+    assert_eq!(published[&child].parent, Some(parent));
+    assert!(published.contains_key(&parent));
+    let mut reused = census(5, 6, &[(10, 101), (20, 200)]);
+    reused.parents.insert(20, 10);
+    processes.observe(&reused);
+    let successor = processes.sequence(10, 101).unwrap();
+    processes.accept_metadata(
+        &reused,
+        &reused,
+        vec![(successor, 101, created(Some(3000)))],
+    );
+    let published = processes.metadata(&[observed(child)], None, clock);
+    assert_eq!(published[&child].parent, Some(parent));
+    assert!(published.contains_key(&parent));
+    assert!(!published.contains_key(&successor));
+    assert!(processes.metadata(&[], None, clock).is_empty());
+    assert!(processes.metadata.is_empty());
+}
+
+#[test]
+fn ancestor_walks_are_bounded_by_known_instances_even_with_cyclic_native_candidates() {
+    let mut processes = Processes::default();
+    let mut first = census(1, 2, &[(10, 100), (20, 200), (30, 300)]);
+    first.parents = HashMap::from([(30, 20), (20, 10), (10, 30)]);
+    processes.observe(&first);
+    let root = processes.sequence(10, 100).unwrap();
+    let parent = processes.sequence(20, 200).unwrap();
+    let child = processes.sequence(30, 300).unwrap();
+    assert_eq!(
+        processes
+            .interests(&HashSet::from([child]), Some(&first))
+            .len(),
+        3
+    );
+    processes.accept_metadata(
+        &first,
+        &first,
+        vec![
+            (root, 100, created(Some(1000))),
+            (parent, 200, created(Some(2000))),
+            (child, 300, created(Some(3000))),
+        ],
+    );
+    let published = processes.metadata(&[observed(child)], None, Clock::new().unwrap());
+    assert_eq!(published.len(), 3);
+    assert_eq!(published[&child].parent, Some(parent));
+    assert_eq!(published[&parent].parent, Some(root));
+    assert_eq!(published[&root].parent, None);
+}
+
+#[test]
+fn parent_requires_stable_censuses_and_earlier_creation_facts() {
+    for (parent_created, child_created) in [
+        (None, Some(2000)),
+        (Some(1000), None),
+        (Some(2000), Some(2000)),
+        (Some(3000), Some(2000)),
+    ] {
+        let mut processes = Processes::default();
+        let mut first = census(1, 2, &[(10, 100), (20, 200)]);
+        first.parents.insert(20, 10);
+        processes.observe(&first);
+        let parent = processes.sequence(10, 100).unwrap();
+        let child = processes.sequence(20, 200).unwrap();
+        processes.accept_metadata(
+            &first,
+            &first,
+            vec![
+                (child, 200, created(child_created)),
+                (parent, 100, created(parent_created)),
+            ],
+        );
+        assert_eq!(processes.metadata[&child].parent, None);
+        assert_eq!(
+            processes
+                .metadata(&[observed(child)], None, Clock::new().unwrap())
+                .len(),
+            1
+        );
+    }
+
+    let mut processes = Processes::default();
+    let mut first = census(1, 2, &[(10, 100), (20, 200)]);
+    first.parents.insert(20, 10);
+    processes.observe(&first);
+    let parent = processes.sequence(10, 100).unwrap();
+    let child = processes.sequence(20, 200).unwrap();
+    let mut replaced = census(3, 4, &[(10, 101), (20, 200)]);
+    replaced.parents.insert(20, 10);
+    processes.accept_metadata(
+        &first,
+        &replaced,
+        vec![
+            (child, 200, created(Some(2000))),
+            (parent, 100, created(Some(1000))),
+        ],
+    );
+    assert_eq!(processes.metadata[&child].parent, None);
+    assert!(!processes.metadata.contains_key(&parent));
+    processes.observe(&replaced);
+    let successor = processes.sequence(10, 101).unwrap();
+    processes.accept_metadata(
+        &replaced,
+        &replaced,
+        vec![(successor, 101, created(Some(3000)))],
+    );
+    assert_eq!(processes.metadata[&child].parent, None);
+}
+
+#[test]
+fn missing_parent_disagreement_and_idle_pid_do_not_create_ancestry() {
+    let mut processes = Processes::default();
+    let mut first = census(1, 2, &[(0, 1), (10, 100), (20, 200)]);
+    first.parents.insert(20, 10);
+    processes.observe(&first);
+    processes.event(fact(1, 0, 1, ProcessKind::Started));
+    assert!(processes.sequence(0, 1).is_none());
+    assert!(processes.resolve(0, at(2)).is_none());
+    let parent = processes.sequence(10, 100).unwrap();
+    let child = processes.sequence(20, 200).unwrap();
+    let after = census(3, 4, &[(10, 100), (20, 200)]);
+    processes.accept_metadata(
+        &first,
+        &after,
+        vec![
+            (child, 200, created(Some(2000))),
+            (parent, 100, created(Some(1000))),
+        ],
+    );
+    assert_eq!(processes.metadata[&child].parent, None);
+    let mut missing = census(5, 6, &[(20, 200)]);
+    missing.parents.insert(20, 10);
+    processes.observe(&missing);
+    processes.accept_metadata(&missing, &missing, vec![]);
+    assert_eq!(processes.metadata[&child].parent, None);
 }
 
 #[test]
@@ -41,6 +239,7 @@ fn metadata_requires_unchanged_instance_evidence_and_retires_with_observation_in
                 name: Some("wrong-owner.exe".into()),
                 path: Some(r"C:\Apps\wrong-owner.exe".into()),
                 created: Some(999),
+                parent: None,
             },
         )],
     );
@@ -56,6 +255,7 @@ fn metadata_requires_unchanged_instance_evidence_and_retires_with_observation_in
                     name: Some("original.exe".into()),
                     path: Some(r"C:\Apps\original.exe".into()),
                     created: Some(1234),
+                    parent: None,
                 },
             ),
             (inaccessible, 200, Process::default()),
@@ -74,6 +274,7 @@ fn metadata_requires_unchanged_instance_evidence_and_retires_with_observation_in
                 name: Some("successor.exe".into()),
                 path: Some(r"C:\Apps\successor.exe".into()),
                 created: Some(5678),
+                parent: None,
             },
         )],
     );

@@ -465,8 +465,8 @@ fn journey(host: &Host) -> Result<()> {
         "Pending lookup lost known surviving filtered membership",
     )?;
     require(
-        text(host, 0, 6)?.to_ascii_lowercase().contains("updating"),
-        "Pending lookup retained a false ready location caption",
+        text(host, 0, 6)? == "United States",
+        "Pending lookup discarded the accepted surviving observation's country",
     )?;
     let model = facts::scene(&host.app, &pending, true);
     pump(host)?;

@@ -19,6 +19,7 @@ use windows::{
 };
 
 use super::work::process::{Action, Target};
+mod query;
 use crate::{
     connections::{
         Bytes, Coverage, Endpoint, Life, ObservationId, Process, ProcessId, Rates, Snapshot,
@@ -27,6 +28,7 @@ use crate::{
     geolocation::Location,
     map::model::{Model, Place},
 };
+pub(crate) use query::{Activity, Grouping, Owner, ProcessNode, Query};
 
 const COLUMNS: [(&str, i32); 14] = [
     ("Application", 150),
@@ -147,6 +149,12 @@ struct Programs {
     connections: BTreeMap<Program, [Order; 2]>,
 }
 
+#[derive(Debug)]
+struct Table {
+    groups: Option<Programs>,
+    connections: [Order; 2],
+}
+
 /// Prepared on the existing scene worker from the same snapshot and model.
 /// Cell callbacks only copy ready text; they never locate or inspect a process.
 #[derive(Debug)]
@@ -158,11 +166,29 @@ pub(crate) struct Rows {
     programs: HashMap<Place, Programs>,
     coverage: Coverage,
     located: bool,
+    query: Query,
+    table: Option<Table>,
+    tree: Arc<[ProcessNode]>,
+    countries: Vec<String>,
+    matched: usize,
 }
 
 impl Rows {
     pub(crate) fn len(&self) -> usize {
         self.rows.len()
+    }
+
+    pub(crate) fn query(&self) -> &Query {
+        &self.query
+    }
+    pub(crate) fn tree(&self) -> &[ProcessNode] {
+        &self.tree
+    }
+    pub(crate) fn countries(&self) -> &[String] {
+        &self.countries
+    }
+    pub(crate) fn matched(&self) -> usize {
+        self.matched
     }
     /// Retain only previously located identities while the new lookup is pending.
     /// This runs on the collector worker; it does not assign locations to new IDs.
@@ -171,8 +197,18 @@ impl Rows {
         processes: &HashMap<ProcessId, Process>,
         previous: Option<&Rows>,
     ) -> Self {
-        let mut pending = Self::prepare(snapshot, None, processes, None);
+        Self::prepare_pending_filtered(snapshot, processes, previous, &Query::default())
+    }
+
+    pub(crate) fn prepare_pending_filtered(
+        snapshot: &Snapshot,
+        processes: &HashMap<ProcessId, Process>,
+        previous: Option<&Rows>,
+        query: &Query,
+    ) -> Self {
+        let mut pending = Self::prepare_base(snapshot, None, processes, None, previous);
         let Some(previous) = previous else {
+            pending.prepare_query(snapshot, processes, query);
             return pending;
         };
         let positions: BTreeMap<_, _> = pending
@@ -196,6 +232,7 @@ impl Rows {
         }
         pending.prepare_software();
         pending.prepare_programs();
+        pending.prepare_query(snapshot, processes, query);
         pending
     }
 
@@ -204,6 +241,28 @@ impl Rows {
         model: Option<&Model>,
         processes: &HashMap<ProcessId, Process>,
         locations: Option<&HashMap<IpAddr, Option<Location>>>,
+    ) -> Self {
+        Self::prepare_filtered(snapshot, model, processes, locations, &Query::default())
+    }
+
+    pub(crate) fn prepare_filtered(
+        snapshot: &Snapshot,
+        model: Option<&Model>,
+        processes: &HashMap<ProcessId, Process>,
+        locations: Option<&HashMap<IpAddr, Option<Location>>>,
+        query: &Query,
+    ) -> Self {
+        let mut rows = Self::prepare_base(snapshot, model, processes, locations, None);
+        rows.prepare_query(snapshot, processes, query);
+        rows
+    }
+
+    fn prepare_base(
+        snapshot: &Snapshot,
+        model: Option<&Model>,
+        processes: &HashMap<ProcessId, Process>,
+        locations: Option<&HashMap<IpAddr, Option<Location>>>,
+        previous: Option<&Rows>,
     ) -> Self {
         let software: HashMap<_, _> = processes
             .iter()
@@ -239,8 +298,13 @@ impl Rows {
                 let location = locations.and_then(|locations| locations.get(&observation.tuple.remote.address())).and_then(Option::as_ref);
                 let unavailable = super::work::scene::unplottable(observation.tuple.remote.address())
                     .map_or(if model.is_some() { "Unavailable" } else { "Updating…" }, super::work::scene::Unplottable::description);
-                let country = location.map_or(unavailable, |location| location.country.as_ref()).to_string();
-                let city = location.and_then(|location| location.city.as_deref()).unwrap_or("—").to_string();
+                let retained = previous.and_then(|rows| rows.row(observation.id));
+                let (country, city) = if let Some(retained) = retained {
+                    (String::from_utf16_lossy(&retained.cells[6]), String::from_utf16_lossy(&retained.cells[7]))
+                } else {
+                    (location.map_or(unavailable, |location| location.country.as_ref()).to_string(),
+                        location.and_then(|location| location.city.as_deref()).unwrap_or("—").to_string())
+                };
                 let (protocol, state) = match observation.life {
                     Life::Tcp(TcpState::Established) => ("TCP", "Open".to_string()),
                     Life::Tcp(state) => ("TCP", tcp_state(state).to_string()),
@@ -315,6 +379,7 @@ impl Rows {
                     tip.push_str(&format!("\nProcess received: {received}\nProcess sent: {sent}"));
                 }
                 if !owner.is_empty() { tip.push_str(&format!("\n{owner}")); }
+                if retained.is_some() { tip.push_str("\nLocation: Previous accepted facts; refreshing"); }
                 tip.push_str(&format!("\nFirst observed: {:.3} s\nSample: {:.3}–{:.3} s\nTotals: observed during this capture\nProcess totals: include retired connections", observation.introduced.as_secs_f64(), snapshot.interval.begin.as_secs_f64(), snapshot.interval.end.as_secs_f64()));
                 if snapshot.coverage != Coverage::Complete {
                     tip.push_str("\nCoverage: partial; rates and totals are lower bounds");
@@ -383,6 +448,11 @@ impl Rows {
             programs: HashMap::new(),
             coverage: snapshot.coverage,
             located: model.is_some(),
+            query: Query::default(),
+            table: None,
+            tree: Arc::default(),
+            countries: Vec::new(),
+            matched: 0,
         };
         prepared.prepare_software();
         prepared.prepare_programs();
@@ -390,26 +460,25 @@ impl Rows {
     }
 
     pub(crate) fn place(&self, id: ObservationId) -> Option<Place> {
-        self.rows
-            .binary_search_by(|row| row.id.cmp(&Identity::Connection(id)))
-            .ok()
-            .and_then(|index| self.rows[index].place.clone())
+        self.row(id).and_then(|row| row.place.clone())
     }
 
     pub(crate) fn process(&self, id: ObservationId) -> Option<Target> {
-        self.rows
-            .binary_search_by(|row| row.id.cmp(&Identity::Connection(id)))
-            .ok()
-            .and_then(|index| self.rows[index].process)
+        self.row(id).and_then(|row| row.process)
     }
 
     #[cfg(test)]
     pub(crate) fn path(&self, id: ObservationId) -> Option<&str> {
+        self.row(id)
+            .and_then(|row| row.software.as_ref())
+            .map(|software| software.1.as_ref())
+    }
+
+    fn row(&self, id: ObservationId) -> Option<&Row> {
         self.rows
             .binary_search_by(|row| row.id.cmp(&Identity::Connection(id)))
             .ok()
-            .and_then(|index| self.rows[index].software.as_ref())
-            .map(|software| software.1.as_ref())
+            .map(|index| &self.rows[index])
     }
 
     pub(crate) fn software(&self, place: &Place) -> Vec<(String, Box<str>)> {
@@ -438,85 +507,228 @@ impl Rows {
     }
 
     fn prepare_programs(&mut self) {
-        self.programs = self.places.iter().map(|(place, indices)| {
-            let mut members: BTreeMap<Program, Vec<usize>> = BTreeMap::new();
-            for &index in indices.iter() {
-                let row = &self.rows[index];
-                let key = row.software.as_ref().map_or_else(
+        self.programs = self
+            .places
+            .iter()
+            .map(|(place, indices)| {
+                (
+                    place.clone(),
+                    self.group(Some(place), indices, Grouping::Programs),
+                )
+            })
+            .collect();
+    }
+
+    fn prepare_query(
+        &mut self,
+        snapshot: &Snapshot,
+        processes: &HashMap<ProcessId, Process>,
+        query: &Query,
+    ) {
+        let observations: HashMap<_, _> = snapshot
+            .observations
+            .iter()
+            .map(|observation| (observation.id, observation))
+            .collect();
+        let indices: Vec<_> = self
+            .rows
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let observation = observations.get(&row.id.connection()?)?;
+                query.matches(observation, row, processes).then_some(index)
+            })
+            .collect();
+        self.table = Some(Table {
+            groups: (query.grouping != Grouping::Connections)
+                .then(|| self.group(None, &indices, query.grouping)),
+            connections: orders(&self.rows, &indices),
+        });
+        self.matched = indices.len();
+        self.tree = query::tree(snapshot, processes, &query.tree_text);
+        self.countries = self
+            .rows
+            .iter()
+            .map(|row| String::from_utf16_lossy(&row.cells[6]))
+            .collect();
+        self.countries.sort_unstable();
+        self.countries.dedup();
+        self.query = query.clone();
+    }
+
+    fn group(&self, place: Option<&Place>, indices: &[usize], grouping: Grouping) -> Programs {
+        let mut members: BTreeMap<Program, Vec<usize>> = BTreeMap::new();
+        for &index in indices.iter() {
+            let row = &self.rows[index];
+            let key = if grouping == Grouping::Processes {
+                row.owner.map_or(Program::Unidentified, Program::Process)
+            } else {
+                row.software.as_ref().map_or_else(
                     || row.owner.map_or(Program::Unidentified, Program::Process),
-                    |software| Program::Executable(software.1.encode_utf16().collect::<Vec<_>>().into()),
-                );
-                members.entry(key).or_default().push(index);
-            }
-            let mut summaries = Vec::with_capacity(members.len());
-            let mut connections = BTreeMap::new();
-            for (program, indices) in members {
-                let first = &self.rows[indices[0]];
-                let mut owners = HashMap::new();
-                let mut total = Bytes::default();
-                let mut rates = None;
-                let mut missing_rates = false;
-                for &index in &indices {
-                    let row = &self.rows[index];
-                    missing_rates |= row.rates.is_none();
-                    total.received += row.total_bytes.received;
-                    total.sent += row.total_bytes.sent;
-                    if let Some(owner) = row.owner {
-                        owners.entry(owner).or_insert(row.process_bytes);
-                    }
-                    if let Some(measured) = row.rates {
-                        let combined = rates.get_or_insert(Rates { received: 0.0, sent: 0.0 });
-                        combined.received += measured.received;
-                        combined.sent += measured.sent;
-                    }
+                    |software| {
+                        Program::Executable(software.1.encode_utf16().collect::<Vec<_>>().into())
+                    },
+                )
+            };
+            members.entry(key).or_default().push(index);
+        }
+        let mut summaries = Vec::with_capacity(members.len());
+        let mut connections = BTreeMap::new();
+        for (program, indices) in members {
+            let first = &self.rows[indices[0]];
+            let mut owners = HashMap::new();
+            let mut total = Bytes::default();
+            let mut rates = None;
+            let mut missing_rates = false;
+            for &index in &indices {
+                let row = &self.rows[index];
+                missing_rates |= row.rates.is_none();
+                total.received += row.total_bytes.received;
+                total.sent += row.total_bytes.sent;
+                if let Some(owner) = row.owner {
+                    owners.entry(owner).or_insert(row.process_bytes);
                 }
-                let process_bytes = owners.values().fold(Bytes::default(), |mut total, bytes| {
-                    total.received += bytes.received;
-                    total.sent += bytes.sent;
-                    total
-                });
-                let byte_text = |bytes: Bytes, value: u64, format: fn(u64) -> String| {
-                    if self.coverage == Coverage::Complete || bytes.active() {
-                        format(value)
-                    } else { "Unavailable".into() }
-                };
-                let rate_text = |value: Option<f64>| value.map_or_else(
-                    || "Unavailable".into(),
-                    |value| format!("{}{}", if self.coverage == Coverage::Complete && !missing_rates { "" } else { "≥" }, crate::units::rate(value)),
-                );
-                let count = indices.len();
-                let pid = if owners.len() == 1 { owners.keys().next().unwrap().pid.to_string() }
-                    else if owners.is_empty() { "—".into() }
-                    else { format!("{} instances", owners.len()) };
-                let process = if owners.len() == 1 { first.process } else { None };
-                let common = |column: usize| {
-                    if indices.iter().all(|&index| self.rows[index].cells[column] == first.cells[column]) {
-                        String::from_utf16_lossy(&first.cells[column])
-                    } else { "Multiple".into() }
-                };
-                let name = if matches!(program, Program::Unidentified) { "Unidentified owners".into() }
-                    else { String::from_utf16_lossy(&first.cells[0]) };
-                let process_received = if owners.is_empty() { "Unavailable".into() } else { byte_text(process_bytes, process_bytes.received, crate::units::bytes) };
-                let process_sent = if owners.is_empty() { "Unavailable".into() } else { byte_text(process_bytes, process_bytes.sent, crate::units::bytes) };
-                let mut tip = format!("Application: {name}\nPID: {pid}\nConnections at this place: {count}\nCombined received: {}\nCombined sent: {}\nProcess received: {}\nProcess sent: {}\nTotals: Current capture\nProcess scope: All destinations\nIncludes: Retired connections\nCounting: Each process once\nEndpoints and process actions: Show connections", byte_text(total, total.received, crate::units::exact), byte_text(total, total.sent, crate::units::exact), if owners.is_empty() { "Unavailable".into() } else { byte_text(process_bytes, process_bytes.received, crate::units::exact) }, if owners.is_empty() { "Unavailable".into() } else { byte_text(process_bytes, process_bytes.sent, crate::units::exact) });
-                if let Some(software) = &first.software { tip.insert_str(0, &format!("Executable: {}\n", software.1)); }
-                if missing_rates { tip.push_str("\nRates: Partial; some member measurements unavailable"); }
-                if self.coverage != Coverage::Complete { tip.push_str("\nCoverage: partial; measured rates and totals are lower bounds."); }
-                summaries.push(Row {
-                    id: Identity::Program(program.clone()), place: Some(place.clone()),
-                    process, software: first.software.clone(), tip: tip.encode_utf16().collect(),
-                    rates, owner: None, total_bytes: total, process_bytes,
-                    cells: [name, pid, common(2), "—".into(), format!("{count} connections"),
-                        "Summary".into(), common(6), common(7),
-                        rate_text(rates.map(|rates| rates.received)), rate_text(rates.map(|rates| rates.sent)),
-                        byte_text(total, total.received, crate::units::bytes), byte_text(total, total.sent, crate::units::bytes), process_received, process_sent]
-                        .map(|text| text.encode_utf16().collect::<Vec<_>>().into_boxed_slice()),
-                });
-                connections.insert(program, orders(&self.rows, &indices));
+                if let Some(measured) = row.rates {
+                    let combined = rates.get_or_insert(Rates {
+                        received: 0.0,
+                        sent: 0.0,
+                    });
+                    combined.received += measured.received;
+                    combined.sent += measured.sent;
+                }
             }
-            let orders = orders(&summaries, &(0..summaries.len()).collect::<Vec<_>>());
-            (place.clone(), Programs { rows: summaries, orders, connections })
-        }).collect();
+            let process_bytes = owners.values().fold(Bytes::default(), |mut total, bytes| {
+                total.received += bytes.received;
+                total.sent += bytes.sent;
+                total
+            });
+            let byte_text = |bytes: Bytes, value: u64, format: fn(u64) -> String| {
+                if self.coverage == Coverage::Complete || bytes.active() {
+                    format(value)
+                } else {
+                    "Unavailable".into()
+                }
+            };
+            let rate_text = |value: Option<f64>| {
+                value.map_or_else(
+                    || "Unavailable".into(),
+                    |value| {
+                        format!(
+                            "{}{}",
+                            if self.coverage == Coverage::Complete && !missing_rates {
+                                ""
+                            } else {
+                                "≥"
+                            },
+                            crate::units::rate(value)
+                        )
+                    },
+                )
+            };
+            let count = indices.len();
+            let pid = if owners.len() == 1 {
+                owners.keys().next().unwrap().pid.to_string()
+            } else if owners.is_empty() {
+                "—".into()
+            } else {
+                format!("{} instances", owners.len())
+            };
+            let process = if owners.len() == 1 {
+                first.process
+            } else {
+                None
+            };
+            let common = |column: usize| {
+                if indices
+                    .iter()
+                    .all(|&index| self.rows[index].cells[column] == first.cells[column])
+                {
+                    String::from_utf16_lossy(&first.cells[column])
+                } else {
+                    "Multiple".into()
+                }
+            };
+            let name = if matches!(program, Program::Unidentified) {
+                "Unidentified owners".into()
+            } else {
+                String::from_utf16_lossy(&first.cells[0])
+            };
+            let process_received = if owners.is_empty() {
+                "Unavailable".into()
+            } else {
+                byte_text(process_bytes, process_bytes.received, crate::units::bytes)
+            };
+            let process_sent = if owners.is_empty() {
+                "Unavailable".into()
+            } else {
+                byte_text(process_bytes, process_bytes.sent, crate::units::bytes)
+            };
+            let mut tip = format!(
+                "Application: {name}\nPID: {pid}\nConnections at this place: {count}\nCombined received: {}\nCombined sent: {}\nProcess received: {}\nProcess sent: {}\nTotals: Current capture\nProcess scope: All destinations\nIncludes: Retired connections\nCounting: Each process once\nEndpoints and process actions: Show connections",
+                byte_text(total, total.received, crate::units::exact),
+                byte_text(total, total.sent, crate::units::exact),
+                if owners.is_empty() {
+                    "Unavailable".into()
+                } else {
+                    byte_text(process_bytes, process_bytes.received, crate::units::exact)
+                },
+                if owners.is_empty() {
+                    "Unavailable".into()
+                } else {
+                    byte_text(process_bytes, process_bytes.sent, crate::units::exact)
+                }
+            );
+            if let Some(software) = &first.software {
+                tip.insert_str(0, &format!("Executable: {}\n", software.1));
+            }
+            if missing_rates {
+                tip.push_str("\nRates: Partial; some member measurements unavailable");
+            }
+            if self.coverage != Coverage::Complete {
+                tip.push_str("\nCoverage: partial; measured rates and totals are lower bounds.");
+            }
+            summaries.push(Row {
+                id: Identity::Program(program.clone()),
+                place: place.cloned().or_else(|| {
+                    indices
+                        .iter()
+                        .all(|&index| self.rows[index].place == first.place)
+                        .then(|| first.place.clone())
+                        .flatten()
+                }),
+                process,
+                software: first.software.clone(),
+                tip: tip.encode_utf16().collect(),
+                rates,
+                owner: None,
+                total_bytes: total,
+                process_bytes,
+                cells: [
+                    name,
+                    pid,
+                    common(2),
+                    "—".into(),
+                    format!("{count} connections"),
+                    "Summary".into(),
+                    common(6),
+                    common(7),
+                    rate_text(rates.map(|rates| rates.received)),
+                    rate_text(rates.map(|rates| rates.sent)),
+                    byte_text(total, total.received, crate::units::bytes),
+                    byte_text(total, total.sent, crate::units::bytes),
+                    process_received,
+                    process_sent,
+                ]
+                .map(|text| text.encode_utf16().collect::<Vec<_>>().into_boxed_slice()),
+            });
+            connections.insert(program, orders(&self.rows, &indices));
+        }
+        let orders = orders(&summaries, &(0..summaries.len()).collect::<Vec<_>>());
+        Programs {
+            rows: summaries,
+            orders,
+            connections,
+        }
     }
 }
 
@@ -579,6 +791,7 @@ struct View {
     place: Option<Place>,
     sort: Sort,
     program: Option<Program>,
+    table_mode: bool,
 }
 
 impl View {
@@ -588,6 +801,7 @@ impl View {
             place: place.cloned(),
             sort: Sort::default(),
             program: None,
+            table_mode: false,
         }
     }
 
@@ -603,12 +817,8 @@ impl View {
             index
         };
         let index = *order.indices.get(index)?;
-        if self.place.is_some() && self.program.is_none() {
-            self.rows
-                .programs
-                .get(self.place.as_ref()?)?
-                .rows
-                .get(index)
+        if self.groups().is_some() && self.program.is_none() {
+            self.groups()?.rows.get(index)
         } else {
             self.rows.rows.get(index)
         }
@@ -629,8 +839,7 @@ impl View {
     }
 
     fn order(&self) -> Option<&Order> {
-        if let Some(place) = &self.place {
-            let programs = self.rows.programs.get(place)?;
+        if let Some(programs) = self.groups() {
             let orders = self
                 .program
                 .as_ref()
@@ -639,7 +848,21 @@ impl View {
                 })?;
             return Some(&orders[self.sort.column - 8]);
         }
+        if !self.table_mode && self.place.is_some() {
+            return None;
+        }
+        if self.table_mode {
+            return Some(&self.rows.table.as_ref()?.connections[self.sort.column - 8]);
+        }
         Some(&self.rows.orders[self.sort.column - 8])
+    }
+
+    fn groups(&self) -> Option<&Programs> {
+        if self.table_mode {
+            let table = self.rows.table.as_ref()?;
+            return table.groups.as_ref();
+        }
+        self.rows.programs.get(self.place.as_ref()?)
     }
 }
 
@@ -832,10 +1055,20 @@ impl Exploration {
         rows: Arc<Rows>,
         place: Option<&Place>,
     ) -> (Option<ObservationId>, Option<Arc<Rows>>) {
+        self.set_rows_mode(rows, place, false)
+    }
+
+    pub(crate) fn set_rows_mode(
+        &self,
+        rows: Arc<Rows>,
+        place: Option<&Place>,
+        table_mode: bool,
+    ) -> (Option<ObservationId>, Option<Arc<Rows>>) {
         if self.view.borrow().as_ref().is_some_and(|view| {
             Arc::ptr_eq(&view.rows, &rows)
                 && view.place.as_ref() == place
                 && view.sort == self.sort.get()
+                && view.table_mode == table_mode
         }) {
             return (self.selected(), None);
         }
@@ -843,16 +1076,21 @@ impl Exploration {
             .view
             .borrow()
             .as_ref()
-            .filter(|view| view.place.as_ref() == place)
+            .filter(|view| {
+                view.place.as_ref() == place
+                    && view.table_mode == table_mode
+                    && view.rows.query == rows.query
+            })
             .and_then(|view| view.program.clone());
         let mut next = View::new(rows, place);
         next.program = program;
+        next.table_mode = table_mode;
         next.sort = self.sort.get();
         self.set_view(next)
     }
 
     fn set_view(&self, next: View) -> (Option<ObservationId>, Option<Arc<Rows>>) {
-        let summary = next.place.is_some() && next.program.is_none();
+        let summary = next.groups().is_some() && next.program.is_none();
         let selected = self.selected.borrow().clone();
         let next_index = selected.as_ref().and_then(|id| next.position(id));
         let old_index = selected
@@ -868,7 +1106,7 @@ impl Exploration {
         unsafe {
             if replaced
                 .as_ref()
-                .is_none_or(|view| (view.place.is_some() && view.program.is_none()) != summary)
+                .is_none_or(|view| (view.groups().is_some() && view.program.is_none()) != summary)
             {
                 for (index, label) in if summary {
                     [
@@ -922,13 +1160,15 @@ impl Exploration {
     }
 
     pub(crate) fn show_connections(&self, program: Option<Program>) -> Option<Arc<Rows>> {
-        let (rows, place) = {
+        let (rows, place, table_mode) = {
             let view = self.view.borrow();
             let view = view.as_ref()?;
-            (Arc::clone(&view.rows), view.place.clone()?)
+            view.groups()?;
+            (Arc::clone(&view.rows), view.place.clone(), view.table_mode)
         };
-        let mut next = View::new(rows, Some(&place));
+        let mut next = View::new(rows, place.as_ref());
         next.program = program;
+        next.table_mode = table_mode;
         next.sort = self.sort.get();
         self.set_view(next).1
     }
@@ -1130,13 +1370,12 @@ impl Exploration {
                         column: column as usize,
                         descending: current.column != column as usize || !current.descending,
                     });
-                    let current = self
-                        .view
-                        .borrow()
-                        .as_ref()
-                        .map(|view| (Arc::clone(&view.rows), view.place.clone()));
-                    if let Some((rows, place)) = current {
-                        self.set_rows(rows, place.as_ref());
+                    let current =
+                        self.view.borrow().as_ref().map(|view| {
+                            (Arc::clone(&view.rows), view.place.clone(), view.table_mode)
+                        });
+                    if let Some((rows, place, table_mode)) = current {
+                        self.set_rows_mode(rows, place.as_ref(), table_mode);
                     }
                 }
                 Some((LRESULT(0), None))
@@ -1188,6 +1427,9 @@ impl Exploration {
                 let view = self.view.borrow();
                 let text = match view.as_ref() {
                     None => "Preparing connections…",
+                    Some(view) if view.table_mode => {
+                        "No observations match. Use Clear to remove temporary filters or Back to return to the summary."
+                    }
                     Some(view) if view.place.is_some() && !view.rows.located => {
                         "Locations updating…"
                     }
@@ -1373,6 +1615,252 @@ mod tests {
     }
 
     #[test]
+    fn table_query_combines_facts_without_filtering_map_membership_or_reusing_parent_pids() {
+        let parent = ProcessId {
+            pid: 16,
+            generation: 1,
+        };
+        let child = ProcessId {
+            pid: 17,
+            generation: 2,
+        };
+        let mut observations = vec![
+            observation(1, Life::Tcp(TcpState::Established)),
+            observation(2, Life::EndedTcp),
+            observation(3, Life::EndedTcp),
+        ];
+        observations[0].rates = Some(Rates {
+            received: 1024.0,
+            sent: 0.0,
+        });
+        observations[2].tuple.process.as_mut().unwrap().generation = 3;
+        let processes = HashMap::from([
+            (
+                parent,
+                Process {
+                    name: Some("parent.exe".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                child,
+                Process {
+                    name: Some("browser.exe".into()),
+                    path: Some(r"C:\Apps\browser.exe".into()),
+                    parent: Some(parent),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let location = Location {
+            code: "US".into(),
+            country: "United States".into(),
+            city: None,
+            point: None,
+        };
+        let locations = HashMap::from([(observations[0].tuple.remote.address(), Some(location))]);
+        let facts = snapshot(observations);
+        let mut query = Query {
+            owner: Owner::Process(parent),
+            activity: Activity::Traffic,
+            protocol: Some(crate::connections::Protocol::Tcp),
+            country: Some("United States".into()),
+            text: "browser 8.8.8.8".into(),
+            ..Default::default()
+        };
+        let rows = Arc::new(Rows::prepare_filtered(
+            &facts,
+            None,
+            &processes,
+            Some(&locations),
+            &query,
+        ));
+        assert_eq!(rows.matched(), 1);
+        assert_eq!(View::new(Arc::clone(&rows), None).len(), 3);
+        let mut table = View::new(rows, None);
+        table.table_mode = true;
+        assert_eq!(table.len(), 1);
+        query.descendants = false;
+        assert_eq!(
+            Rows::prepare_filtered(&facts, None, &processes, Some(&locations), &query).matched(),
+            0
+        );
+        query.descendants = true;
+        query.owner = Owner::Process(ProcessId {
+            pid: 16,
+            generation: 2,
+        });
+        assert_eq!(
+            Rows::prepare_filtered(&facts, None, &processes, Some(&locations), &query).matched(),
+            0
+        );
+    }
+
+    #[test]
+    fn pending_country_and_text_queries_keep_exact_observations_but_never_same_tuple_successors() {
+        let original = observation(1, Life::EndedTcp);
+        let location = Location {
+            code: "US".into(),
+            country: "United States".into(),
+            city: Some("Accepted city".into()),
+            point: None,
+        };
+        let locations = HashMap::from([(original.tuple.remote.address(), Some(location))]);
+        let query = Query {
+            country: Some("United States".into()),
+            text: "Accepted city".into(),
+            grouping: Grouping::Connections,
+            ..Default::default()
+        };
+        let previous = Rows::prepare_filtered(
+            &snapshot(vec![original.clone()]),
+            None,
+            &HashMap::new(),
+            Some(&locations),
+            &query,
+        );
+        let mut current = original.clone();
+        current.total_bytes.received = 777;
+        let mut successor = original;
+        successor.id = ObservationId(2);
+        let pending = Arc::new(Rows::prepare_pending_filtered(
+            &snapshot(vec![current, successor.clone()]),
+            &HashMap::new(),
+            Some(&previous),
+            &query,
+        ));
+        assert_eq!(pending.matched(), 1);
+        let mut table = View::new(Arc::clone(&pending), None);
+        table.table_mode = true;
+        let row = table.row(0).unwrap();
+        assert_eq!(row.id, Identity::Connection(ObservationId(1)));
+        assert_eq!(row.total_bytes.received, 777);
+        assert_eq!(String::from_utf16_lossy(&row.cells[6]), "United States");
+        assert_eq!(String::from_utf16_lossy(&row.cells[7]), "Accepted city");
+        assert!(String::from_utf16_lossy(&row.tip).contains("City: Accepted city"));
+        assert_eq!(
+            String::from_utf16_lossy(&pending.row(ObservationId(2)).unwrap().cells[6]),
+            "Updating…"
+        );
+        let retired = Rows::prepare_pending_filtered(
+            &snapshot(vec![successor]),
+            &HashMap::new(),
+            Some(&pending),
+            &query,
+        );
+        assert_eq!(retired.matched(), 0);
+    }
+
+    #[test]
+    fn measured_idle_filter_excludes_missing_rates_and_unknown_owner_is_a_separate_scope() {
+        let mut observations = vec![
+            observation(1, Life::EndedTcp),
+            observation(2, Life::EndedTcp),
+            observation(3, Life::EndedTcp),
+        ];
+        observations[1].rates = Some(Rates {
+            received: 0.0,
+            sent: 0.0,
+        });
+        observations[2].tuple.process = None;
+        observations[2].rates = Some(Rates {
+            received: 1.0,
+            sent: 0.0,
+        });
+        let facts = snapshot(observations);
+        let mut query = Query {
+            activity: Activity::Idle,
+            grouping: Grouping::Connections,
+            ..Default::default()
+        };
+        let rows = Arc::new(Rows::prepare_filtered(
+            &facts,
+            None,
+            &HashMap::new(),
+            None,
+            &query,
+        ));
+        let mut table = View::new(rows, None);
+        table.table_mode = true;
+        assert_eq!(table.len(), 1);
+        assert_eq!(
+            table.row(0).unwrap().id,
+            Identity::Connection(ObservationId(2))
+        );
+        query.activity = Activity::Traffic;
+        query.owner = Owner::Unidentified;
+        let rows = Arc::new(Rows::prepare_filtered(
+            &facts,
+            None,
+            &HashMap::new(),
+            None,
+            &query,
+        ));
+        let mut table = View::new(rows, None);
+        table.table_mode = true;
+        assert_eq!(table.len(), 1);
+        assert_eq!(
+            table.row(0).unwrap().id,
+            Identity::Connection(ObservationId(3))
+        );
+        assert!(table.row(0).unwrap().process.is_none());
+    }
+
+    #[test]
+    fn process_search_keeps_verified_ancestors_and_excludes_unrelated_metadata() {
+        let parent = ProcessId {
+            pid: 16,
+            generation: 1,
+        };
+        let child = ProcessId {
+            pid: 17,
+            generation: 2,
+        };
+        let processes = HashMap::from([
+            (
+                parent,
+                Process {
+                    name: Some("parent.exe".into()),
+                    ..Default::default()
+                },
+            ),
+            (
+                child,
+                Process {
+                    name: Some("child.exe".into()),
+                    parent: Some(parent),
+                    ..Default::default()
+                },
+            ),
+            (
+                ProcessId {
+                    pid: 99,
+                    generation: 1,
+                },
+                Process {
+                    name: Some("unrelated.exe".into()),
+                    ..Default::default()
+                },
+            ),
+        ]);
+        let query = Query {
+            tree_text: "child".into(),
+            ..Default::default()
+        };
+        let rows = Rows::prepare_filtered(
+            &snapshot(vec![observation(1, Life::EndedTcp)]),
+            None,
+            &processes,
+            None,
+            &query,
+        );
+        assert_eq!(rows.tree().len(), 3);
+        assert_eq!(rows.tree()[1].owner, Owner::Process(parent));
+        assert_eq!(rows.tree()[2].parent, Owner::Process(parent));
+        assert_eq!(rows.tree()[2].owner, Owner::Process(child));
+    }
+
+    #[test]
     fn program_totals_combine_connections_and_count_each_process_once() {
         let mut observations = vec![
             observation(1, Life::EndedTcp),
@@ -1401,6 +1889,7 @@ mod tests {
                     name: Some("browser.exe".into()),
                     path: Some(r"C:\Apps\browser.exe".into()),
                     created: Some(100),
+                    parent: None,
                 },
             ),
             (
@@ -1409,6 +1898,7 @@ mod tests {
                     name: Some("BROWSER.EXE".into()),
                     path: Some(r"c:\apps\BROWSER.EXE".into()),
                     created: Some(200),
+                    parent: None,
                 },
             ),
         ]);
@@ -1486,6 +1976,7 @@ mod tests {
                     name: Some("browser.exe".into()),
                     path: Some(r"C:\Apps\browser.exe".into()),
                     created: Some(100),
+                    parent: None,
                 },
             ),
             (
@@ -1494,6 +1985,7 @@ mod tests {
                     name: Some("browser.exe".into()),
                     path: Some(r"D:\Apps\browser.exe".into()),
                     created: Some(200),
+                    parent: None,
                 },
             ),
         ]);
@@ -1633,6 +2125,7 @@ mod tests {
                     name: Some("example.exe".into()),
                     path: Some(r"C:\Apps\example.exe".into()),
                     created: None,
+                    parent: None,
                 },
             ),
             (
@@ -1641,6 +2134,7 @@ mod tests {
                     name: Some("EXAMPLE.EXE".into()),
                     path: Some(r"c:\apps\EXAMPLE.EXE".into()),
                     created: None,
+                    parent: None,
                 },
             ),
         ]);
@@ -1695,6 +2189,7 @@ mod tests {
                 name: None,
                 path: None,
                 created: Some(123),
+                parent: None,
             },
         )]);
         let mut locations = HashMap::from([(

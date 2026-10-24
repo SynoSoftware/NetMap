@@ -120,8 +120,11 @@ fn journey(host: &Host) -> Result<()> {
         let _ = ShowWindow(host.window.get(), SW_SHOWNA);
         let _ = ShowWindow(host.window.get(), SW_SHOWNA);
     }
+    let mut query = host.app.exploration_query();
+    query.grouping = crate::app::exploration::Grouping::Connections;
+    host.app.set_exploration_query(query);
     require(
-        host.exploration_command(ids::IDM_TABLE_ONLY),
+        host.exploration_command(ids::IDM_TABLE_ONLY, 0),
         "Table command unavailable",
     )?;
     host.app
@@ -182,8 +185,8 @@ fn journey(host: &Host) -> Result<()> {
             )?;
             let rates = row.rates.unwrap();
             require(
-                cells[8] == format!("{:.0} B/s", rates.received)
-                    && cells[9] == format!("{:.0} B/s", rates.sent),
+                cells[8] == crate::units::rate(rates.received)
+                    && cells[9] == crate::units::rate(rates.sent),
                 "Native measured rates differ from accepted broker facts",
             )?;
             let name = publication
@@ -200,10 +203,10 @@ fn journey(host: &Host) -> Result<()> {
                 "Native state differs from accepted established TCP connection",
             )?;
             require(
-                cells[10] == format!("{} B", row.total_bytes.received)
-                    && cells[11] == format!("{} B", row.total_bytes.sent)
-                    && cells[12] == format!("{} B", row.process_bytes.received)
-                    && cells[13] == format!("{} B", row.process_bytes.sent),
+                cells[10] == crate::units::bytes(row.total_bytes.received)
+                    && cells[11] == crate::units::bytes(row.total_bytes.sent)
+                    && cells[12] == crate::units::bytes(row.process_bytes.received)
+                    && cells[13] == crate::units::bytes(row.process_bytes.sent),
                 "Native cumulative totals differ from accepted broker facts",
             )?;
             let item = LVITEMW {

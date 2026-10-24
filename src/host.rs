@@ -44,10 +44,13 @@ mod native_foreground;
 #[cfg(test)]
 mod native_lifetime;
 #[cfg(test)]
+mod native_processes;
+#[cfg(test)]
 mod native_settings;
 #[cfg(test)]
 mod native_shutdown;
 mod navigation;
+mod processes;
 pub(crate) mod screensaver;
 mod status;
 mod tray;
@@ -68,6 +71,7 @@ fn initialize_controls() -> Result<()> {
             dwICC: ICC_BAR_CLASSES
                 | windows::Win32::UI::Controls::ICC_PROGRESS_CLASS
                 | windows::Win32::UI::Controls::ICC_LISTVIEW_CLASSES
+                | windows::Win32::UI::Controls::ICC_TREEVIEW_CLASSES
                 | windows::Win32::UI::Controls::ICC_UPDOWN_CLASS,
         })
         .ok()
@@ -96,6 +100,10 @@ struct Host {
     failure: RefCell<Option<Error>>,
     exploration: OnceCell<crate::app::exploration::Exploration>,
     exploration_header: OnceCell<exploration::Header>,
+    processes: OnceCell<processes::Pane>,
+    process_pane: Cell<bool>,
+    process_width: Cell<u32>,
+    process_bounds: Cell<RECT>,
     view: Cell<exploration::View>,
     stacked: Cell<bool>,
     side_fraction: Cell<f64>,
@@ -136,6 +144,10 @@ pub fn run(app: Rc<Application>) -> Result<()> {
         failure: RefCell::new(None),
         exploration: OnceCell::new(),
         exploration_header: OnceCell::new(),
+        processes: OnceCell::new(),
+        process_pane: Cell::new(true),
+        process_width: Cell::new(240),
+        process_bounds: Cell::new(RECT::default()),
         view: Cell::new(exploration::View::Map),
         stacked: Cell::new(false),
         side_fraction: Cell::new(0.55),
@@ -244,6 +256,9 @@ pub fn run(app: Rc<Application>) -> Result<()> {
             let _ = host.exploration.set(exploration);
             host.accessibility.name(table, w!("Connections"))?;
             host.create_exploration_header(instance, window)?;
+            let _ = host
+                .processes
+                .set(processes::Pane::create(instance, window)?);
             host.create_navigation(instance, window)?;
             host.create_tooltip(instance, window, map)?;
             host.update_font()?;
@@ -272,6 +287,10 @@ pub fn run(app: Rc<Application>) -> Result<()> {
             #[cfg(test)]
             if native_exploration::requested() {
                 return native_exploration::exercise(&host);
+            }
+            #[cfg(test)]
+            if native_processes::requested() {
+                return native_processes::exercise(&host);
             }
             #[cfg(test)]
             if native_foreground::requested() {
@@ -340,6 +359,8 @@ impl Host {
         // placement preserves workspace units and relocates off-screen bounds.
         unsafe {
             let restored = placement.is_some_and(|saved| {
+                self.process_pane.set(saved.process_pane);
+                self.process_width.set(saved.process_width);
                 SetWindowPlacement(
                     window,
                     &WINDOWPLACEMENT {
@@ -393,6 +414,8 @@ impl Host {
                     } else {
                         self.restore_maximized.get()
                     },
+                    process_pane: self.process_pane.get(),
+                    process_width: self.process_width.get(),
                 });
         }
     }
@@ -484,6 +507,9 @@ impl Host {
                 exploration.font(font);
             }
             self.exploration_font(font);
+            if let Some(pane) = self.processes.get() {
+                pane.font(font);
+            }
             for control in [
                 self.status.get(),
                 self.fit.get(),
@@ -808,7 +834,8 @@ unsafe extern "system" fn main_proc(
                     host.app.start_capture();
                     return LRESULT(0);
                 }
-                if host.hosting_command(id) || host.exploration_command(id) {
+                if host.hosting_command(id) || host.exploration_command(id, (wparam.0 >> 16) as u16)
+                {
                     return LRESULT(0);
                 }
                 if id == ids::IDM_SETTINGS {

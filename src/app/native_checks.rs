@@ -65,6 +65,12 @@ pub(crate) fn scene_current(app: &Application) -> bool {
     app.presented_scene.get() == Some(app.scene_generation.get())
 }
 
+/// Exercise query preparation on the real scene worker without opening datasets.
+pub(crate) fn enable_scene_preparation(app: &Application) {
+    app.locations
+        .replace(Some(crate::geolocation::Geolocation::default().report()));
+}
+
 pub(crate) fn location_report(app: &Application) -> Option<crate::geolocation::Report> {
     app.locations.borrow().clone()
 }
@@ -142,7 +148,9 @@ pub(crate) fn set_highlight(app: &Application, bright: Duration, fade: Duration)
 pub(crate) fn run() -> Result<()> {
     let app = Rc::new(Application::new());
     app.collection_allowed.set(false);
-    app.placement.replace(placement::Restore::Ready(None));
+    // Native journeys opt into showing their own window when required. Feed
+    // refreshes must not show a deliberately hidden fixture through restoration.
+    app.placement.replace(placement::Restore::Applied);
     let origin = settings::Origin::Manual(Point {
         latitude: 0.0,
         longitude: 0.0,
@@ -242,6 +250,7 @@ pub(crate) fn facts(
                         name: Some(format!("fixture-{}.exe", process.pid).into_boxed_str()),
                         created: None,
                         path: None,
+                        parent: None,
                     },
                 ))
             })

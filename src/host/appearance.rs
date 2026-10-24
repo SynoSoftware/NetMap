@@ -10,7 +10,8 @@ use windows::Win32::{
         Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
         Controls::{
             LVM_GETBKCOLOR, LVM_GETTEXTBKCOLOR, LVM_GETTEXTCOLOR, LVM_SETBKCOLOR,
-            LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR,
+            LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, TVM_GETBKCOLOR, TVM_GETTEXTCOLOR, TVM_SETBKCOLOR,
+            TVM_SETTEXTCOLOR,
         },
     },
 };
@@ -61,6 +62,17 @@ impl Host {
                     let color = colorref(color);
                     if SendMessageW(window, get, None, None).0 as u32 != color {
                         SendMessageW(window, set, None, Some(LPARAM(color as isize)));
+                    }
+                }
+            }
+            if let Some(pane) = self.processes.get() {
+                for (get, set, color) in [
+                    (TVM_GETBKCOLOR, TVM_SETBKCOLOR, colors.background),
+                    (TVM_GETTEXTCOLOR, TVM_SETTEXTCOLOR, colors.ink),
+                ] {
+                    let color = colorref(color);
+                    if SendMessageW(pane.tree_window(), get, None, None).0 as u32 != color {
+                        SendMessageW(pane.tree_window(), set, None, Some(LPARAM(color as isize)));
                     }
                 }
             }

@@ -83,7 +83,10 @@ NetMap/
 |   |-- main.rs                   # Process startup and finalization
 |   |-- app.rs                    # Composition, accepted facts and commands
 |   |-- app/
-|   |   |-- placement.rs          # Application-owned normal-window placement
+|   |   |-- placement.rs          # Normal-window placement and process-pane restoration
+|   |   |-- exploration.rs        # Prepared rows, program grouping and selection identity
+|   |   |-- exploration/
+|   |   |   `-- query.rs          # Temporary table criteria and verified process hierarchy
 |   |   |-- storage.rs            # Worker-only locked, recoverable small-file commits
 |   |   |-- work.rs               # Worker execution, cancellation and replies
 |   |   |-- work/
@@ -109,6 +112,8 @@ NetMap/
 |   |-- host.rs                   # HWND lifetime, message routing and layout
 |   |-- host/
 |   |   |-- controls.rs           # Native commands, menus and control operations
+|   |   |-- exploration.rs        # Table composition, commands and split interaction
+|   |   |-- processes.rs          # Native process TreeView and pane controls
 |   |   |-- navigation.rs         # Map input, compact controls and native tooltip
 |   |   |-- appearance.rs         # System contrast/motion queries and change notifications
 |   |   |-- activity.rs           # Session/display registrations and presentation availability
@@ -523,6 +528,9 @@ Close captures placement before retiring the presentation and submits its final
 write through Work. Preferences and placement use separate files/locks through
 one application storage implementation, preserving existing preference recovery
 names and semantics. No file operation or worker wait runs on the UI thread.
+The process pane's desired DIP width and visibility belong to this same placement
+record; temporary size clamping does not overwrite the requested width. The
+initial read accepts the earlier window-only format with the pane's defaults.
 
 Before changing UI, define the task, command priority, applicable data states,
 narrow/normal/wide behavior and keyboard paths. Keep required commands reachable;
@@ -562,3 +570,14 @@ targets do not create another collector or independent feature authority.
 Exploration reuses map hit testing and destination keys to select contributing
 observations from the accepted snapshot. It does not run a second geolocation
 or grouping calculation to populate the details.
+
+Application owns the temporary table query and its generation. The existing
+scene worker prepares its matching rows, groups and process hierarchy from the
+same accepted facts; stale queries cannot replace current rows. The native
+TreeView retains handles, expansion and selection for surviving process
+instances. Parent relationships come only from Connections' validated instance
+metadata, including the verified ancestor closure on the collector pipe. Native
+notifications do not enumerate processes or scan connections. The selected
+[F4 composition](../plans/connection-filters.md#selected-native-behavior) keeps
+these temporary table criteria separate from the map's geographic selection and
+saved executable exclusions.

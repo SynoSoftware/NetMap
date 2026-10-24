@@ -24,6 +24,8 @@ pub struct Process {
     pub path: Option<Box<str>>,
     /// Native GetProcessTimes creation FILETIME; unrelated to ProcessId generation.
     pub created: Option<u64>,
+    /// A verified parent instance; absence does not establish a root process.
+    pub parent: Option<ProcessId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

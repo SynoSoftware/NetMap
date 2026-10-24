@@ -51,6 +51,7 @@ BEGIN
         MENUITEM "&Map only\tF2", IDM_MAP_ONLY
         MENUITEM "&Table only\tF4", IDM_TABLE_ONLY
         MENUITEM "Map &and table\tF3", IDM_MAP_TABLE
+        MENUITEM "&Process pane", IDM_PROCESS_PANE
         MENUITEM "&All connections", IDM_ALL_CONNECTIONS
         MENUITEM "More map", IDM_MORE_MAP
         MENUITEM "More table", IDM_MORE_TABLE

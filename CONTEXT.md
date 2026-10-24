@@ -9,6 +9,14 @@ locations. This glossary names the connection facts and what the map represents.
 One running occurrence of a program. A PID may refer to different process
 instances at different times.
 
+**Parent process**:
+The verified process instance that created another process instance. A numeric
+parent PID without matching lifetime evidence does not establish this relationship.
+
+**Program**:
+An executable identified by its full Windows path, which can have several process
+instances. Unavailable executable identity remains distinct from an identified program.
+
 **Endpoint**:
 A network address and port, including an IPv6 scope where applicable. Local and
 remote identify its relationship to this PC.

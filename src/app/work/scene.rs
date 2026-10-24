@@ -24,6 +24,7 @@ pub(crate) struct Request {
     pub snapshot: Arc<Snapshot>,
     pub processes: Arc<HashMap<ProcessId, Process>>,
     pub excluded: Arc<[String]>,
+    pub query: crate::app::exploration::Query,
     pub sampled: std::time::Instant,
     pub cities: bool,
     pub meridian: f32,
@@ -124,11 +125,12 @@ pub(super) fn run(
             traffic: super::traffic::describe(&visible, &request.processes, &cache),
             id: request.id,
             model: Arc::clone(&prepared),
-            rows: Arc::new(Rows::prepare(
+            rows: Arc::new(Rows::prepare_filtered(
                 &visible,
                 Some(&prepared),
                 &request.processes,
                 Some(&cache),
+                &request.query,
             )),
             at: request.snapshot.interval.end,
             sampled: request.sampled,

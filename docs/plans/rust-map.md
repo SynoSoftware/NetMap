@@ -1388,6 +1388,21 @@ The table has a persistent destination caption and an **All connections** button
 above its rows. Clear remains reachable when the filter has no rows. Escape first
 clears row/destination selection, then returns to Map; F2, F3 and F4 select Map,
 Both and Table respectively.
+
+Table mode uses the selected [B composition](connection-filters.md#selected-native-behavior):
+the map is hidden, a native process tree sits beside the connection table, and
+Programs is the initial grouping. Users can choose Processes or Connections,
+search, filter by activity/protocol/country, and select a process with optional
+descendants. These temporary criteria affect Table mode; Map and Both preserve
+their geographic exploration behavior. Parent links require verified process
+instances, never a parent PID alone. Unidentified ownership stays explicit.
+Clear remains reachable with zero results and leaves saved software exclusions
+intact. A shared command serves the pane's hide button, edge reveal button and
+checked View menu item. Hiding preserves tree interaction state and only moves
+focus when its current control becomes hidden. Visibility and requested DIP width
+restore with window placement; narrow-window clamping does not overwrite that
+width. Query preparation uses the existing worker and rejects superseded results.
+
 Country detail includes that country's observations; coordinate detail includes
 that location; an estimated destination clearly identifies its country-level
 precision. Clicking a representative population point never claims exact

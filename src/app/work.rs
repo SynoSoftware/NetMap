@@ -167,10 +167,14 @@ impl ConnectionUpdate {
         usage: resources::Usage,
     ) -> Self {
         let visible = filter::visible(&publication.snapshot, &publication.processes, &excluded);
-        let rows = Arc::new(super::exploration::Rows::prepare_pending(
+        let query = previous
+            .map(|rows| rows.query().clone())
+            .unwrap_or_default();
+        let rows = Arc::new(super::exploration::Rows::prepare_pending_filtered(
             &visible,
             &publication.processes,
             previous,
+            &query,
         ));
         Self {
             publication,
@@ -1209,6 +1213,8 @@ mod tests {
             right: 1000,
             bottom: 700,
             maximized: true,
+            process_pane: false,
+            process_width: 280,
         };
         let submitted = work.save_window_placement(directory.clone(), placement);
         drop(gates);

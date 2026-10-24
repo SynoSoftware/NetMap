@@ -151,3 +151,58 @@ inspected at normal/narrow widths and captured on branch
 Table mode; native tree/pane implementation is the next authorized batch, not an
 already accepted result. No UAC, screen saver installation or physical desktop
 acceptance was run in this follow-up.
+
+## Table mode B checkpoint (2026-10-24)
+
+The selected B composition is implemented for F4: a native process TreeView and
+virtual connection table, with Programs/Processes/Connections grouping, process
+and connection search, activity/protocol/country criteria, descendant selection
+and a conditional Clear action. F2 and F3 retain their map compositions. The pane
+shares its hide/reveal/View command, retains surviving tree handles and expansion,
+and restores visibility/requested DIP width through backward-compatible window
+placement v2. Only the chosen table grouping is prepared.
+
+Connections publishes verified parent process instances and the necessary
+ancestor metadata through pipe v4. Both census identities and native creation
+times must agree; missing facts do not become guessed ancestry. Query work uses
+the existing scene worker and generation acceptance. Pending publications retain
+accepted location text only for the same observation identity, while refreshing
+traffic totals; a reused tuple cannot inherit that location.
+
+Verification and review:
+
+- Formatting and Release all-targets Clippy pass with the existing dead-code
+  exception. The first ordinary run passed 138 regressions and exposed a
+  missing-place fallback; all 13 affected exploration regressions pass after its
+  correction, including the new pending-country/text/reconnect invariant. The
+  unchanged ordinary tests were not repeated.
+- Final Debug test artifact:
+  `B1C0278B5A866D75AEBD30D8B7D0614033B7C32C4050881F8A6ACE2916486986`.
+  The hidden process-pane journey passes in 1.47 s, exercising real native
+  notifications and the scene worker: tree/descendants, grouping, search, empty
+  result/Clear, latest query, hide/reveal/menu checks, preserved selection,
+  narrow/wide width restoration and F2/F3/F4 transitions.
+  Output: `V:/temp/netmap-B-final-processes.stdout.txt` and `.stderr.txt`.
+- The existing hidden map/table exploration journey passes in 2.26 s on that
+  same artifact, including pending place membership, summary/drilldown/Back,
+  same-tuple reconnect retirement and source replacement.
+  Output: `V:/temp/netmap-B-final-exploration.stdout.txt` and `.stderr.txt`.
+- One integrated review and one delta of the actual fixes are clean. The fixes
+  retain exact-ID location facts, reject a missing map-place scope instead of
+  showing All, and require a real tree label/icon hit for mouse process actions.
+  Enter retains selected-process activation. The temporary review record is
+  `V:/temp/netmap-B-review.md`.
+
+Package: `artifacts/packages/20261024-200613-348-15f1b501/`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| EXE/SCR (1,858,048 bytes) | `38EEE37DD2034765A364564F934193EFFF4B1AD696C3B84199051BA940799796` |
+| ZIP | `8B31AA5EC857588C2647FFE09D4789BF23F4A5BCBE947FEAB782B0B4841FF02B` |
+| Compiled setup | `45624F016AC1406D7918664BA6A540753E81C969611DB9F2B63F3B93E9A2D3AA` |
+
+The setup is compiled, not installed. No UAC, public transfer, physical input,
+screen saver selection or desktop change was used. These hidden native checks
+establish control/worker behavior, not physical scanout, cross-monitor DPI or
+fresh elevated capture acceptance. Viewer and collector must both use pipe v4;
+the existing versioned pipe naming separates them from older builds.

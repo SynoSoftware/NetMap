@@ -49,6 +49,8 @@ pub struct Application {
     desktop_result: RefCell<Option<DesktopResult>>,
     exploration_filter: RefCell<Option<crate::map::model::Place>>,
     exploration_requested: Cell<bool>,
+    exploration_query: RefCell<exploration::Query>,
+    query_generation: Cell<u64>,
     monitors: RefCell<Vec<(String, bool)>>,
     saver_status: RefCell<String>,
     saver_pending: Cell<bool>,
@@ -87,6 +89,7 @@ struct SceneKey {
     cities: bool,
     meridian: f32,
     scale: f32,
+    query: u64,
 }
 
 enum City {
@@ -241,6 +244,8 @@ impl Application {
             desktop_result: RefCell::new(None),
             exploration_filter: RefCell::new(None),
             exploration_requested: Cell::new(false),
+            exploration_query: RefCell::new(exploration::Query::default()),
+            query_generation: Cell::new(0),
             monitors: RefCell::new(Vec::new()),
             saver_status: RefCell::new("Checking screen saver availability…".into()),
             saver_pending: Cell::new(false),
@@ -366,6 +371,10 @@ impl Application {
                     self.scene.set(None);
                     self.presented_scene.set(None);
                     self.exploration_filter.take();
+                    if self.exploration_query.borrow().owner != exploration::Owner::All {
+                        self.exploration_query.borrow_mut().owner = exploration::Owner::All;
+                        self.query_generation.set(self.query_generation.get() + 1);
+                    }
                     self.inspection.replace(Inspection::default());
                     self.source_reset.set(true);
                     redraw |= self.present_model(
@@ -376,6 +385,7 @@ impl Application {
                     redraw |= self.map.set_traffic(Arc::from(""));
                 }
                 if update.excluded.as_ref() == self.settings.borrow().committed.excluded.as_slice()
+                    && update.rows.query() == &*self.exploration_query.borrow()
                 {
                     if let Some(previous) = self.exploration_rows.replace(Some(update.rows)) {
                         self.retire_rows(previous);
@@ -448,13 +458,11 @@ impl Application {
                 at,
                 sampled,
             } => {
+                let current = id == self.scene_generation.get()
+                    && rows.query() == &*self.exploration_query.borrow();
                 #[cfg(test)]
-                native_checks::observed_scene(
-                    id,
-                    id == self.scene_generation.get(),
-                    Arc::as_ptr(&model) as usize,
-                );
-                if id == self.scene_generation.get() {
+                native_checks::observed_scene(id, current, Arc::as_ptr(&model) as usize);
+                if current {
                     if let Some(source) = self.connection_source.get() {
                         self.work
                             .borrow_mut()
@@ -643,6 +651,7 @@ impl Application {
             cities,
             meridian: viewport.meridian,
             scale: viewport.scale,
+            query: self.query_generation.get(),
         };
         if self.scene.get() == Some(key) {
             return;
@@ -657,6 +666,7 @@ impl Application {
                 sampled,
                 processes,
                 excluded: Arc::from(self.settings.borrow().committed.excluded.as_slice()),
+                query: self.exploration_query(),
                 cities,
                 meridian: viewport.meridian,
                 scale: viewport.scale,
@@ -790,6 +800,20 @@ impl Application {
 
     pub fn exploration_rows(&self) -> Option<Arc<exploration::Rows>> {
         self.exploration_rows.borrow().clone()
+    }
+
+    pub(crate) fn exploration_query(&self) -> exploration::Query {
+        self.exploration_query.borrow().clone()
+    }
+
+    pub(crate) fn set_exploration_query(&self, query: exploration::Query) {
+        if *self.exploration_query.borrow() == query {
+            return;
+        }
+        self.exploration_query.replace(query);
+        self.query_generation.set(self.query_generation.get() + 1);
+        self.prepare_scene();
+        self.refresh_presentation(false);
     }
 
     pub(crate) fn retire_rows(&self, rows: Arc<exploration::Rows>) {

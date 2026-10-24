@@ -463,6 +463,7 @@ mod tests {
                     end: moment,
                 },
                 sequences: HashMap::from([(42, 100)]),
+                parents: HashMap::new(),
             });
         }
         let fact = |at, kind| etw::Fact {
@@ -548,6 +549,7 @@ mod tests {
                     end: at(end),
                 },
                 sequences: HashMap::from([(42, 100)]),
+                parents: HashMap::new(),
             });
         }
         source.model.reconcile(Table {
@@ -631,6 +633,7 @@ mod tests {
                     end: at(end),
                 },
                 sequences: HashMap::from([(4, 1), (42, 100), (43, 101)]),
+                parents: HashMap::new(),
             });
         }
         let fact = |pid, time, kind| etw::Fact {
@@ -705,6 +708,7 @@ mod tests {
                     end: at(end),
                 },
                 sequences: HashMap::from([(42, 100)]),
+                parents: HashMap::new(),
             });
         }
         let fact = |time, kind| etw::Fact {

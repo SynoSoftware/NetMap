@@ -388,7 +388,7 @@ impl Host {
                 _ => None,
             };
             if let Some(command) = command {
-                return self.exploration_command(command);
+                return self.exploration_command(command, 0);
             }
         }
         // SAFETY: Only map/Fit keys are interpreted; future edit controls retain theirs.
