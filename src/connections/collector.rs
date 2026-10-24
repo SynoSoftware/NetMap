@@ -151,28 +151,8 @@ impl Collector {
             }
         }
         self.processes.link(now);
-        let mut rows = Vec::with_capacity(capture.rows.len());
-        let mut identities_complete = before.is_ok() && after.is_ok();
-        for row in &capture.rows {
-            let process = before
-                .as_ref()
-                .ok()
-                .zip(after.as_ref().ok())
-                .and_then(|(first, second)| first.stable(second, row.pid))
-                .and_then(|sequence| self.processes.sequence(row.pid, sequence));
-            if let Some(process) = process {
-                rows.push(TcpRow {
-                    tuple: Tuple {
-                        process: Some(process),
-                        local: row.local,
-                        remote: row.remote,
-                    },
-                    state: row.state,
-                });
-            } else {
-                identities_complete = false;
-            }
-        }
+        let (rows, identities_complete) =
+            self.table_rows(&capture.rows, before.as_ref().ok(), after.as_ref().ok());
         // A census closes a conservative continuity interval. Events newer than
         // it wait for the next census; old ambiguous events stay in byte totals
         // without being attached to an arbitrary current PID owner.
@@ -250,6 +230,35 @@ impl Collector {
         }
         self.census = after.ok();
         Ok(())
+    }
+
+    fn table_rows(
+        &mut self,
+        captured: &[tables::Row],
+        before: Option<&Census>,
+        after: Option<&Census>,
+    ) -> (Vec<TcpRow>, bool) {
+        let mut rows = Vec::with_capacity(captured.len());
+        let mut complete = before.is_some() && after.is_some();
+        for row in captured {
+            let process = before
+                .zip(after)
+                .and_then(|(first, second)| first.stable(second, row.pid))
+                .and_then(|sequence| self.processes.sequence(row.pid, sequence));
+            if row.pid != 0 && process.is_none() {
+                complete = false;
+                continue;
+            }
+            rows.push(TcpRow {
+                tuple: Tuple {
+                    process,
+                    local: row.local,
+                    remote: row.remote,
+                },
+                state: row.state,
+            });
+        }
+        (rows, complete)
     }
 
     pub fn sample(&mut self, highlight: Highlight) -> io::Result<Publication> {
@@ -450,6 +459,35 @@ mod tests {
             malformed: 0,
             native_losses: (0, 0),
         }
+    }
+
+    #[test]
+    fn ownerless_table_rows_do_not_invent_processes_or_fail_identity_capture() {
+        let mut source = source();
+        let census = Census {
+            window: Window {
+                begin: Duration::from_secs(1),
+                end: Duration::from_secs(2),
+            },
+            sequences: HashMap::from([(42, 100)]),
+            parents: HashMap::new(),
+        };
+        source.processes.observe(&census);
+        let row = |pid| tables::Row {
+            pid,
+            local: Endpoint::new("127.0.0.1:40000".parse().unwrap()),
+            remote: Endpoint::new("127.0.0.1:443".parse().unwrap()),
+            state: super::super::TcpState::TimeWait,
+        };
+        let (rows, complete) = source.table_rows(&[row(0), row(42)], Some(&census), Some(&census));
+        assert!(complete);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].tuple.process, None);
+        assert_eq!(rows[1].tuple.process.unwrap().pid, 42);
+        let (rows, complete) = source.table_rows(&[row(0), row(99)], Some(&census), Some(&census));
+        assert!(!complete);
+        assert_eq!(rows.len(), 1);
+        assert!(!source.table_rows(&[row(0)], None, Some(&census)).1);
     }
 
     #[test]

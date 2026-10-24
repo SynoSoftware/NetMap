@@ -66,9 +66,11 @@ facts remain unknown. Process actions retain the existing instance validation.
 The process pane's hide button, edge reveal button and checked View > Process
 pane command share one visibility transition. Hiding preserves selection and
 expansion; focus moves to the table only if it was inside the hidden pane.
-Revealing does not steal focus. A captured divider drag adjusts the requested
-width in DIP, temporarily clamped to the available window. Visibility and desired
-width restore through the existing window-placement owner, separately from
+Revealing preserves unrelated focus; focus on the disappearing reveal button
+moves to the table. Searching temporarily expands matching ancestry; clearing
+search restores the previous collapsed branches. A captured divider drag adjusts
+the requested width in DIP, temporarily clamped to the available window.
+Visibility and desired width restore through the existing window-placement owner, separately from
 editable Settings and temporary filters.
 
 Use Goz's `docs/DESIGN.md:770` and
@@ -94,12 +96,19 @@ controls; the preview remains the design reference rather than shipped UI.
 
 ## Implementation checkpoint
 
-Verified ancestry, pipe v4, the native F4 composition, table criteria and pane
+Verified ancestry, pipe v5, the native F4 composition, table criteria and pane
 restoration are implemented. Application query generation and scene preparation
 share the existing worker; window placement v2 restores the pane independently of
 Settings and accepts the previous format. Focused query regressions, both hidden
 native exploration journeys and Release all-target Clippy pass. One integrated
 review and its affected-fix review are clean. The
-[verification checkpoint](../verification/user-bugs.md#table-mode-b-checkpoint-2026-10-24)
+[verification checkpoint](../verification/user-bugs.md#review-fixes-checkpoint-2026-10-24)
 records artifact identity and observed scope. No fresh UAC or physical desktop
 acceptance is claimed.
+
+The review fixes preserve ownerless TCP table rows without inventing a process
+or downgrading coverage solely for PID 0. These rows remain separate from
+endpoint-only measured traffic, and both representations survive the versioned
+broker protocol. Traffic now includes measured bytes even when a rate is
+unavailable. Escape works from the exploration controls, and keyboard process
+menus anchor to their selected native row.

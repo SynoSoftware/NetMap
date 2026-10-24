@@ -66,6 +66,74 @@ fn scan(begin: u64, end: u64, present: bool, complete: bool) -> Table {
 }
 
 #[test]
+fn ownerless_tcp_rows_and_endpoint_traffic_keep_separate_facts_and_retirement() {
+    let mut model = Model::new(time(0));
+    let ownerless = Tuple {
+        process: None,
+        ..tuple()
+    };
+    model.reconcile(Table {
+        capture: Window {
+            begin: time(1),
+            end: time(2),
+        },
+        complete: true,
+        rows: vec![TcpRow {
+            tuple: ownerless,
+            state: TcpState::TimeWait,
+        }],
+    });
+    model.event(Event::Transfer {
+        tuple: ownerless,
+        protocol: Protocol::Tcp,
+        at: time(3),
+        bytes: Bytes {
+            received: 512,
+            sent: 0,
+        },
+    });
+    let first = publish(&mut model, 4);
+    assert_eq!(first.coverage, Coverage::Complete);
+    assert_eq!(first.observations.len(), 2);
+    let tcp = first
+        .observations
+        .iter()
+        .find(|row| row.life == Life::Tcp(TcpState::TimeWait))
+        .unwrap();
+    assert_eq!(tcp.tuple.process, None);
+    assert_eq!(tcp.bytes, Bytes::default());
+    assert_eq!(tcp.rates, None);
+    let traffic = first
+        .observations
+        .iter()
+        .find(|row| matches!(row.life, Life::ObservedTraffic { .. }))
+        .unwrap();
+    assert_eq!(traffic.bytes.received, 512);
+    model.reconcile(Table {
+        capture: Window {
+            begin: time(5),
+            end: time(6),
+        },
+        complete: true,
+        rows: vec![],
+    });
+    let ended = publish(&mut model, 7);
+    assert!(
+        ended
+            .observations
+            .iter()
+            .any(|row| row.id == tcp.id && row.life == Life::EndedTcp)
+    );
+    assert!(
+        ended
+            .observations
+            .iter()
+            .any(|row| row.id == traffic.id && matches!(row.life, Life::ObservedTraffic { .. }))
+    );
+    assert!(publish(&mut model, 40).observations.is_empty());
+}
+
+#[test]
 fn unassigned_traffic_preserves_its_remote_endpoint_bytes_and_partial_rate_without_a_fake_owner() {
     let mut model = Model::new(time(0));
     let tuple = tuple();

@@ -323,6 +323,123 @@ fn tree_width(host: &Host) -> Result<i32> {
     Ok(rect.right - rect.left)
 }
 
+fn search_reveals_collapsed_ancestry(
+    host: &Host,
+    snapshot: &crate::connections::Snapshot,
+) -> Result<()> {
+    use crate::{
+        app::exploration::{Query, Rows},
+        connections::Process,
+    };
+    let parent = ProcessId {
+        pid: 101,
+        generation: 1,
+    };
+    let child = ProcessId {
+        pid: 202,
+        generation: 1,
+    };
+    let processes = std::collections::HashMap::from([
+        (
+            parent,
+            Process {
+                name: Some("parent.exe".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            child,
+            Process {
+                name: Some("child.exe".into()),
+                parent: Some(parent),
+                ..Default::default()
+            },
+        ),
+    ]);
+    let pane = host
+        .processes
+        .get()
+        .ok_or_else(|| Error::new(E_FAIL, "Native pane missing"))?;
+    let tree = pane.tree_window();
+    let mut query = Query {
+        owner: Owner::Process(parent),
+        ..Default::default()
+    };
+    let prepare = |query: &Query| Rows::prepare_filtered(snapshot, None, &processes, None, query);
+    pane.refresh(&prepare(&query), &query);
+    let parent_item = first_child(tree);
+    require(
+        item_text(tree, parent_item)?.contains("parent.exe"),
+        "Expected native parent branch missing",
+    )?;
+    let expanded = || {
+        // SAFETY: Numeric state query of this fixture's owned native tree item.
+        unsafe {
+            SendMessageW(
+                tree,
+                TVM_GETITEMSTATE,
+                Some(WPARAM(parent_item.0 as usize)),
+                Some(LPARAM(TVIS_EXPANDED.0 as isize)),
+            )
+        }
+        .0 & TVIS_EXPANDED.0 as isize
+            != 0
+    };
+    // SAFETY: Exercise the selected branch's native Left-key behavior without
+    // moving focus or injecting physical input. TVM_EXPAND can suppress repeat
+    // expansion notifications after TVIS_EXPANDEDONCE, unlike user navigation.
+    unsafe {
+        SendMessageW(tree, WM_KEYDOWN, Some(WPARAM(0x25)), None);
+    }
+    require(!expanded(), "Native parent did not collapse")?;
+    query.tree_text = "child.exe".into();
+    pane.refresh(&prepare(&query), &query);
+    require(
+        expanded(),
+        "Process search left its matching child behind a collapsed parent",
+    )?;
+    query.tree_text.clear();
+    pane.refresh(&prepare(&query), &query);
+    require(
+        !expanded(),
+        "Clearing process search lost the original collapse state",
+    )?;
+    query.owner = Owner::Process(parent);
+    pane.refresh(&prepare(&query), &query);
+    let point = pane
+        .menu_position(true)
+        .ok_or_else(|| Error::new(E_FAIL, "Keyboard menu anchor unavailable"))?;
+    let mut bounds = RECT::default();
+    // SAFETY: Query the owned tree bounds, without moving the physical pointer.
+    unsafe {
+        GetWindowRect(tree, &mut bounds)?;
+    }
+    require(
+        point.x >= bounds.left
+            && point.x < bounds.right
+            && point.y > bounds.top
+            && point.y <= bounds.bottom,
+        "Keyboard menu was not anchored to its selected native tree row",
+    )?;
+    for id in [
+        ids::IDC_PROCESS_TREE,
+        ids::IDC_PROCESS_SEARCH,
+        ids::IDC_PROCESS_DESCENDANTS,
+        ids::IDC_PROCESS_HIDE,
+        ids::IDC_TABLE_SEARCH,
+        ids::IDC_TABLE_FILTER,
+        ids::IDC_TABLE_GROUP,
+        ids::IDC_TABLE_CLEAR,
+    ] {
+        require(
+            host.can_escape_exploration(control(host, id)?),
+            "A new exploration control lost its Escape route",
+        )?;
+    }
+    eprintln!("native-processes check=collapsed-search-restoration-keyboard-anchor-and-escape");
+    Ok(())
+}
+
 fn journey(host: &Host) -> Result<()> {
     let snapshot = facts::facts(&host.app, facts::observations(), 100, 1, None);
     facts::scene(&host.app, &snapshot, false);
@@ -470,5 +587,6 @@ fn journey(host: &Host) -> Result<()> {
         "View changes discarded the desired process pane width",
     )?;
     eprintln!("native-processes check=hide-reveal-menu-width-and-view-restoration");
+    search_reveals_collapsed_ancestry(host, &snapshot)?;
     Ok(())
 }

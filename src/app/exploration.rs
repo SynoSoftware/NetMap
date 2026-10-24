@@ -1633,6 +1633,7 @@ mod tests {
             received: 1024.0,
             sent: 0.0,
         });
+        observations[0].bytes.received = 2048;
         observations[2].tuple.process.as_mut().unwrap().generation = 3;
         let processes = HashMap::from([
             (
@@ -1763,10 +1764,7 @@ mod tests {
             sent: 0.0,
         });
         observations[2].tuple.process = None;
-        observations[2].rates = Some(Rates {
-            received: 1.0,
-            sent: 0.0,
-        });
+        observations[2].bytes.received = 2;
         let facts = snapshot(observations);
         let mut query = Query {
             activity: Activity::Idle,

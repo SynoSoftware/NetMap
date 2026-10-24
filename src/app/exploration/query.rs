@@ -137,11 +137,7 @@ impl Query {
         }
         match self.activity {
             Activity::Any => {}
-            Activity::Traffic
-                if observation
-                    .rates
-                    .is_none_or(|rates| rates.received <= 0.0 && rates.sent <= 0.0) =>
-            {
+            Activity::Traffic if !observation.bytes.active() => {
                 return false;
             }
             Activity::Idle

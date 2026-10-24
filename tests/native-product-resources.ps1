@@ -45,11 +45,16 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
+[ComImport, Guid("618736E0-3C3D-11CF-810C-00AA00389B71"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
+interface ProductStatusHelp {
+    [DispId(-5008)] string this[[MarshalAs(UnmanagedType.Struct)] object child] { [return: MarshalAs(UnmanagedType.BStr)] get; }
+}
 public static class ProductResources {
     delegate bool Callback(IntPtr window, IntPtr parameter);
     [DllImport("user32.dll")] static extern bool EnumWindows(Callback callback, IntPtr parameter);
     [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, Callback callback, IntPtr parameter);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint process);
+    [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr window, uint objectId, ref Guid interfaceId, [MarshalAs(UnmanagedType.Interface)] out ProductStatusHelp accessible);
     [DllImport("user32.dll")] public static extern IntPtr GetDlgItem(IntPtr window, int id);
     [DllImport("user32.dll")] static extern int GetDlgCtrlID(IntPtr window);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
@@ -100,6 +105,19 @@ public static class ProductResources {
         var text=new StringBuilder(4096);
         if (!Owned(window,process) || ReadText(window,13,(IntPtr)text.Capacity,text,2,2000,out _) == IntPtr.Zero) throw new InvalidOperationException("Owned text query timed out");
         return text.ToString();
+    }
+    public static string Status(IntPtr window, uint process) {
+        var status=GetDlgItem(window,1001);
+        if (!Owned(window,process) || !Owned(status,process)) throw new InvalidOperationException("Owned status control retired");
+        var read=System.Threading.Tasks.Task.Run(() => {
+            var iid=typeof(ProductStatusHelp).GUID;
+            ProductStatusHelp accessible;
+            Marshal.ThrowExceptionForHR(AccessibleObjectFromWindow(status,0xfffffffc,ref iid,out accessible));
+            try { return accessible[0] ?? ""; }
+            finally { Marshal.ReleaseComObject(accessible); }
+        });
+        if (!read.Wait(2000)) throw new InvalidOperationException("Owned accessible status read timed out");
+        return read.GetAwaiter().GetResult();
     }
     public static void SetText(IntPtr window, uint process, string text) {
         if (!Owned(window,process) || WriteText(window,12,IntPtr.Zero,text,2,2000,out _) == IntPtr.Zero) throw new InvalidOperationException("Owned edit update timed out");
@@ -296,7 +314,7 @@ function Sample([string] $Phase, [Diagnostics.Process] $Target = $process) {
     $end = [DateTime]::UtcNow
     $duration = ($end-$start).TotalMilliseconds
     $cpuDelta = $endCpu-$cpu
-    $status = if (-not $process.HasExited) { [ProductResources]::Text([ProductResources]::GetDlgItem($window,1001),$process.Id) } else { $null }
+    $status = if (-not $process.HasExited) { [ProductResources]::Status($window,$process.Id) } else { $null }
     $table = [ProductResources]::GetDlgItem($window,1004)
     $mapBounds=[ProductResources+Rect]::new()
     Require ([ProductResources]::GetClientRect([ProductResources]::GetDlgItem($window,1000),[ref]$mapBounds)) 'Parent map dimensions unavailable.'
@@ -369,7 +387,7 @@ try {
             Wait-Ready { [ProductResources]::IsWindowVisible($window) } 'Owned nonactivating main-window show did not complete.'
         }
         Wait-Ready {
-            $text=[ProductResources]::Text([ProductResources]::GetDlgItem($window,1001),$process.Id)
+            $text=[ProductResources]::Status($window,$process.Id)
             $text -match 'Capture restricted' -and $text -match 'Manual origin: 0, 0' -and $text -match 'located; .* unmapped' -and $text -notmatch 'Country data (is missing|unavailable)' -and
                 ($arm -ne 'city' -or $text -match 'City data ready')
         } 'Actual restricted facts/local location readiness did not settle.'
@@ -390,7 +408,7 @@ try {
                 $current=[ProductResources+Rect]::new()
                 Require ([ProductResources]::Outside($window,$process.Id) -and [ProductResources]::GetDlgItem($window,1000) -eq $map -and [ProductResources]::GetClientRect($map,[ref]$current) -and $current.Right -eq $bounds.Right -and $current.Bottom -eq $bounds.Bottom -and [regex]::Match([ProductResources]::Text($map,$process.Id),$viewPattern).Value -eq $view) 'Host idle/resume changed map identity/view/geometry or offscreen placement.'
             }
-            $result.IdleTrim=@{Window=$window.ToInt64(); Map=$map.ToInt64(); View=$view; MapBounds=$bounds; SelectionScope='Neutral initial inspection; no selection command issued.'; ResumedStatus=[ProductResources]::Text([ProductResources]::GetDlgItem($window,1001),$process.Id)}
+            $result.IdleTrim=@{Window=$window.ToInt64(); Map=$map.ToInt64(); View=$view; MapBounds=$bounds; SelectionScope='Neutral initial inspection; no selection command issued.'; ResumedStatus=[ProductResources]::Status($window,$process.Id)}
             Require ((Get-FileHash -LiteralPath $preferences).Hash -eq $preferenceHash) 'Idle notification journey changed preferences.'
             [ProductResources]::Post($window,$process.Id,0x10)
             Require ($process.WaitForExit(6000) -and $process.ExitCode -eq 0) 'Owned idle-trim Host did not exit normally.'
@@ -415,7 +433,7 @@ try {
                     $matched += @{ ExpectedPath=$fullPath; DevicePath=$files[0].File; SHA256=$(if ([IO.Path]::GetFileName($fullPath) -eq 'city.mmdb') { $cityHash } else { ($result.Assets | Where-Object Name -eq 'country.mmdb').CopySHA256 }) }
                 }
             }
-            $result.Mapping = [ordered]@{ ProcessId=$process.Id; StartedUtc=$process.StartTime.ToUniversalTime().ToString('o'); QueriedUtc=[DateTime]::UtcNow.ToString('o'); WindowsVersion=[Environment]::OSVersion.VersionString; ParentVisible=[ProductResources]::IsWindowVisible($window); ParentStatus=[ProductResources]::Text([ProductResources]::GetDlgItem($window,1001),$process.Id); Available=($null -eq $mapping.Error); ExpectedPaths=$expected; LoadedFiles=$matched; Measurement=$mapping }
+            $result.Mapping = [ordered]@{ ProcessId=$process.Id; StartedUtc=$process.StartTime.ToUniversalTime().ToString('o'); QueriedUtc=[DateTime]::UtcNow.ToString('o'); WindowsVersion=[Environment]::OSVersion.VersionString; ParentVisible=[ProductResources]::IsWindowVisible($window); ParentStatus=[ProductResources]::Status($window,$process.Id); Available=($null -eq $mapping.Error); ExpectedPaths=$expected; LoadedFiles=$matched; Measurement=$mapping }
             $result.Mapping | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $EvidenceDirectory 'mapping.json') -Encoding utf8
             [ProductResources]::Post($window,$process.Id,0x10)
             Require ($process.WaitForExit(6000) -and $process.ExitCode -eq 0) 'Owned mapping parent did not exit normally.'

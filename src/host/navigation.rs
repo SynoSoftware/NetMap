@@ -393,16 +393,7 @@ impl Host {
         }
         // SAFETY: Only map/Fit keys are interpreted; future edit controls retain theirs.
         let focus = unsafe { GetFocus() };
-        if message.wParam.0 == VK_ESCAPE.0 as usize
-            && (self
-                .exploration
-                .get()
-                .is_some_and(|table| table.window() == focus)
-                || self
-                    .exploration_header
-                    .get()
-                    .is_some_and(|header| header.clear == focus))
-        {
+        if message.wParam.0 == VK_ESCAPE.0 as usize && self.can_escape_exploration(focus) {
             self.escape_exploration();
             return true;
         }

@@ -10,7 +10,7 @@ use windows::{
         Graphics::Gdi::{GetDC, GetTextMetricsW, HFONT, ReleaseDC, SelectObject, TEXTMETRICW},
         UI::{
             Controls::*,
-            Input::KeyboardAndMouse::{GetFocus, GetKeyState, VK_SHIFT},
+            Input::KeyboardAndMouse::{GetKeyState, VK_SHIFT},
         },
     },
     core::PWSTR,
@@ -179,9 +179,7 @@ impl Pane {
         }
     }
 
-    pub(super) fn contains_focus(&self) -> bool {
-        // SAFETY: Read-only query of this UI thread's current focus.
-        let focus = unsafe { GetFocus() };
+    pub(super) fn contains_focus(&self, focus: HWND) -> bool {
         [self.search, self.descendants, self.tree, self.hide].contains(&focus)
     }
 
@@ -282,12 +280,12 @@ impl Pane {
         }
         controls::enable(self.tree, rows.query() == query);
         if rows.query() == query {
-            self.set_nodes(rows.tree(), query.owner);
+            self.set_nodes(rows.tree(), query.owner, !query.tree_text.trim().is_empty());
         }
         self.updating.set(false);
     }
 
-    fn set_nodes(&self, nodes: &[ProcessNode], selected: Owner) {
+    fn set_nodes(&self, nodes: &[ProcessNode], selected: Owner, searching: bool) {
         let desired: HashMap<_, _> = nodes.iter().map(|node| (node.owner, node)).collect();
         let mut removed: HashSet<_> = self
             .items
@@ -406,15 +404,18 @@ impl Pane {
             );
             self.owners.borrow_mut().insert(handle.0, node.owner);
         }
-        let expand: Vec<_> = self
+        let branches: Vec<_> = self
             .items
             .borrow()
             .iter()
-            .filter_map(|(owner, item)| {
-                (!self.collapsed.borrow().contains(owner)).then_some(item.handle)
+            .map(|(owner, item)| {
+                (
+                    item.handle,
+                    searching || !self.collapsed.borrow().contains(owner),
+                )
             })
             .collect();
-        for handle in expand {
+        for (handle, expanded) in branches {
             let mut item = TVITEMW {
                 mask: TVIF_STATE | TVIF_CHILDREN,
                 stateMask: TVIS_EXPANDED,
@@ -429,11 +430,15 @@ impl Pane {
                     None,
                     Some(LPARAM(&mut item as *mut _ as isize)),
                 );
-                if item.cChildren.0 != 0 && item.state.0 & TVIS_EXPANDED.0 == 0 {
+                if item.cChildren.0 != 0 && (item.state.0 & TVIS_EXPANDED.0 != 0) != expanded {
                     SendMessageW(
                         self.tree,
                         TVM_EXPAND,
-                        Some(WPARAM(TVE_EXPAND.0 as usize)),
+                        Some(WPARAM(if expanded {
+                            TVE_EXPAND.0
+                        } else {
+                            TVE_COLLAPSE.0
+                        } as usize)),
                         Some(LPARAM(handle.0)),
                     );
                 }
@@ -510,7 +515,7 @@ impl Pane {
                         Some(LPARAM(item.0)),
                     );
                 }
-                self.process_menu()
+                self.process_menu(false)
             }
             TVN_KEYDOWN => {
                 // SAFETY: The native notification supplies its packed key record.
@@ -521,9 +526,11 @@ impl Pane {
                     0x0d => self
                         .target()
                         .map(|target| Event::Action(Action::Explore, target)),
-                    0x5d => self.process_menu(),
+                    0x5d => self.process_menu(true),
                     // SAFETY: Read-only input state on this UI thread.
-                    0x79 if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 => self.process_menu(),
+                    0x79 if unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0 => {
+                        self.process_menu(true)
+                    }
                     _ => None,
                 }
             }
@@ -569,8 +576,55 @@ impl Pane {
             .then_some(hit.hItem)
     }
 
-    fn process_menu(&self) -> Option<Event> {
+    pub(super) fn menu_position(&self, keyboard: bool) -> Option<POINT> {
+        let mut point = POINT::default();
+        // SAFETY: Native queries address only this TreeView on its owning thread.
+        unsafe {
+            if keyboard {
+                let item = HTREEITEM(
+                    SendMessageW(
+                        self.tree,
+                        TVM_GETNEXTITEM,
+                        Some(WPARAM(TVGN_CARET as usize)),
+                        None,
+                    )
+                    .0,
+                );
+                if item.0 == 0 {
+                    return None;
+                }
+                SendMessageW(self.tree, TVM_ENSUREVISIBLE, None, Some(LPARAM(item.0)));
+                let mut bounds = RECT::default();
+                // TVM_GETITEMRECT takes the item handle in the RECT's first
+                // pointer-sized bytes. RECT does not promise pointer alignment.
+                std::ptr::write_unaligned((&mut bounds as *mut RECT).cast::<HTREEITEM>(), item);
+                if SendMessageW(
+                    self.tree,
+                    TVM_GETITEMRECT,
+                    Some(WPARAM(1)),
+                    Some(LPARAM(&mut bounds as *mut _ as isize)),
+                )
+                .0 == 0
+                {
+                    return None;
+                }
+                point = POINT {
+                    x: bounds.left,
+                    y: bounds.bottom,
+                };
+                if !windows::Win32::Graphics::Gdi::ClientToScreen(self.tree, &mut point).as_bool() {
+                    return None;
+                }
+            } else {
+                GetCursorPos(&mut point).ok()?;
+            }
+        }
+        Some(point)
+    }
+
+    fn process_menu(&self, keyboard: bool) -> Option<Event> {
         let target = self.target();
+        let point = self.menu_position(keyboard)?;
         // SAFETY: This menu belongs to the UI thread; all model borrows ended before tracking.
         unsafe {
             let menu = CreatePopupMenu().ok()?;
@@ -601,8 +655,7 @@ impl Pane {
                     w!("View on VirusTotal"),
                 )
             });
-            let mut point = POINT::default();
-            if added.is_err() || GetCursorPos(&mut point).is_err() {
+            if added.is_err() {
                 let _ = DestroyMenu(menu);
                 return None;
             }

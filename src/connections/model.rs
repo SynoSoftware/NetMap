@@ -780,11 +780,12 @@ impl Model {
 
     fn traffic(&mut self, tuple: Tuple, protocol: Protocol, at: Duration, bytes: Bytes) {
         let key = (protocol, tuple);
-        if let Some(record) = self
-            .histories
-            .get_mut(&key)
-            .and_then(|history| history.records.first_mut())
-        {
+        if let Some(record) = self.histories.get_mut(&key).and_then(|history| {
+            history
+                .records
+                .iter_mut()
+                .find(|record| matches!(record.state, State::ObservedTraffic(_)))
+        }) {
             record.transfer(bytes);
             record.evidence = record.evidence.max(at);
             return;
@@ -853,7 +854,10 @@ impl Model {
             let matching: Vec<_> = records
                 .iter()
                 .enumerate()
-                .filter(|(_, record)| record.overlaps(table.capture))
+                .filter(|(_, record)| {
+                    !matches!(record.state, State::ObservedTraffic(_))
+                        && record.overlaps(table.capture)
+                })
                 .map(|(index, _)| index)
                 .collect();
             if matching.len() == 1 {
@@ -874,13 +878,13 @@ impl Model {
             return;
         }
         for (&key, history) in &mut self.histories {
-            if key.0 != Protocol::Tcp || key.1.process.is_none() || present.contains(&key) {
+            if key.0 != Protocol::Tcp || present.contains(&key) {
                 continue;
             }
             for record in history
                 .records
                 .iter_mut()
-                .filter(|record| !matches!(record.state, State::EndedTcp))
+                .filter(|record| matches!(record.state, State::Tcp(_)))
             {
                 if record.birth.upper() < table.capture.begin
                     && record.evidence < table.capture.begin
@@ -947,9 +951,12 @@ impl Model {
                 } else {
                     std::mem::take(&mut record.pending)
                 };
-                let rates = ((complete || bytes.active()) && !record.uncertain && !record.gap)
-                    .then(|| bytes.rates(elapsed))
-                    .flatten();
+                let measured =
+                    tuple.process.is_some() || matches!(record.state, State::ObservedTraffic(_));
+                let rates =
+                    (measured && (complete || bytes.active()) && !record.uncertain && !record.gap)
+                        .then(|| bytes.rates(elapsed))
+                        .flatten();
                 if rates.is_some_and(|rates| rates.received > 0.0 || rates.sent > 0.0) {
                     counts.transferring += 1;
                 }

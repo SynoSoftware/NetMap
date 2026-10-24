@@ -206,3 +206,62 @@ screen saver selection or desktop change was used. These hidden native checks
 establish control/worker behavior, not physical scanout, cross-monitor DPI or
 fresh elevated capture acceptance. Viewer and collector must both use pipe v4;
 the existing versioned pipe naming separates them from older builds.
+
+## Review fixes checkpoint (2026-10-24)
+
+The review against origin/main at
+`7d2e734da68e6506fb5a14ac753a5915275ace90` included committed, staged,
+unstaged and untracked changes. One read-only reviewer completed all six passes;
+the same reviewer checked the fixes and affected contracts. No actionable
+findings remain in that scope.
+
+Settled findings:
+
+- PID 0 TCP table observations now remain explicit ownerless facts. They do not
+  invent a process identity, fabricate zero rates or make an otherwise complete
+  identity census incomplete. Endpoint-only measured traffic with the same
+  endpoints retains its separate bytes and retirement. Pipe v5 accepts those
+  current/ended TCP rows while still rejecting ownerless UDP observations.
+- The product resource harness reads the complete accessible status through
+  bounded MSAA `accHelp`, rather than relying on the compact status-bar part text.
+- Process search temporarily expands matching ancestry and restores previous
+  collapsed branches when cleared. Escape routes from the exploration controls,
+  retaining native first-Escape handling for an open grouping dropdown. Hiding
+  and revealing repair focus only when its current control disappears.
+- Traffic filtering accepts positive measured bytes with unavailable rates.
+  Keyboard process menus anchor to the selected native row rather than the
+  physical pointer.
+
+Verification:
+
+- The ordinary all-target Debug run passes 142 tests, with 28 native/external
+  checks remaining opt-in. After the transport correction, all three focused
+  wire tests pass; unchanged ordinary tests were not repeated. Formatting,
+  Release all-target Clippy with the existing dead-code exception, and
+  `git diff --check` pass.
+- Final Debug artifact SHA-256:
+  `8A8DA940DEC26AF4001A15AE29779454DBC4580E10B7475847AB09E503B8C129`.
+  The extended hidden process-pane journey passes in 1.16 s, including actual
+  native Left-key collapse, search expansion/restoration, keyboard menu anchor
+  and Escape eligibility. Output is retained in
+  `V:/temp/netmap-review-fix-native.stdout.txt` and `.stderr.txt`.
+- The resource harness parses and its native C# compiles. Its focused offscreen
+  idle/resume journey passes on the previously frozen `38EEE37D` package: full
+  restricted/manual-origin/location readiness, four samples, restored status,
+  and normal owned-process exit. Evidence is in
+  `V:/temp/netmap-review-fix-status-20261024/result.json`. This validates the
+  script fix without rerunning unrelated product acceptance.
+
+These checks use no UAC, physical input or desktop changes. Hidden native
+readback does not establish physical keyboard, scanout or mixed-DPI behavior.
+
+Final package: `artifacts/packages/20261024-230817-764-2cf6309d/`.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| EXE/SCR (1,859,072 bytes) | `FA7D510069921CD355BCBC3E28CA6CDE580D109F856A460E91C25F38E856CD43` |
+| ZIP | `CB1EF00BADE37B7D9402EA1B0DF35B827EF6BFADB4D47B2E28C33A87D646FBAB` |
+| Compiled setup | `334265D7461FB8E96A33F7A752CBB1585D270678FBE2EE248D2D26668C1CB0DC` |
+
+The installer was compiled, not installed. Viewer and collector must both use
+pipe v5; versioned pipe naming separates this build from older brokers.

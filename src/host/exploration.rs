@@ -49,6 +49,35 @@ impl Drop for Popup {
 }
 
 impl Host {
+    pub(super) fn can_escape_exploration(&self, focus: HWND) -> bool {
+        let in_pane = self
+            .processes
+            .get()
+            .is_some_and(|pane| pane.contains_focus(focus) || focus == pane.reveal_window());
+        let in_header = self.exploration_header.get().is_some_and(|header| {
+            // Let the native combo consume Escape to close its dropdown first.
+            if focus == header.group {
+                // SAFETY: Numeric query of this UI-thread-owned native combo.
+                return unsafe { SendMessageW(header.group, CB_GETDROPPEDSTATE, None, None) }.0
+                    == 0;
+            }
+            [
+                header.clear,
+                header.back,
+                header.search,
+                header.filter_button,
+                header.clear_query,
+            ]
+            .contains(&focus)
+        });
+        in_pane
+            || in_header
+            || self
+                .exploration
+                .get()
+                .is_some_and(|table| table.window() == focus)
+    }
+
     pub(super) fn create_exploration_header(
         &self,
         instance: HINSTANCE,
@@ -990,11 +1019,15 @@ impl Host {
 
     fn toggle_process_pane(&self) {
         self.cancel_split();
-        let move_focus = self.process_pane.get()
-            && self
-                .processes
-                .get()
-                .is_some_and(|pane| pane.contains_focus());
+        // SAFETY: Read-only query of this UI thread's current focus.
+        let focus = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetFocus() };
+        let move_focus = self.processes.get().is_some_and(|pane| {
+            if self.process_pane.get() {
+                pane.contains_focus(focus)
+            } else {
+                focus == pane.reveal_window()
+            }
+        });
         self.process_pane.set(!self.process_pane.get());
         if let Err(error) = self.layout(false) {
             self.fail(error);

@@ -17,7 +17,7 @@ pub(super) const MAX_FRAME: usize = 16 * 1024 * 1024;
 const MAX_OBSERVATIONS: usize = 100_000;
 const MAX_LIMITATION: usize = 16 * 1024;
 const MAGIC: &[u8; 8] = b"NMAPPIPE";
-pub(super) const VERSION: u32 = 4;
+pub(super) const VERSION: u32 = 5;
 const TCP_STATES: [TcpState; 11] = [
     TcpState::Closed,
     TcpState::SynSent,
@@ -50,6 +50,14 @@ pub(super) struct Decoded {
 }
 
 struct Writer(Vec<u8>);
+
+fn valid_owner(life: Life, process: Option<ProcessId>) -> bool {
+    match life {
+        Life::Tcp(_) | Life::EndedTcp => true,
+        Life::Udp { .. } | Life::ExpiredUdp { .. } => process.is_some(),
+        Life::ObservedTraffic { .. } => process.is_none(),
+    }
+}
 
 fn valid_processes(observed: &HashSet<ProcessId>, metadata: &HashMap<ProcessId, Process>) -> bool {
     if observed
@@ -185,6 +193,9 @@ pub(super) fn encode(
     out.0.extend(limitation.as_bytes());
     out.u32(snapshot.observations.len() as u32);
     for row in snapshot.observations.iter() {
+        if !valid_owner(row.life, row.tuple.process) {
+            return Err(invalid());
+        }
         out.u64(row.id.0);
         out.byte(u8::from(row.tuple.process.is_some()));
         if let Some(process) = row.tuple.process {
@@ -452,7 +463,7 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Decoded> {
         let introduced = input.duration()?;
         if introduced > interval.end
             || matches!(life, Life::Udp { last_seen } | Life::ExpiredUdp { last_seen } | Life::ObservedTraffic { last_seen, .. } if last_seen > interval.end)
-            || matches!(life, Life::ObservedTraffic { .. }) != process.is_none()
+            || !valid_owner(life, process)
         {
             return Err(invalid());
         }
@@ -783,7 +794,7 @@ mod tests {
                 last_seen: Duration::ZERO,
             },
         ]);
-        let rows: Vec<_> = lives
+        let mut rows: Vec<_> = lives
             .enumerate()
             .map(|(index, life)| Observation {
                 id: ObservationId(index as u64 + 1),
@@ -806,11 +817,19 @@ mod tests {
                 }),
             })
             .collect();
+        for life in [Life::Tcp(TcpState::TimeWait), Life::EndedTcp] {
+            let mut row = rows[0].clone();
+            row.id = ObservationId(rows.len() as u64 + 1);
+            row.tuple.process = None;
+            row.life = life;
+            row.rates = None;
+            rows.push(row);
+        }
         let publication = Publication {
             snapshot: Arc::new(Snapshot {
                 counts: Counts {
-                    tcp: TCP_STATES.len(),
-                    ended_tcp: 1,
+                    tcp: TCP_STATES.len() + 1,
+                    ended_tcp: 2,
                     udp: 1,
                     inactive_udp: 1,
                     transferring: 0,
@@ -844,6 +863,14 @@ mod tests {
             publication.snapshot.total_bytes
         );
         assert!(decoded.limitation.is_none());
+        let mut malformed = publication.clone();
+        let snapshot = Arc::make_mut(&mut malformed.snapshot);
+        let mut rows = snapshot.observations.to_vec();
+        rows.last_mut().unwrap().life = Life::Udp {
+            last_seen: Duration::ZERO,
+        };
+        snapshot.observations = rows.into();
+        assert!(encode(&malformed, GUID::from_u128(1), 1, 0, 1).is_err());
     }
 
     #[test]
