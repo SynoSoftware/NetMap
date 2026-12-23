@@ -1239,8 +1239,11 @@ observation remains represented in the summary, without a fabricated map point.
 
 Measured bytes earn finite directional dots on the existing guide: send moves
 toward the destination, receive toward the origin. Bidirectional traffic shows
-both directions. Heavier measured traffic has thicker guides and more dots,
-within one shared presentation budget. Dots represent byte batches, not packets.
+both directions. Heavier measured traffic has thicker guides and more dots.
+Dots represent byte batches, not packets. Every dot on the map stands for the
+same number of bytes. That size follows the total traffic: it rises at once and
+falls after ten quieter seconds, so the map stays readable at 10 KiB/s and at
+100 MiB/s. The map shows at most one dot for every 10,000 square DIPs.
 Zero measured bytes earn no dots, and an unchanged sample cannot repeat them.
 Partial collection may still show the bytes actually observed without claiming
 complete rates or attribution. Sub-dot remainders accumulate; expired samples
@@ -1529,13 +1532,20 @@ restore the view from before that change.
 - Preserve 25-DIP region merging at fitted-map scale, population-based placement,
   D'Hondt reach and population-weighted traffic allocation. Zoom and pan must
   not redistribute observations. Keep country-only placement visibly estimated.
+- Show places closer than 4 DIPs as one destination with one light and one arc,
+  because their arcs cannot be told apart. It lands at the place with the most
+  connections and stays there while that place shows. Its name counts the other
+  places, its rates add up, and choosing it chooses all of them. Zooming in
+  separates them once the view has rested for 250 ms.
+- Draw arcs for the 200 destinations with the most traffic. The others keep
+  their lights.
 - Port the distribution cases for 90/10 and 50/20/10 populations. The bundled
   places were pruned around TinyTorrent2's 200-connection default; verify larger
   PC connection counts conserve every observation and total rate rather than
   assuming the asset contains an unlimited placement distribution.
 - Wheel zoom stays pointer-anchored, including fractional deltas, at 1.25 times
   per notch; double-click zooms one step. Preserve the 1x to 128x range.
-- Left-drag pans after the existing 4-DIP threshold, with pointer capture and
+- Left-drag pans after the Windows drag distance, with pointer capture and
   the pan cursor only while dragging. Escape/capture loss restores the prior
   view when cancelling. A drag does not inspect a location.
 - Preserve endless horizontal pan, vertical constraints, geographic centre on
@@ -1544,8 +1554,10 @@ restore the view from before that change.
 - Preserve Plus/Minus with or without Ctrl, main-keyboard/numpad handling,
   Ctrl+Arrow pan by one eighth of the view, Ctrl+0 Fit,
   arrow-key inspection/reveal, Escape clearing and native context-menu keys.
-- Preserve marker-first hit testing (12-DIP radius), route inspection, selected
-  route/marker highlights, descriptions and accessible keyboard help. Countries
+- Preserve marker-first hit testing: the nearest light within 12 DIPs, then the
+  nearest arc within 4 DIPs. Preserve selected route/marker highlights,
+  descriptions and accessible keyboard help. Pointing enlarges a light and
+  leaves its arc unchanged. Zooming or panning ends the pointing. Countries
   themselves do not acquire new hover or selection states.
 - Keep the compact zoom label and Fit button at bottom centre, shown when the
   view is not fitted, with correct focus restoration. Keep native Zoom in,
@@ -1557,8 +1569,11 @@ restore the view from before that change.
 - Match the existing land, boundary, download, upload and neutral palette roles,
   subdued country activity shading, route brightness profile and marker sizes.
   Start from the current TinyTorrent2 palette rather than inventing a new theme.
-- Keep the source's location-marker style, per-kind offsets, origin marker,
-  selection rings and sharp selected route cores. Keep explanatory counts and
+- Show each destination as one small light in the text color, with a soft halo,
+  and the origin as a plain dot. A pointed or selected light is half again as
+  large. A place chosen on the map draws its arcs in the text color. A selected
+  table row keeps its arcs in color and fades every other arc, light and dot to
+  gray at 25% opacity, except in High Contrast. Keep explanatory counts and
   precision in descriptions rather than relying on colour alone; apply the
   [establishment visibility](#connection-visibility-and-traffic) to connection marks.
 - Keep the fixed logarithmic rate scale, normalized to 5 MiB/s, and the existing
@@ -1568,7 +1583,11 @@ restore the view from before that change.
   `0.5 * 0.35 * strength^2`, one shared 1.5-DIP Gaussian blur and sharp arc cores.
 - Composite arcs and glow together, apply the existing adaptive origin mask over
   40 DIPs and cap that layer at 80% opacity. Preserve the source arc-count formula
-  and its eight-to-twenty-arc transition. Keep markers outside that layer.
+  and its eight-to-twenty-arc transition. Keep lights under that layer and moving
+  dots above it. A dot has a round head and an 8-DIP tail, and it fades near both
+  ends of its arc.
+- Show the whole land in the first picture of the map. Later detail replaces the
+  old one in place, and only when the view rests.
 - Keep widths, marker radii, hit targets and fades in screen-space DIPs under
   nonuniform scale and DPI changes. Preserve the source's selected 2-DIP routes.
 - Preserve Light/Dark behavior, High Contrast solid lines without glow/dimming,
@@ -1586,11 +1605,8 @@ Torrent selection, seed/leecher identities, Library navigation and torrent
 commands are not PC connection concepts. Translate labels and observation roles
 at their owner; do not copy those product semantics into the map or import the
 whole torrent application to retain its map architecture.
-For PC observations, the corresponding marker kinds are receive-dominant,
-send-dominant and unknown, based on measured traffic where available. A
-bidirectional connection remains one observation with both rates; it is not
-counted twice to create separate colours. This is a domain adaptation, not a
-second marker implementation.
+A bidirectional connection remains one observation with both rates. Its arc
+takes the color of the larger one.
 
 All [optimization parity requirements](../agents/porting.md#optimization-parity-checklist)
 are mandatory in stage 1 alongside these visible behaviors.

@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     app::native_checks as facts,
     connections::{Life, ObservationId, ProcessId},
-    map::model::{Model, Place},
+    map::model::{Model, Places},
 };
 use std::time::{Duration, Instant};
 use windows::{
@@ -228,11 +228,11 @@ fn select(host: &Host, index: usize, id: u64) -> Result<()> {
         "Native selection did not resolve to its exact observation",
     )?;
     require(
-        host.app.selected_place()
+        host.app.selected_places()
             == host
                 .app
                 .exploration_rows()
-                .and_then(|rows| rows.place(ObservationId(id))),
+                .and_then(|rows| rows.places(ObservationId(id))),
         "Row-to-map selection disagrees with the accepted row location",
     )
 }
@@ -326,7 +326,7 @@ fn destination(
         .destinations
         .iter()
         .find(|destination| {
-            let group = &model.groups[destination.group];
+            let group = &model.groups[destination.landing.group];
             group.place.cities == cities && group.estimated == estimated
         })
         .ok_or_else(|| Error::new(E_FAIL, "Authoritative fixture destination missing"))
@@ -338,11 +338,10 @@ fn settle(host: &Host, model: &Model) -> Result<()> {
         pump(host)?;
         prepare_map(host)?;
         let view = host.app.map.viewport();
-        if model
-            .destinations
-            .iter()
-            .all(|destination| host.app.map.hit(view.screen(destination.point)).is_some())
-        {
+        if model.destinations.iter().all(|destination| {
+            let light = view.screen(destination.landing.point);
+            host.app.map.hit(light).is_some()
+        }) {
             return Ok(());
         }
         require(
@@ -369,7 +368,7 @@ fn guide_point(
             for x in (12..view.size.X.max(12.0) as usize).step_by(6) {
                 let point = Vector2::new(x as f32, y as f32);
                 if model.destinations.iter().any(|destination| {
-                    (view.screen(destination.point) - point).length_squared() < 400.0
+                    (view.screen(destination.landing.point) - point).length_squared() < 400.0
                 }) {
                     continue;
                 }
@@ -383,8 +382,9 @@ fn guide_point(
                     Vector2::new(1.0, 1.0),
                 ]
                 .iter()
-                .all(|offset| host.app.map.hit(point + *offset).as_ref() == Some(&target.key))
-                {
+                .all(|offset| {
+                    host.app.map.hit(point + *offset).as_ref() == Some(&target.landing.key)
+                }) {
                     return Ok(point);
                 }
             }
@@ -393,10 +393,10 @@ fn guide_point(
     }
 }
 
-fn expect_filter(host: &Host, place: &Place, programs: &[(u32, usize)]) -> Result<()> {
+fn expect_filter(host: &Host, places: &Places, programs: &[(u32, usize)]) -> Result<()> {
     require(
-        host.app.exploration_filter().as_ref() == Some(place)
-            && host.app.selected_place().as_ref() == Some(place),
+        host.app.exploration_filter().as_ref() == Some(places)
+            && host.app.selected_places().as_ref() == Some(places),
         "Map click did not commit the authoritative place/filter",
     )?;
     expect_programs(host, programs)
@@ -410,8 +410,8 @@ fn journey(host: &Host) -> Result<()> {
     expect_rows(host, &[10, 11, 12, 13, 14])?;
     settle(host, &model)?;
     let country = destination(&model, false, true)?;
-    let place = model.groups[country.group].place.clone();
-    let members: Vec<_> = model.groups[country.group]
+    let place = model.places(country);
+    let members: Vec<_> = model.groups[country.landing.group]
         .observations
         .iter()
         .map(|id| id.0)
@@ -420,7 +420,7 @@ fn journey(host: &Host) -> Result<()> {
         members == [10, 11, 12],
         "Country fixture membership changed",
     )?;
-    click(host, host.app.map.viewport().screen(country.point))?;
+    click(host, host.app.map.viewport().screen(country.landing.point))?;
     expect_filter(host, &place, &[(101, 2), (202, 1)])?;
     select_index(host, 0)?;
     require(
@@ -428,7 +428,7 @@ fn journey(host: &Host) -> Result<()> {
         "Program selection borrowed a socket identity",
     )?;
     require(
-        table(host)?.selected_place().as_ref() == Some(&place),
+        table(host)?.selected_places().as_ref() == Some(&place),
         "Program selection lost its authoritative place",
     )?;
     show_connections(host, 101)?;
@@ -475,18 +475,21 @@ fn journey(host: &Host) -> Result<()> {
         "Ready scene moved pending row selection",
     )?;
     require(
-        host.app.selected_place()
+        host.app.selected_places()
             == host
                 .app
                 .exploration_rows()
-                .and_then(|rows| rows.place(ObservationId(10))),
+                .and_then(|rows| rows.places(ObservationId(10))),
         "Ready detail change did not reconcile selected row's place",
     )?;
     command(host, ids::IDM_ALL_CONNECTIONS)?;
     settle(host, &model)?;
     let coordinate = destination(&model, true, false)?;
-    let coordinate_place = model.groups[coordinate.group].place.clone();
-    click(host, host.app.map.viewport().screen(coordinate.point))?;
+    let coordinate_place = model.places(coordinate);
+    click(
+        host,
+        host.app.map.viewport().screen(coordinate.landing.point),
+    )?;
     expect_filter(host, &coordinate_place, &[(202, 1)])?;
     show_connections(host, 202)?;
     select(host, 0, 12)?;
@@ -526,7 +529,7 @@ fn journey(host: &Host) -> Result<()> {
         "Retired ended A selected same-tuple successor B",
     )?;
     require(
-        host.app.selected_place().is_some(),
+        host.app.selected_places().is_some(),
         "Retiring one row discarded a place still represented by B",
     )?;
     expect_rows(host, &[11, 12, 13, 14])?;
@@ -551,7 +554,7 @@ fn journey(host: &Host) -> Result<()> {
     pump(host)?;
     require(
         table(host)?.selected().is_none()
-            && host.app.selected_place().is_none()
+            && host.app.selected_places().is_none()
             && host.app.exploration_filter().is_none(),
         "Source reset inherited a reused observation ID's selection",
     )?;

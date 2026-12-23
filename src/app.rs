@@ -21,7 +21,7 @@ use crate::{
         dataset::{Error as DatasetError, Phase},
     },
     host,
-    map::{Inspection, Map, Update},
+    map::{Inspection, Map, Selection, Update, model::Places},
 };
 
 mod desktop;
@@ -47,7 +47,7 @@ pub struct Application {
     exploration_rows: RefCell<Option<Arc<exploration::Rows>>>,
     desktop_discovery: RefCell<desktop::Discovery>,
     desktop_result: RefCell<Option<DesktopResult>>,
-    exploration_filter: RefCell<Option<crate::map::model::Place>>,
+    exploration_filter: RefCell<Option<Places>>,
     exploration_requested: Cell<bool>,
     exploration_query: RefCell<exploration::Query>,
     query_generation: Cell<u64>,
@@ -89,6 +89,7 @@ struct SceneKey {
     cities: bool,
     meridian: f32,
     scale: f32,
+    shown: windows_numerics::Vector2,
     query: u64,
 }
 
@@ -642,6 +643,8 @@ impl Application {
         else {
             return;
         };
+        self.map.settle();
+        let shown = self.map.shown();
         let viewport = self.map.viewport();
         let cities = self.settings.borrow().committed.detail == settings::Detail::Cities;
         let key = SceneKey {
@@ -651,6 +654,7 @@ impl Application {
             cities,
             meridian: viewport.meridian,
             scale: viewport.scale,
+            shown,
             query: self.query_generation.get(),
         };
         if self.scene.get() == Some(key) {
@@ -667,9 +671,11 @@ impl Application {
                 processes,
                 excluded: Arc::from(self.settings.borrow().committed.excluded.as_slice()),
                 query: self.exploration_query(),
+                chosen: self.exploration_filter(),
                 cities,
                 meridian: viewport.meridian,
                 scale: viewport.scale,
+                shown,
                 version,
             },
             self.wake.get(),
@@ -738,6 +744,9 @@ impl Application {
     }
 
     pub fn paint_map(&self, width: u32, height: u32, dpi: u32) -> Result<crate::map::Frame> {
+        if self.map.settle() {
+            self.prepare_scene();
+        }
         let inspection = self.inspection.borrow().clone();
         self.map.paint(width, height, dpi, inspection)
     }
@@ -751,14 +760,14 @@ impl Application {
         if inspection
             .pointed
             .as_ref()
-            .is_some_and(|key| self.map.place(key).is_none())
+            .is_some_and(|key| self.map.places(key).is_none())
         {
             inspection.pointed = None;
         }
         if inspection
             .selected
             .as_ref()
-            .is_some_and(|place| !self.map.has_place(place))
+            .is_some_and(|selected| !self.map.has_any(selected.places()))
         {
             inspection.selected = None;
         }
@@ -772,10 +781,18 @@ impl Application {
 
     pub fn choose_map(&self, position: windows_numerics::Vector2) {
         let pointed = self.map.hit(position);
-        let selected = pointed.as_ref().and_then(|key| self.map.place(key));
-        self.exploration_filter.replace(selected.clone());
-        self.exploration_requested.set(selected.is_some());
-        self.set_inspection(Inspection { pointed, selected });
+        let chosen = pointed.as_ref().and_then(|key| self.map.places(key));
+        self.exploration_filter.replace(chosen.clone());
+        self.exploration_requested.set(chosen.is_some());
+        self.set_inspection(Inspection {
+            pointed,
+            selected: chosen.map(Selection::Map),
+        });
+        if self.exploration_filter.borrow().is_some() {
+            // A scene still in preparation does not keep these places' rows.
+            self.query_generation.set(self.query_generation.get() + 1);
+            self.prepare_scene();
+        }
         self.refresh_presentation(false);
     }
 
@@ -831,26 +848,33 @@ impl Application {
         changed
     }
 
-    pub fn selected_place(&self) -> Option<crate::map::model::Place> {
-        self.inspection.borrow().selected.clone()
+    pub fn selected_places(&self) -> Option<Places> {
+        let inspection = self.inspection.borrow();
+        Some(inspection.selected.as_ref()?.places().clone())
     }
 
-    pub fn reconcile_row_place(&self, selected: Option<crate::map::model::Place>) {
-        if self.selected_place() != selected {
-            let mut inspection = self.inspection.borrow().clone();
-            inspection.selected = selected;
-            self.set_inspection(inspection);
+    /// Follows the selected row to its current places. A choice made on the map
+    /// stands while it holds them.
+    pub fn reconcile_row(&self, places: Option<Places>) {
+        let mut inspection = self.inspection.borrow().clone();
+        if let Some(Selection::Map(chosen)) = &inspection.selected
+            && let Some(places) = &places
+            && places.iter().all(|place| chosen.contains(place))
+        {
+            return;
         }
+        inspection.selected = places.map(Selection::Row);
+        self.set_inspection(inspection);
     }
 
-    pub fn select_place(&self, selected: Option<crate::map::model::Place>) {
+    pub fn select_row(&self, places: Option<Places>) {
         self.set_inspection(Inspection {
             pointed: None,
-            selected,
+            selected: places.map(Selection::Row),
         });
     }
 
-    pub fn exploration_filter(&self) -> Option<crate::map::model::Place> {
+    pub fn exploration_filter(&self) -> Option<Places> {
         self.exploration_filter.borrow().clone()
     }
 
@@ -866,7 +890,7 @@ impl Application {
         self.exploration_filter
             .borrow()
             .as_ref()
-            .and_then(|place| self.map.place_name(place))
+            .and_then(|places| self.map.places_name(places))
     }
 
     pub(crate) fn inspect_process(&self, id: crate::connections::ObservationId) {
@@ -920,23 +944,23 @@ impl Application {
         &self,
         position: Option<windows_numerics::Vector2>,
     ) -> Vec<(String, Box<str>)> {
-        let place = position
+        let places = position
             .and_then(|position| self.map.hit(position))
-            .and_then(|key| self.map.place(&key))
+            .and_then(|key| self.map.places(&key))
             .or_else(|| {
                 if position.is_none() {
-                    self.selected_place()
+                    self.selected_places()
                 } else {
                     None
                 }
             });
-        let Some(place) = place else {
+        let Some(places) = places else {
             return Vec::new();
         };
         self.exploration_rows
             .borrow()
             .as_ref()
-            .map_or_else(Vec::new, |rows| rows.software(&place))
+            .map_or_else(Vec::new, |rows| rows.software(&places))
     }
 
     pub fn discover_desktop(&self) {
@@ -984,7 +1008,7 @@ impl Application {
             };
         };
         self.set_inspection(Inspection {
-            selected: self.map.place(&next),
+            selected: self.map.places(&next).map(Selection::Map),
             pointed: Some(next.clone()),
         });
         self.map.reveal(&next)
@@ -1364,11 +1388,11 @@ mod tests {
             0.0,
             1.0,
         );
-        let selected = model.groups[0].place.clone();
+        let selected = model.places(&model.destinations[0]);
         for longitude in [20.0, -40.0] {
             *app.inspection.borrow_mut() = Inspection {
-                pointed: Some(model.destinations[0].key.clone()),
-                selected: Some(selected.clone()),
+                pointed: Some(model.destinations[0].landing.key.clone()),
+                selected: Some(Selection::Map(selected.clone())),
             };
             app.origin.borrow_mut().configure(
                 settings::Origin::Manual(Point {
@@ -1379,7 +1403,7 @@ mod tests {
             );
             assert!(app.reconcile_origin(Instant::now()));
             assert!(app.inspection.borrow().pointed.is_none());
-            assert_eq!(app.inspection.borrow().selected.as_ref(), Some(&selected));
+            assert_eq!(app.selected_places().as_ref(), Some(&selected));
         }
         app.cancel_work();
     }

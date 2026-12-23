@@ -13,6 +13,7 @@ use windows::Win32::{
         TTM_SETMAXTIPWIDTH, TTN_GETDISPINFOW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
         WM_MOUSELEAVE,
     },
+    UI::HiDpi::GetSystemMetricsForDpi,
     UI::Input::KeyboardAndMouse::*,
 };
 use windows_numerics::Vector2;
@@ -713,7 +714,17 @@ impl Host {
                 if self.map_window.get() != window {
                     return Some(LRESULT(0));
                 }
-                Some(Input::Press(self.map_point(window, lparam, false)))
+                // SAFETY: Reads the user's drag distance in DIPs.
+                let drag = unsafe {
+                    Vector2::new(
+                        GetSystemMetricsForDpi(SM_CXDRAG, 96) as f32,
+                        GetSystemMetricsForDpi(SM_CYDRAG, 96) as f32,
+                    )
+                };
+                Some(Input::Press {
+                    position: self.map_point(window, lparam, false),
+                    drag,
+                })
             }
             WM_MOUSEMOVE => Some(Input::Move {
                 position: self.map_point(window, lparam, false),
@@ -767,14 +778,14 @@ impl Host {
             _ => None,
         };
         input.map(|input| {
-            let zoom = self.app.map.viewport().zoom;
+            let before = self.app.map.viewport();
             let mut update = self.app.map.input(input);
             let view = self.app.map.viewport();
             let point = self.map_point(window, lparam, false);
             let reveal = message == WM_MOUSEMOVE
                 && point.Y >= view.size.Y - 64.0
                 && (point.X - view.size.X / 2.0).abs() <= 140.0;
-            if zoom != view.zoom || reveal {
+            if before.zoom != view.zoom || reveal {
                 self.show_navigation();
                 update.changed = true;
             }
@@ -792,7 +803,8 @@ impl Host {
                     .hover_map(Some(self.map_point(window, lparam, false)));
             } else if message == WM_LBUTTONUP && was_pressed && !was_panning {
                 self.app.choose_map(self.map_point(window, lparam, false));
-            } else if self.app.map.panning() {
+            } else if view != before {
+                // The place under the pointer has moved away.
                 self.app.hover_map(None);
             }
             self.apply_map_update(update);

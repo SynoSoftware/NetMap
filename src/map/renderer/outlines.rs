@@ -1,4 +1,4 @@
-// Ported from TinyTorrent2 MapRenderer.cs at 95be5335eff5261d4f94b2e77a4bc0db0dcbf151.
+// Ported from TinyTorrent2 MapRenderer.cs at a04fa9c4ffb40922b1932cc07ad4e02eb43ff3ef.
 // This Source Code Form is subject to the Mozilla Public License, v. 2.0.
 // If a copy was not distributed with this file, obtain one at https://mozilla.org/MPL/2.0/.
 
@@ -8,12 +8,12 @@ use std::{
     collections::HashMap,
     rc::{Rc, Weak},
     sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use windows::{
     Win32::Graphics::Direct2D::{
-        Common::{D2D_RECT_F, D2D1_COLOR_F},
-        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, ID2D1GeometryRealization, ID2D1PathGeometry1,
+        Common::D2D1_COLOR_F, D2D1_PRIMITIVE_BLEND_ADD, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
+        ID2D1GeometryRealization, ID2D1PathGeometry1,
     },
     core::Result,
 };
@@ -22,14 +22,18 @@ use windows_numerics::{Matrix3x2, Vector2};
 use super::{
     Budget,
     device::{Device, Stroke},
-    strength,
+    extent::Extent,
 };
 use crate::{
     geography::{Country, World},
-    map::{Prepared, model::Model, viewport::Viewport},
+    map::viewport::Viewport,
 };
 
-fn blend(from: D2D1_COLOR_F, to: D2D1_COLOR_F, amount: f32) -> D2D1_COLOR_F {
+// A border's opacity follows its width error, so it looks right further from
+// its scale than an arc does.
+const TOLERANCE: f32 = 0.1;
+
+pub(super) fn blend(from: D2D1_COLOR_F, to: D2D1_COLOR_F, amount: f32) -> D2D1_COLOR_F {
     let mix = |from: f32, to: f32| ((from + (to - from) * amount) * 255.0).floor() / 255.0;
     D2D1_COLOR_F {
         r: mix(from.r, to.r),
@@ -40,7 +44,7 @@ fn blend(from: D2D1_COLOR_F, to: D2D1_COLOR_F, amount: f32) -> D2D1_COLOR_F {
 }
 
 pub struct Paths {
-    world: Arc<World>,
+    pub world: Arc<World>,
     meridian: f32,
     // Target caches own shapes; the index cannot retain unused detail levels.
     land: Vec<HashMap<u32, Weak<Shape>>>,
@@ -80,9 +84,8 @@ pub struct Outlines {
     land: Vec<Option<Outline>>,
     window: Extent,
     window_detail: f32,
-    model: Arc<Model>,
-    starts: HashMap<Box<str>, f32>,
-    started: Instant,
+    /// The drawn border pieces that were made for another scale.
+    stale: Vec<(usize, usize)>,
 }
 
 impl Outlines {
@@ -120,294 +123,153 @@ impl Outlines {
             land: Vec::new(),
             window: Extent::empty(),
             window_detail: 0.0,
-            model: Arc::new(Model::default()),
-            starts: HashMap::new(),
-            started: Instant::now(),
+            stale: Vec::new(),
         }
     }
 
-    pub fn invalidate_strokes(&mut self) {
-        // Round joins were flattened for the previous physical pixel size.
-        // Geographic paths and line-only fills remain valid across DPI changes.
-        for outline in self.land.iter_mut().flatten() {
-            for piece in &mut outline.pieces {
-                piece.stroke = None;
-            }
-        }
-    }
-
-    pub fn draw(
+    /// Makes the shapes, fills and borders that the view shows. The first call
+    /// makes them all, so a map never appears with countries missing. Later
+    /// calls keep to the budget and leave the old ones in place until it allows
+    /// their replacement.
+    pub fn prepare(
         &mut self,
         device: &Device,
         paths: &mut Paths,
-        prepared: &Prepared,
+        view: &Viewport,
+        moving: bool,
         budget: &mut Budget,
-    ) -> Result<Option<Duration>> {
-        let view = &prepared.viewport;
-        if view.view_scale() <= 0.0 {
-            return Ok(None);
-        }
-        self.land.resize_with(paths.world.countries.len(), || None);
-        if !Arc::ptr_eq(&self.model, &prepared.model) {
-            let progress = self.progress(prepared.appearance.static_marks());
-            self.starts = prepared
-                .model
-                .countries
-                .keys()
-                .map(|code| {
-                    let current = &prepared.model.groups[prepared.model.countries[code]];
-                    let fallback = strength(
-                        current
-                            .rates
-                            .map_or(0.0, |rates| rates.received + rates.sent),
-                    );
-                    let target = self.model.countries.get(code).map_or(fallback, |&index| {
-                        let group = &self.model.groups[index];
-                        strength(group.rates.map_or(0.0, |rates| rates.received + rates.sent))
-                    });
-                    let start = self.starts.get(code).copied().unwrap_or(target);
-                    (code.clone(), start + (target - start) * progress)
-                })
-                .collect();
-            self.model = Arc::clone(&prepared.model);
-            self.started = Instant::now();
-        }
+    ) -> Result<()> {
         let detail = 2.0f32.powf((0.5 / view.view_scale()).log2().round_ties_even());
         let scale = view.axis_scale();
-        let low = view.to_map(Vector2::zero());
-        let high = view.to_map(view.size);
-        let west = low.X.max(view.center.X - 180.0);
-        let east = high.X.min(view.center.X + 180.0);
-        let visible = Extent {
-            low: Vector2::new(west, low.Y),
-            high: Vector2::new(east, high.Y),
-        }
-        .grown(Vector2::new(2.0, 2.0) / scale);
+        let visible = super::visible(view);
         self.move_window(visible, detail);
-
-        for index in 0..paths.world.countries.len() {
-            if paths.world.countries[index].rings.is_empty() || self.land[index].is_some() {
+        self.stale.clear();
+        let mut unlimited = Budget::new(Duration::MAX);
+        let budget = if self.land.is_empty() {
+            self.land = (0..paths.world.countries.len())
+                .map(|index| {
+                    let shown = !paths.world.countries[index].rings.is_empty();
+                    shown.then(|| Outline::new(paths.trace(index, detail)))
+                })
+                .collect();
+            &mut unlimited
+        } else {
+            budget
+        };
+        for (country, slot) in self.land.iter_mut().enumerate() {
+            let Some(outline) = slot.as_mut() else {
+                continue;
+            };
+            if !outline.shape.extent.appears(visible) {
                 continue;
             }
-            if !budget.allows() {
-                break;
+            if outline.shape.detail == detail {
+                outline.next = None;
+            } else if moving {
+                // A zoom passes each detail in a moment, so it is traced once,
+                // when the view rests.
+                budget.waits = true;
+            } else {
+                outline.refine(device, paths, country, detail, view, budget)?;
             }
-            self.land[index] = Some(Outline::new(paths.trace(index, detail)));
+            for turn in -1..=1 {
+                if outline.shape.extent.shows(visible, turn) {
+                    outline.fill(device, view, self.window, visible, turn, budget)?;
+                }
+            }
+            for (index, piece) in outline.pieces.iter_mut().enumerate() {
+                if !piece.shape.extent.appears(visible) {
+                    continue;
+                }
+                match &piece.stroke {
+                    None if budget.allows() => {
+                        piece.restroke(device, scale)?;
+                    }
+                    Some(stroke) if !stroke.current(scale, TOLERANCE) => {
+                        self.stale.push((country, index));
+                    }
+                    _ => {}
+                }
+            }
         }
-
-        // One longitude turn is visible. Copies continue countries across the cut.
-        // SAFETY: All drawing resources belong to this thread and BeginDraw is live.
-        unsafe {
-            device.context.SetTransform(&Matrix3x2::identity());
-            device.context.PushAxisAlignedClip(
-                &D2D_RECT_F {
-                    left: view.offset.X + (west - view.center.X) * scale.X,
-                    top: 0.0,
-                    right: view.offset.X + (east - view.center.X) * scale.X,
-                    bottom: view.size.Y,
-                },
-                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            );
-        }
-        let drawn = self.draw_land(device, paths, prepared, visible, detail, budget);
-        // SAFETY: Restore drawing state even if a resource rebuild failed.
-        unsafe {
-            device.context.SetTransform(&Matrix3x2::identity());
-            device.context.PopAxisAlignedClip();
-        }
-        drawn
+        Ok(())
     }
 
-    fn draw_land(
+    pub fn stale(&self) -> bool {
+        !self.stale.is_empty()
+    }
+
+    /// Replaces the stale borders within the budget, so the picture is drawn
+    /// again once for all of them.
+    pub fn restroke(
         &mut self,
         device: &Device,
-        paths: &mut Paths,
-        prepared: &Prepared,
-        visible: Extent,
-        detail: f32,
+        view: &Viewport,
         budget: &mut Budget,
-    ) -> Result<Option<Duration>> {
-        let view = &prepared.viewport;
-        let scale = view.axis_scale();
-        let colors = prepared.appearance.colors();
-        let static_marks = prepared.appearance.static_marks();
-        let progress = self.progress(static_marks);
-        let mut next = None;
-        for turn in -1..=1 {
-            let shift = 360.0 * turn as f32;
-            let transform = Matrix3x2::translation(shift, 0.0) * view.transform();
-            // SAFETY: The view transform is a finite map-to-DIP transform.
-            unsafe {
-                device.context.SetTransform(&transform);
-            }
-            for (index, slot) in self.land.iter_mut().enumerate() {
-                let Some(outline) = slot.as_mut() else {
-                    continue;
-                };
-                if !outline.shape.extent.moved(shift).overlaps(visible) {
-                    continue;
-                }
-                if outline.shape.detail != detail && budget.allows() {
-                    let mut traced = Outline::new(paths.trace(index, detail));
-                    traced.fill = outline.fill.take();
-                    // Warm only visible bounded pieces during the tracing allowance.
-                    for piece in &mut traced.pieces {
-                        if piece.shape.extent.overlaps(visible.moved(-shift)) {
-                            piece.line(device)?;
-                        }
-                    }
-                    *outline = traced;
-                }
-                if let Some(fill) =
-                    outline.filled(device, view, self.window, visible, turn, budget)?
-                {
-                    let mut color = colors.land;
-                    if !device.contrast
-                        && let Some(group) = self
-                            .model
-                            .countries
-                            .get(&paths.world.countries[index].code)
-                            .map(|&index| &self.model.groups[index])
-                        && group.estimated
-                        && let Some(highlight) = prepared.highlight
-                    {
-                        let opacity = highlight
-                            .opacity(group.introduced, prepared.now, static_marks)
-                            .max(if group.active > 0 { 1.0 } else { 0.0 });
-                        let target =
-                            strength(group.rates.map_or(0.0, |rates| rates.received + rates.sent));
-                        let start = self
-                            .starts
-                            .get(&group.place.code)
-                            .copied()
-                            .unwrap_or(target);
-                        let displayed = start + (target - start) * progress;
-                        let amount = (if group.active > 0 {
-                            0.1 + 0.35 * displayed
-                        } else {
-                            0.08
-                        }) * opacity;
-                        color = blend(colors.land, colors.download, amount);
-                        if opacity > 0.0 {
-                            if let Some(deadline) =
-                                highlight.deadline(group.introduced, prepared.now, static_marks)
-                            {
-                                let delay = deadline.saturating_sub(prepared.now);
-                                next = Some(next.map_or(delay, |old: Duration| old.min(delay)));
-                            }
-                            if !static_marks
-                                && ((progress < 1.0 && start != target)
-                                    || (prepared.now
-                                        >= group.introduced.saturating_add(highlight.bright)
-                                        && prepared.now
-                                            < group
-                                                .introduced
-                                                .saturating_add(highlight.duration())))
-                            {
-                                next = Some(Duration::from_millis(33));
-                            }
-                        }
-                    }
-                    // SAFETY: The cached realization and brush belong to this device.
-                    unsafe {
-                        device.land.SetColor(&color);
-                        device.context.DrawGeometryRealization(fill, &device.land);
-                    }
-                }
-            }
+    ) -> Result<()> {
+        while let Some(&(country, index)) = self.stale.last()
+            && budget.allows()
+        {
+            let outline = self.land[country].as_mut().unwrap();
+            outline.pieces[index].restroke(device, view.axis_scale())?;
+            self.stale.pop();
         }
-
-        let width = device.border_width();
-        let mut stale = Vec::new();
-        for turn in -1..=1 {
-            let shift = 360.0 * turn as f32;
-            let transform = Matrix3x2::translation(shift, 0.0) * view.transform();
-            let mut applied = None;
-            for (country, slot) in self.land.iter_mut().enumerate() {
-                let Some(outline) = slot.as_mut() else {
-                    continue;
-                };
-                if !outline.shape.extent.moved(shift).overlaps(visible) {
-                    continue;
-                }
-                for (index, piece) in outline.pieces.iter_mut().enumerate() {
-                    if !piece.shape.extent.moved(shift).overlaps(visible) {
-                        continue;
-                    }
-                    if piece.stroke.is_none() && budget.allows() {
-                        piece.restroke(device, scale, width)?;
-                    }
-                    if let Some(stroke) = &piece.stroke {
-                        if !stroke.current(scale, 0.1) {
-                            stale.push((country, index));
-                        }
-                        let widened = scale / stroke.scale;
-                        let compensated =
-                            Matrix3x2::scale(1.0 / stroke.scale.X, 1.0 / stroke.scale.Y)
-                                * transform;
-                        // A cached stroke at an older scale changes width; inverse
-                        // opacity keeps its ink stable until the budget replaces it.
-                        // SAFETY: The realization contains geometry widened at stroke.scale.
-                        unsafe {
-                            if applied != Some(stroke.scale) {
-                                device.context.SetTransform(&compensated);
-                                applied = Some(stroke.scale);
-                            }
-                            device.edge.SetOpacity(if device.contrast {
-                                1.0
-                            } else {
-                                (0.5 / width) * 2.0 / (widened.X + widened.Y)
-                            });
-                            device
-                                .context
-                                .DrawGeometryRealization(&stroke.geometry, &device.edge);
-                        }
-                    } else {
-                        let line = piece.line(device)?;
-                        // SAFETY: Fixed transform behavior keeps the fallback pen in DIPs.
-                        unsafe {
-                            if applied != Some(Vector2::new(1.0, 1.0)) {
-                                device.context.SetTransform(&transform);
-                                applied = Some(Vector2::new(1.0, 1.0));
-                            }
-                            device
-                                .edge
-                                .SetOpacity(if device.contrast { 1.0 } else { 0.5 / width });
-                            device.context.DrawGeometry(
-                                &line,
-                                &device.edge,
-                                width,
-                                &device.fixed_stroke,
-                            );
-                        }
-                    }
-                }
-            }
-        }
-        // Missing strokes consume the allowance before replacements for stale ones.
-        for (country, index) in stale {
-            let piece = &mut self.land[country].as_mut().unwrap().pieces[index];
-            if piece
-                .stroke
-                .as_ref()
-                .is_some_and(|stroke| stroke.current(scale, 0.1))
-            {
-                continue;
-            }
-            if !budget.allows() {
-                break;
-            }
-            piece.restroke(device, scale, width)?;
-            budget.pending = true;
-        }
-        Ok(next)
+        Ok(())
     }
 
-    fn progress(&self, static_marks: bool) -> f32 {
-        if static_marks {
-            1.0
-        } else {
-            (self.started.elapsed().as_secs_f32() / 1.6).min(1.0)
+    /// Draws the prepared land. `tints` holds the countries that differ from
+    /// the plain land color. A border whose stroke still waits for the budget
+    /// is left to a later picture, because Direct2D would widen it anew in
+    /// every one.
+    pub fn draw(
+        &self,
+        device: &Device,
+        world: &World,
+        view: &Viewport,
+        land: D2D1_COLOR_F,
+        tints: &HashMap<&str, D2D1_COLOR_F>,
+    ) {
+        let visible = super::visible(view);
+        let width = device.border_width();
+        // SAFETY: BeginDraw is live, and every resource belongs to this thread.
+        unsafe {
+            // Neighbors add up their smooth edges to full cover, so no seam
+            // shows between them.
+            device.context.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
+            for turn in -1..=1 {
+                device.context.SetTransform(&turned(view, turn));
+                for (outline, country) in self.land.iter().zip(&world.countries) {
+                    if let Some(outline) = outline
+                        && outline.shape.extent.shows(visible, turn)
+                        && let Some(fill) = &outline.fill
+                        && let Some(geometry) = &fill.geometry
+                    {
+                        let tint = tints.get(country.code.as_ref()).copied();
+                        device.land.SetColor(&tint.unwrap_or(land));
+                        device
+                            .context
+                            .DrawGeometryRealization(geometry, &device.land);
+                    }
+                }
+            }
+            device
+                .context
+                .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+        }
+        for turn in -1..=1 {
+            let transform = turned(view, turn);
+            for piece in self
+                .land
+                .iter()
+                .flatten()
+                .filter(|outline| outline.shape.extent.shows(visible, turn))
+                .flat_map(|outline| &outline.pieces)
+                .filter(|piece| piece.shape.extent.shows(visible, turn))
+            {
+                if let Some(stroke) = &piece.stroke {
+                    draw_border(device, view.axis_scale(), &transform, width, stroke);
+                }
+            }
         }
     }
 
@@ -428,10 +290,16 @@ impl Outlines {
     }
 }
 
+fn turned(view: &Viewport, turn: i32) -> Matrix3x2 {
+    Matrix3x2::translation(360.0 * turn as f32, 0.0) * view.transform()
+}
+
 struct Outline {
     shape: Rc<Shape>,
     pieces: Vec<Piece>,
     fill: Option<Fill>,
+    /// This country at another detail, until its borders in view have strokes.
+    next: Option<Box<Outline>>,
 }
 
 struct Shape {
@@ -505,10 +373,43 @@ impl Outline {
                 .collect(),
             shape,
             fill: None,
+            next: None,
         }
     }
 
-    fn filled(
+    /// Takes the country's outline at `detail` once the budget has allowed a
+    /// stroke for each of its borders in view. Until then the old one shows.
+    fn refine(
+        &mut self,
+        device: &Device,
+        paths: &mut Paths,
+        country: usize,
+        detail: f32,
+        view: &Viewport,
+        budget: &mut Budget,
+    ) -> Result<()> {
+        let visible = super::visible(view);
+        let started = self.next.take().filter(|next| next.shape.detail == detail);
+        let mut next = match started {
+            Some(next) => next,
+            None if budget.allows() => Box::new(Outline::new(paths.trace(country, detail))),
+            None => return Ok(()),
+        };
+        for piece in &mut next.pieces {
+            if piece.stroke.is_none() && piece.shape.extent.appears(visible) {
+                if !budget.allows() {
+                    self.next = Some(next);
+                    return Ok(());
+                }
+                piece.restroke(device, view.axis_scale())?;
+            }
+        }
+        next.fill = self.fill.take();
+        *self = *next;
+        Ok(())
+    }
+
+    fn fill(
         &mut self,
         device: &Device,
         view: &Viewport,
@@ -516,7 +417,7 @@ impl Outline {
         visible: Extent,
         turn: i32,
         budget: &mut Budget,
-    ) -> Result<Option<&ID2D1GeometryRealization>> {
+    ) -> Result<()> {
         let shift = 360.0 * turn as f32;
         let own_window = window.moved(-shift);
         let turns = (-1..=1)
@@ -570,7 +471,7 @@ impl Outline {
                 window: clip,
             });
         }
-        Ok(self.fill.as_ref().and_then(|fill| fill.geometry.as_ref()))
+        Ok(())
     }
 }
 
@@ -636,9 +537,37 @@ impl Piece {
         Ok(path.as_ref().unwrap().clone())
     }
 
-    fn restroke(&mut self, device: &Device, scale: Vector2, width: f32) -> Result<()> {
+    fn restroke(&mut self, device: &Device, scale: Vector2) -> Result<()> {
+        let width = device.border_width();
         self.stroke = Some(device.stroke(&self.line(device)?, scale, width)?);
         Ok(())
+    }
+}
+
+fn draw_border(
+    device: &Device,
+    scale: Vector2,
+    transform: &Matrix3x2,
+    width: f32,
+    stroke: &Stroke,
+) {
+    // A border carries half a DIP of ink whatever width it draws at.
+    let ink = 0.5 / width;
+    let widened = scale / stroke.scale;
+    // SAFETY: BeginDraw is live. The realization holds geometry widened at the
+    // stroke's scale.
+    unsafe {
+        device.context.SetTransform(
+            &(Matrix3x2::scale(1.0 / stroke.scale.X, 1.0 / stroke.scale.Y) * *transform),
+        );
+        device.edge.SetOpacity(if device.contrast {
+            1.0
+        } else {
+            ink * 2.0 / (widened.X + widened.Y)
+        });
+        device
+            .context
+            .DrawGeometryRealization(&stroke.geometry, &device.edge);
     }
 }
 
@@ -646,66 +575,6 @@ struct Fill {
     geometry: Option<ID2D1GeometryRealization>,
     detail: f32,
     window: Option<Extent>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Extent {
-    low: Vector2,
-    high: Vector2,
-}
-
-impl Extent {
-    fn empty() -> Self {
-        Self {
-            low: Vector2::new(f32::MAX, f32::MAX),
-            high: Vector2::new(f32::MIN, f32::MIN),
-        }
-    }
-    fn of(points: &[Vector2]) -> Self {
-        points.iter().fold(Self::empty(), |extent, point| {
-            extent.with(Self {
-                low: *point,
-                high: *point,
-            })
-        })
-    }
-    fn with(self, other: Self) -> Self {
-        Self {
-            low: Vector2::new(self.low.X.min(other.low.X), self.low.Y.min(other.low.Y)),
-            high: Vector2::new(self.high.X.max(other.high.X), self.high.Y.max(other.high.Y)),
-        }
-    }
-    fn moved(self, longitude: f32) -> Self {
-        let offset = Vector2::new(longitude, 0.0);
-        Self {
-            low: self.low + offset,
-            high: self.high + offset,
-        }
-    }
-    fn grown(self, margin: Vector2) -> Self {
-        Self {
-            low: self.low - margin,
-            high: self.high + margin,
-        }
-    }
-    fn within(self, other: Self) -> Self {
-        Self {
-            low: Vector2::new(self.low.X.max(other.low.X), self.low.Y.max(other.low.Y)),
-            high: Vector2::new(self.high.X.min(other.high.X), self.high.Y.min(other.high.Y)),
-        }
-    }
-    fn overlaps(self, other: Self) -> bool {
-        self.high.X >= other.low.X
-            && self.low.X <= other.high.X
-            && self.high.Y >= other.low.Y
-            && self.low.Y <= other.high.Y
-    }
-    fn contains(self, other: Self) -> bool {
-        other.low.X >= self.low.X
-            && other.high.X <= self.high.X
-            && other.low.Y >= self.low.Y
-            && other.high.Y <= self.high.Y
-    }
 }
 
 // Sutherland-Hodgman clips rings independently; alternate fill preserves holes.

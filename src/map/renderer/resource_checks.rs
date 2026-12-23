@@ -4,7 +4,8 @@
 use super::*;
 use crate::{
     connections::{
-        Bytes, Endpoint, Life, Observation, ObservationId, ProcessId, Rates, TcpState, Tuple,
+        Bytes, Endpoint, Highlight, Life, Observation, ObservationId, ProcessId, Rates, TcpState,
+        Tuple,
     },
     geography::{Point, World},
     geolocation::Location,
@@ -404,6 +405,7 @@ impl Expected {
             .destinations
             .iter()
             .find(|destination| {
+                let destination = &destination.landing;
                 model.groups[destination.group].place.code.as_ref() == self.code
                     && destination.rank == self.rank
                     && (destination.point.longitude - self.point.longitude).abs() < 0.00001
@@ -622,6 +624,7 @@ impl Scene {
             },
             speeds: Speeds::default(),
             navigation_bounds: None,
+            rest: None,
             revision: 0,
         };
         self.check(&prepared, width);
@@ -631,12 +634,9 @@ impl Scene {
     fn check(&self, prepared: &Prepared, width: u32) {
         let model = &prepared.model;
         assert_eq!(model.unlocated, 0);
-        assert!(
-            model
-                .destinations
-                .iter()
-                .all(|destination| model.groups[destination.group].place.cities == self.cities)
-        );
+        assert!(model.destinations.iter().all(|destination| {
+            model.groups[destination.landing.group].place.cities == self.cities
+        }));
         let countries = || model.groups.iter().filter(|group| !group.place.cities);
         assert_eq!(
             countries()
@@ -678,7 +678,7 @@ impl Scene {
             .iter()
             .filter(|expected| expected.width == width)
         {
-            let destination = expected.destination(model);
+            let destination = &expected.destination(model).landing;
             let group = &model.groups[destination.group];
             // Source and port share f32 projection/merging boundaries. These
             // tolerances admit rounding, not a different destination workload.
@@ -698,8 +698,9 @@ impl Scene {
             let share: f64 = model
                 .destinations
                 .iter()
-                .filter(|destination| destination.group == index)
-                .map(|destination| destination.share)
+                .flat_map(|destination| destination.members())
+                .filter(|member| member.group == index)
+                .map(|member| member.share)
                 .sum();
             assert!(
                 (share - 1.0).abs() < 0.000001,
@@ -1308,21 +1309,26 @@ fn visual_images(directory: &Path) {
         prepared.appearance.animations = fields[14].parse().unwrap();
         if let Some(expected) = scene.expected.iter().find(|expected| expected.marked) {
             let destination = expected.destination(&prepared.model);
-            prepared.inspection.selected =
-                Some(prepared.model.groups[destination.group].place.clone());
+            prepared.inspection.selected = Some(crate::map::Selection::Map(
+                prepared.model.places(destination),
+            ));
         }
         if let Some(expected) = scene.expected.iter().find(|expected| expected.pointed) {
-            prepared.inspection.pointed = Some(expected.destination(&prepared.model).key.clone());
+            prepared.inspection.pointed =
+                Some(expected.destination(&prepared.model).landing.key.clone());
         }
         for expected in &scene.expected {
             let destination = expected.destination(&prepared.model);
             assert_eq!(
-                prepared.inspection.selected.as_ref()
-                    == Some(&prepared.model.groups[destination.group].place),
+                prepared
+                    .inspection
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selected| prepared.model.holds(destination, selected.places())),
                 expected.marked
             );
             assert_eq!(
-                prepared.inspection.pointed.as_ref() == Some(&destination.key),
+                prepared.inspection.pointed.as_ref() == Some(&destination.landing.key),
                 expected.pointed
             );
         }

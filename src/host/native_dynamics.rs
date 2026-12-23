@@ -6,7 +6,10 @@ use crate::{
     connections::{Highlight, Life, Observation, ObservationId, Rates, Snapshot, TcpState},
     geography::Point,
     geolocation::Location,
-    map::{Command, Frame, Input, NativeRendering, Presentations, Update, model::Model},
+    map::{
+        Command, Frame, Input, NativeRendering, Presentations, Update,
+        model::{Model, Places},
+    },
 };
 use std::{
     collections::HashMap,
@@ -450,14 +453,14 @@ impl Evidence {
             frame.model, frame.revision, view.size.X, view.size.Y,
             dpi, view.zoom, view.ratio,
             geographic.longitude, geographic.latitude, view.meridian, origin.is_some(), host.app.map.panning(),
-            host.app.selected_place().is_some(), cache.guides.len(), cache.fills.len(), cache.strokes.len(),
+            host.app.selected_places().is_some(), cache.guides.len(), cache.fills.len(), cache.strokes.len(),
             pulses.iter().filter(|p| p.sending).count(), pulses.iter().filter(|p| !p.sending).count(),
             host.app.map.appearance().static_marks()).map_err(|e| failure(&e.to_string()))?;
         self.phases.flush().map_err(|e| failure(&e.to_string()))?;
         fs::write(
             self.directory.join(format!("{phase}-resources.txt")),
             format!(
-                "{cache:#?}\nPulses (actual FillEllipse submissions):\n{}",
+                "{cache:#?}\nPulses (actual sprite submissions):\n{}",
                 pulses
                     .iter()
                     .map(|pulse| format!(
@@ -719,7 +722,8 @@ fn navigation(host: &Host) -> Result<()> {
         .ok_or_else(|| failure("Dense Canada place missing"))?
         .place
         .clone();
-    host.app.select_place(Some(selected.clone()));
+    let selected = Places::from([selected]);
+    host.app.select_row(Some(selected.clone()));
     settle(host)?;
     let selected_cache = evidence.phase(host, &presents, "dense-selected", true)?;
     // SAFETY: Resize only the fixture's live main HWND on its creating thread.
@@ -736,7 +740,7 @@ fn navigation(host: &Host) -> Result<()> {
     }
     settle(host)?;
     require(
-        host.app.selected_place().as_ref() == Some(&selected),
+        host.app.selected_places().as_ref() == Some(&selected),
         "Actual Host resize lost selected place",
     )?;
     let resized = evidence.phase(host, &presents, "dense-selected-resize", true)?;
@@ -799,8 +803,8 @@ fn temporal(host: &Host) -> Result<()> {
         "Default bright boundary did not wake actual presentation",
     )?;
     require(
-        matches!(WAKE.get(), Some(Wake::After(delay)) if delay <= Duration::from_millis(40)),
-        "Actual fading map did not request animation frames",
+        matches!(WAKE.get(), Some(Wake::After(delay)) if delay <= Duration::from_millis(625)),
+        "Actual fading map did not request its next step",
     )?;
     evidence.phase(host, &presents, "default-fade-start", true)?;
     let hidden_at = presents.latest.get().unwrap().at;
@@ -896,7 +900,7 @@ fn temporal(host: &Host) -> Result<()> {
         "Active measured directions did not submit pulses",
     )?;
     for destination in &model.destinations {
-        let rates = model.groups[destination.group].rates;
+        let rates = model.rates(destination);
         for sending in [false, true] {
             let expected = rates.is_some_and(|r| {
                 if sending {
@@ -908,7 +912,7 @@ fn temporal(host: &Host) -> Result<()> {
             require(
                 first
                     .iter()
-                    .any(|p| p.key == destination.key && p.sending == sending)
+                    .any(|p| p.key == destination.landing.key && p.sending == sending)
                     == expected,
                 "Submitted pulse directions disagree with measured/unavailable activity",
             )?;

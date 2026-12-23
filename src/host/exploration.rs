@@ -596,7 +596,7 @@ impl Host {
                 pane.refresh(&rows, &query);
             }
             if table.has_selection() {
-                self.app.reconcile_row_place(table.selected_place());
+                self.app.reconcile_row(table.selected_places());
             }
         }
         if let Some(header) = self.exploration_header.get() {
@@ -682,7 +682,7 @@ impl Host {
             controls::enable(
                 header.clear,
                 self.app.exploration_filter().is_some()
-                    || self.app.selected_place().is_some()
+                    || self.app.selected_places().is_some()
                     || self
                         .exploration
                         .get()
@@ -820,7 +820,7 @@ impl Host {
     }
 
     pub(super) fn escape_exploration(&self) {
-        let selected = self.app.selected_place().is_some()
+        let selected = self.app.selected_places().is_some()
             || self.app.exploration_filter().is_some()
             || self
                 .exploration
@@ -861,8 +861,8 @@ impl Host {
         // and notification code before reading a larger native payload.
         let (result, event) = unsafe { table.notify(lparam.0 as *mut _) }?;
         match event {
-            Some(Event::Selected(place)) => {
-                self.app.select_place(place);
+            Some(Event::Selected(places)) => {
+                self.app.select_row(places);
             }
             Some(Event::Clear) => self.escape_exploration(),
             Some(Event::Inspect(id)) => self.app.inspect_process(id),

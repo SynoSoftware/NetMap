@@ -61,9 +61,10 @@ The observations represented by one place, with their combined counts and
 activity.
 
 **Destination**:
-A map representation of a group at a supplied or estimated position. Several
-estimated destinations can represent the same group; they do not assign its
-individual connections to cities.
+A map representation of one or more groups at a supplied or estimated position.
+Places too close to tell apart at the shown zoom share one destination, which
+lands at the busiest of them. Several estimated destinations can represent the
+same group; they do not assign its individual connections to cities.
 
 **Guide**:
 A geographic great-circle arc from the origin to a destination. It describes

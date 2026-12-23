@@ -129,8 +129,14 @@ NetMap/
 |       |-- renderer.rs           # Drawing order, frame/rebuild budget and hits
 |       `-- renderer/
 |           |-- device.rs         # Device, swap-chain and GPU target lifetime
+|           |-- picture.rs        # One window's kept land and arcs
+|           |-- activity.rs       # Shown arcs and countries and their strengths
 |           |-- outlines.rs       # Country paths, fills and border realizations
-|           |-- routes.rs         # Route geometry, paints and shared glow
+|           |-- guides.rs         # Great-circle paths shared by every window
+|           |-- routes.rs         # Arc paints, shared glow, lights and hits
+|           |-- traffic.rs        # Dot size and departures for measured bytes
+|           |-- marks.rs          # Light and dot images and their sprite batch
+|           |-- extent.rs         # Boxes in map coordinates
 |           `-- speeds.rs         # Retained DirectWrite speed readout
 |-- tests/
 |   `-- fixtures/                 # Deterministic map and collection inputs
@@ -188,9 +194,9 @@ owner rather than accumulating feature rules in the window procedure.
 **Resources.** Host owns native windows and presentation attachment. Renderer's
 private `device.rs` owns the device, swap chain and GPU target resources attached
 to that window; Host requests resize/reattachment through the existing renderer.
-`renderer.rs` owns draw order, the shared rebuild allowance, marker batching and
-hit testing. Outlines and routes own only their corresponding retained resources;
-they consume the same viewport and rebuild allowance. These files are parts of
+`renderer.rs` owns draw order, the shared rebuild allowance, establishment
+visibility and the choice to keep or draw a window's picture. Outlines and routes
+own only their corresponding retained resources; they consume the same viewport and rebuild allowance. These files are parts of
 one renderer, not interchangeable drawing backends or independently scheduled
 renderers. Geolocation similarly owns its reader/cache lifetime while its private
 dataset module performs validated acquisition and installation through Work.

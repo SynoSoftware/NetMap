@@ -26,7 +26,7 @@ use crate::{
         TcpState,
     },
     geolocation::Location,
-    map::model::{Model, Place},
+    map::model::{Model, Place, Places},
 };
 pub(crate) use query::{Activity, Grouping, Owner, ProcessNode, Query};
 
@@ -111,7 +111,7 @@ impl Ord for Program {
 struct Row {
     id: Identity,
     cells: [Box<[u16]>; COLUMNS.len()],
-    place: Option<Place>,
+    places: Option<Places>,
     process: Option<Target>,
     software: Option<Arc<(String, Box<str>)>>,
     tip: Box<[u16]>,
@@ -160,10 +160,11 @@ struct Table {
 #[derive(Debug)]
 pub(crate) struct Rows {
     rows: Vec<Row>,
-    places: HashMap<Place, Arc<[usize]>>,
-    software: HashMap<Place, Vec<(String, Box<str>)>>,
+    // The rows of each place, and of each set of places a destination shows.
+    places: HashMap<Places, Arc<[usize]>>,
+    software: HashMap<Places, Vec<(String, Box<str>)>>,
     orders: [Order; 2],
-    programs: HashMap<Place, Programs>,
+    programs: HashMap<Places, Programs>,
     coverage: Coverage,
     located: bool,
     query: Query,
@@ -217,18 +218,18 @@ impl Rows {
             .enumerate()
             .map(|(index, row)| (row.id.clone(), index))
             .collect();
-        for (place, indices) in &previous.places {
+        for (places, indices) in &previous.places {
             let mut surviving: Vec<_> = indices
                 .iter()
                 .filter_map(|&index| positions.get(&previous.rows[index].id).copied())
                 .collect();
             surviving.sort_unstable();
             if !surviving.is_empty() {
-                pending.places.insert(place.clone(), Arc::from(surviving));
+                pending.places.insert(places.clone(), Arc::from(surviving));
             }
         }
         for row in &mut pending.rows {
-            row.place = row.id.connection().and_then(|id| previous.place(id));
+            row.places = row.id.connection().and_then(|id| previous.places(id));
         }
         pending.prepare_software();
         pending.prepare_programs();
@@ -282,10 +283,11 @@ impl Rows {
         let mut membership = HashMap::new();
         if let Some(model) = model {
             for group in &model.groups {
+                let places = Places::from([group.place.clone()]);
                 for &id in &group.observations {
-                    let entry = membership.entry(id).or_insert_with(|| group.place.clone());
+                    let entry = membership.entry(id).or_insert_with(|| places.clone());
                     if group.place.cities {
-                        *entry = group.place.clone();
+                        *entry = places.clone();
                     }
                 }
             }
@@ -294,7 +296,7 @@ impl Rows {
             .observations
             .iter()
             .map(|observation| {
-                let place = membership.get(&observation.id).cloned();
+                let places = membership.get(&observation.id).cloned();
                 let location = locations.and_then(|locations| locations.get(&observation.tuple.remote.address())).and_then(Option::as_ref);
                 let unavailable = super::work::scene::unplottable(observation.tuple.remote.address())
                     .map_or(if model.is_some() { "Unavailable" } else { "Updating…" }, super::work::scene::Unplottable::description);
@@ -389,7 +391,7 @@ impl Rows {
                 } else { tip };
                 Row {
                     id: Identity::Connection(observation.id),
-                    place,
+                    places,
                     software: process.and_then(|process| software.get(&process).cloned()),
                     process: process.filter(|process| process.pid != 0).and_then(|process| metadata.and_then(|metadata| metadata.created).map(|created| Target { process, created })),
                     tip: tip.encode_utf16().collect(),
@@ -421,7 +423,7 @@ impl Rows {
             })
             .collect();
         rows.sort_unstable_by(|left, right| left.id.cmp(&right.id));
-        let mut places = HashMap::new();
+        let mut places: HashMap<Places, Arc<[usize]>> = HashMap::new();
         if let Some(model) = model {
             let positions: HashMap<_, _> = rows
                 .iter()
@@ -436,7 +438,14 @@ impl Rows {
                     .collect();
                 indices.sort_unstable();
                 indices.dedup();
-                places.insert(group.place.clone(), Arc::from(indices));
+                places.insert(Places::from([group.place.clone()]), Arc::from(indices));
+            }
+            for destination in &model.destinations {
+                let shown = model.places(destination);
+                if shown.len() > 1 {
+                    let indices = rows_at(&places, &shown);
+                    places.insert(shown, indices);
+                }
             }
         }
         let orders = orders(&rows, &(0..rows.len()).collect::<Vec<_>>());
@@ -459,8 +468,22 @@ impl Rows {
         prepared
     }
 
-    pub(crate) fn place(&self, id: ObservationId) -> Option<Place> {
-        self.row(id).and_then(|row| row.place.clone())
+    /// Keeps the rows of `places` ready although no destination shows exactly
+    /// these places, as after a zoom that merges them differently.
+    pub(crate) fn include(&mut self, places: &Places) {
+        if self.places.contains_key(places) {
+            return;
+        }
+        let indices = rows_at(&self.places, places);
+        let software = self.software_of(&indices);
+        let programs = self.group(Some(places), &indices, Grouping::Programs);
+        self.software.insert(places.clone(), software);
+        self.programs.insert(places.clone(), programs);
+        self.places.insert(places.clone(), indices);
+    }
+
+    pub(crate) fn places(&self, id: ObservationId) -> Option<Places> {
+        self.row(id).and_then(|row| row.places.clone())
     }
 
     pub(crate) fn process(&self, id: ObservationId) -> Option<Target> {
@@ -481,28 +504,30 @@ impl Rows {
             .map(|index| &self.rows[index])
     }
 
-    pub(crate) fn software(&self, place: &Place) -> Vec<(String, Box<str>)> {
-        self.software.get(place).cloned().unwrap_or_default()
+    pub(crate) fn software(&self, places: &Places) -> Vec<(String, Box<str>)> {
+        self.software.get(places).cloned().unwrap_or_default()
+    }
+
+    fn software_of(&self, indices: &[usize]) -> Vec<(String, Box<str>)> {
+        let mut paths = Vec::new();
+        let mut candidates = Vec::new();
+        for &index in indices {
+            if let Some(software) = &self.rows[index].software
+                && !super::settings::excludes(&paths, &software.1)
+            {
+                paths.push(software.1.to_string());
+                candidates.push(software.as_ref().clone());
+            }
+        }
+        candidates.sort_unstable();
+        candidates
     }
 
     fn prepare_software(&mut self) {
         self.software = self
             .places
             .iter()
-            .map(|(place, indices)| {
-                let mut paths = Vec::new();
-                let mut candidates = Vec::new();
-                for &index in indices.iter() {
-                    if let Some(software) = &self.rows[index].software
-                        && !super::settings::excludes(&paths, &software.1)
-                    {
-                        paths.push(software.1.to_string());
-                        candidates.push(software.as_ref().clone());
-                    }
-                }
-                candidates.sort_unstable();
-                (place.clone(), candidates)
-            })
+            .map(|(places, indices)| (places.clone(), self.software_of(indices)))
             .collect();
     }
 
@@ -510,10 +535,10 @@ impl Rows {
         self.programs = self
             .places
             .iter()
-            .map(|(place, indices)| {
+            .map(|(places, indices)| {
                 (
-                    place.clone(),
-                    self.group(Some(place), indices, Grouping::Programs),
+                    places.clone(),
+                    self.group(Some(places), indices, Grouping::Programs),
                 )
             })
             .collect();
@@ -556,7 +581,7 @@ impl Rows {
         self.query = query.clone();
     }
 
-    fn group(&self, place: Option<&Place>, indices: &[usize], grouping: Grouping) -> Programs {
+    fn group(&self, places: Option<&Places>, indices: &[usize], grouping: Grouping) -> Programs {
         let mut members: BTreeMap<Program, Vec<usize>> = BTreeMap::new();
         for &index in indices.iter() {
             let row = &self.rows[index];
@@ -689,11 +714,11 @@ impl Rows {
             }
             summaries.push(Row {
                 id: Identity::Program(program.clone()),
-                place: place.cloned().or_else(|| {
+                places: places.cloned().or_else(|| {
                     indices
                         .iter()
-                        .all(|&index| self.rows[index].place == first.place)
-                        .then(|| first.place.clone())
+                        .all(|&index| self.rows[index].places == first.places)
+                        .then(|| first.places.clone())
                         .flatten()
                 }),
                 process,
@@ -730,6 +755,16 @@ impl Rows {
             connections,
         }
     }
+}
+
+fn rows_at(rows: &HashMap<Places, Arc<[usize]>>, places: &[Place]) -> Arc<[usize]> {
+    let mut indices: Vec<_> = places
+        .iter()
+        .filter_map(|place| rows.get(std::slice::from_ref(place)))
+        .flat_map(|indices| indices.iter().copied())
+        .collect();
+    indices.sort_unstable();
+    indices.into()
 }
 
 fn orders(rows: &[Row], indices: &[usize]) -> [Order; 2] {
@@ -788,17 +823,17 @@ fn tcp_state(state: TcpState) -> &'static str {
 
 struct View {
     rows: Arc<Rows>,
-    place: Option<Place>,
+    places: Option<Places>,
     sort: Sort,
     program: Option<Program>,
     table_mode: bool,
 }
 
 impl View {
-    fn new(rows: Arc<Rows>, place: Option<&Place>) -> Self {
+    fn new(rows: Arc<Rows>, places: Option<&Places>) -> Self {
         Self {
             rows,
-            place: place.cloned(),
+            places: places.cloned(),
             sort: Sort::default(),
             program: None,
             table_mode: false,
@@ -848,7 +883,7 @@ impl View {
                 })?;
             return Some(&orders[self.sort.column - 8]);
         }
-        if !self.table_mode && self.place.is_some() {
+        if !self.table_mode && self.places.is_some() {
             return None;
         }
         if self.table_mode {
@@ -862,13 +897,13 @@ impl View {
             let table = self.rows.table.as_ref()?;
             return table.groups.as_ref();
         }
-        self.rows.programs.get(self.place.as_ref()?)
+        self.rows.programs.get(self.places.as_ref()?)
     }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Event {
-    Selected(Option<Place>),
+    Selected(Option<Places>),
     Inspect(ObservationId),
     ProcessAction(Action, Target),
     Exclude(Box<str>),
@@ -980,11 +1015,11 @@ impl Exploration {
         self.selected.borrow().is_some()
     }
 
-    pub(crate) fn selected_place(&self) -> Option<Place> {
+    pub(crate) fn selected_places(&self) -> Option<Places> {
         let selected = self.selected.borrow();
         let view = self.view.borrow();
         let view = view.as_ref()?;
-        view.row(view.position(selected.as_ref()?)?)?.place.clone()
+        view.row(view.position(selected.as_ref()?)?)?.places.clone()
     }
 
     #[cfg(test)]
@@ -1036,7 +1071,7 @@ impl Exploration {
 
     pub(crate) fn filter(
         &self,
-        place: Option<&Place>,
+        places: Option<&Places>,
     ) -> (Option<ObservationId>, Option<Arc<Rows>>) {
         let rows = self
             .view
@@ -1044,7 +1079,7 @@ impl Exploration {
             .as_ref()
             .map(|view| Arc::clone(&view.rows));
         if let Some(rows) = rows {
-            self.set_rows(rows, place)
+            self.set_rows(rows, places)
         } else {
             (self.selected(), None)
         }
@@ -1053,20 +1088,20 @@ impl Exploration {
     pub(crate) fn set_rows(
         &self,
         rows: Arc<Rows>,
-        place: Option<&Place>,
+        places: Option<&Places>,
     ) -> (Option<ObservationId>, Option<Arc<Rows>>) {
-        self.set_rows_mode(rows, place, false)
+        self.set_rows_mode(rows, places, false)
     }
 
     pub(crate) fn set_rows_mode(
         &self,
         rows: Arc<Rows>,
-        place: Option<&Place>,
+        places: Option<&Places>,
         table_mode: bool,
     ) -> (Option<ObservationId>, Option<Arc<Rows>>) {
         if self.view.borrow().as_ref().is_some_and(|view| {
             Arc::ptr_eq(&view.rows, &rows)
-                && view.place.as_ref() == place
+                && view.places.as_ref() == places
                 && view.sort == self.sort.get()
                 && view.table_mode == table_mode
         }) {
@@ -1077,12 +1112,12 @@ impl Exploration {
             .borrow()
             .as_ref()
             .filter(|view| {
-                view.place.as_ref() == place
+                view.places.as_ref() == places
                     && view.table_mode == table_mode
                     && view.rows.query == rows.query
             })
             .and_then(|view| view.program.clone());
-        let mut next = View::new(rows, place);
+        let mut next = View::new(rows, places);
         next.program = program;
         next.table_mode = table_mode;
         next.sort = self.sort.get();
@@ -1160,13 +1195,13 @@ impl Exploration {
     }
 
     pub(crate) fn show_connections(&self, program: Option<Program>) -> Option<Arc<Rows>> {
-        let (rows, place, table_mode) = {
+        let (rows, places, table_mode) = {
             let view = self.view.borrow();
             let view = view.as_ref()?;
             view.groups()?;
-            (Arc::clone(&view.rows), view.place.clone(), view.table_mode)
+            (Arc::clone(&view.rows), view.places.clone(), view.table_mode)
         };
-        let mut next = View::new(rows, place.as_ref());
+        let mut next = View::new(rows, places.as_ref());
         next.program = program;
         next.table_mode = table_mode;
         next.sort = self.sort.get();
@@ -1372,10 +1407,10 @@ impl Exploration {
                     });
                     let current =
                         self.view.borrow().as_ref().map(|view| {
-                            (Arc::clone(&view.rows), view.place.clone(), view.table_mode)
+                            (Arc::clone(&view.rows), view.places.clone(), view.table_mode)
                         });
-                    if let Some((rows, place, table_mode)) = current {
-                        self.set_rows_mode(rows, place.as_ref(), table_mode);
+                    if let Some((rows, places, table_mode)) = current {
+                        self.set_rows_mode(rows, places.as_ref(), table_mode);
                     }
                 }
                 Some((LRESULT(0), None))
@@ -1430,10 +1465,10 @@ impl Exploration {
                     Some(view) if view.table_mode => {
                         "No observations match. Use Clear to remove temporary filters or Back to return to the summary."
                     }
-                    Some(view) if view.place.is_some() && !view.rows.located => {
+                    Some(view) if view.places.is_some() && !view.rows.located => {
                         "Locations updating…"
                     }
-                    Some(view) if view.place.is_some() => {
+                    Some(view) if view.places.is_some() => {
                         if view.program.is_some() {
                             "No retained connections for this program at this place. Use Back to programs or All connections."
                         } else {
@@ -1471,12 +1506,12 @@ impl Exploration {
                     })
                     .flatten();
                 let changed = self.selected.replace(selected.clone()) != selected;
-                let place = selected.and_then(|id| {
+                let places = selected.and_then(|id| {
                     let view = self.view.borrow();
                     let view = view.as_ref()?;
-                    view.row(view.position(&id)?)?.place.clone()
+                    view.row(view.position(&id)?)?.places.clone()
                 });
-                Some((LRESULT(0), changed.then_some(Event::Selected(place))))
+                Some((LRESULT(0), changed.then_some(Event::Selected(places))))
             }
             NM_DBLCLK => {
                 // SAFETY: A list-view double click supplies NMITEMACTIVATE.
@@ -1583,7 +1618,7 @@ mod tests {
         }
     }
 
-    fn at_place(facts: &Snapshot, processes: &HashMap<ProcessId, Process>) -> (Arc<Rows>, Place) {
+    fn at_place(facts: &Snapshot, processes: &HashMap<ProcessId, Process>) -> (Arc<Rows>, Places) {
         let location = Location {
             code: "US".into(),
             country: "United States".into(),
@@ -1607,7 +1642,7 @@ mod tests {
             0.0,
             1.0,
         );
-        let place = model.groups[0].place.clone();
+        let place = model.places(&model.destinations[0]);
         (
             Arc::new(Rows::prepare(facts, Some(&model), processes, None)),
             place,
@@ -2164,7 +2199,8 @@ mod tests {
         assert_eq!(rows.path(ObservationId(1)), Some(r"C:\Apps\example.exe"));
         assert_eq!(rows.process(ObservationId(1)), None);
         assert_eq!(rows.path(ObservationId(4)), None);
-        let candidates = rows.software(&model.groups[0].place);
+        let place = model.places(&model.destinations[0]);
+        let candidates = rows.software(&place);
         assert_eq!(
             candidates,
             vec![(
@@ -2173,7 +2209,7 @@ mod tests {
             )]
         );
         let pending = Rows::prepare_pending(&facts, &processes, Some(&rows));
-        assert_eq!(pending.software(&model.groups[0].place), candidates);
+        assert_eq!(pending.software(&place), candidates);
     }
 
     #[test]
@@ -2300,7 +2336,8 @@ mod tests {
         );
         let rows = Arc::new(Rows::prepare(&facts, Some(&model), &HashMap::new(), None));
         assert_eq!(View::new(Arc::clone(&rows), None).len(), 2);
-        let mut filtered = View::new(Arc::clone(&rows), Some(&model.groups[0].place));
+        let place = model.places(&model.destinations[0]);
+        let mut filtered = View::new(Arc::clone(&rows), Some(&place));
         filtered.program = Some(Program::Process(ProcessId {
             pid: 17,
             generation: 2,
@@ -2310,10 +2347,10 @@ mod tests {
             filtered.row(0).unwrap().id,
             Identity::Connection(ObservationId(1))
         );
-        assert!(rows.place(ObservationId(2)).is_none());
+        assert!(rows.places(ObservationId(2)).is_none());
         let pending = View::new(
             Arc::new(Rows::prepare(&facts, None, &HashMap::new(), None)),
-            Some(&model.groups[0].place),
+            Some(&place),
         );
         assert_eq!(pending.len(), 0);
         assert!(!pending.rows.located);
@@ -2329,7 +2366,7 @@ mod tests {
             &HashMap::new(),
             Some(&rows),
         ));
-        let mut filtered = View::new(Arc::clone(&pending), Some(&model.groups[0].place));
+        let mut filtered = View::new(Arc::clone(&pending), Some(&place));
         filtered.program = Some(Program::Process(ProcessId {
             pid: 17,
             generation: 2,
@@ -2343,11 +2380,8 @@ mod tests {
             filtered.position(&Identity::Connection(ObservationId(3))),
             None
         );
-        assert_eq!(
-            pending.place(ObservationId(1)),
-            Some(model.groups[0].place.clone())
-        );
-        assert_eq!(pending.place(ObservationId(3)), None);
+        assert_eq!(pending.places(ObservationId(1)), Some(place.clone()));
+        assert_eq!(pending.places(ObservationId(3)), None);
         assert!(!pending.located);
         assert_eq!(View::new(pending, None).len(), 2);
 
@@ -2357,7 +2391,7 @@ mod tests {
             &HashMap::new(),
             Some(&rows),
         ));
-        let filtered = View::new(Arc::clone(&pending), Some(&model.groups[0].place));
+        let filtered = View::new(Arc::clone(&pending), Some(&place));
         assert_eq!(
             filtered.position(&Identity::Connection(ObservationId(1))),
             None

@@ -1,4 +1,4 @@
-// Ported from TinyTorrent2 MapViewport.cs at 95be5335eff5261d4f94b2e77a4bc0db0dcbf151.
+// Ported from TinyTorrent2 MapViewport.cs at a04fa9c4ffb40922b1932cc07ad4e02eb43ff3ef.
 // This Source Code Form is subject to the Mozilla Public License, v. 2.0.
 // If a copy was not distributed with this file, obtain one at https://mozilla.org/MPL/2.0/.
 
@@ -71,10 +71,7 @@ impl Viewport {
     }
 
     pub fn coordinates(&self, point: Point) -> Vector2 {
-        Vector2::new(
-            wrap((point.longitude - f64::from(self.meridian)) as f32, 0.0),
-            -point.latitude as f32,
-        )
+        project(point, self.meridian)
     }
 
     pub fn screen(&self, point: Point) -> Vector2 {
@@ -93,6 +90,47 @@ impl Viewport {
 
     pub fn to_map(self, point: Vector2) -> Vector2 {
         (point - self.offset) / self.axis_scale() + self.center
+    }
+
+    /// This view with `margin` DIPs more of the map beyond each edge.
+    pub(super) fn grown(self, margin: Vector2) -> Self {
+        Self {
+            size: self.size + margin * 2.0,
+            offset: self.offset + margin,
+            ..self
+        }
+    }
+
+    /// Carries this view's DIPs to where `other` shows the same places, across
+    /// the seam when that way is shorter.
+    pub(super) fn onto(&self, other: &Self) -> Matrix3x2 {
+        let scale = other.axis_scale() / self.axis_scale();
+        let center = Vector2::new(wrap(self.center.X, other.center.X), self.center.Y);
+        // Equal views move by whole DIPs, so a picture keeps its exact pixels.
+        let moved =
+            (center - other.center) * other.axis_scale() + other.offset - self.offset * scale;
+        Matrix3x2::scale(scale.X, scale.Y) * Matrix3x2::translation(moved.X, moved.Y)
+    }
+
+    /// Whether a picture of this view with `margin` DIPs beyond each edge shows
+    /// all of `other` at the same zoom, with half its margin to spare.
+    pub(super) fn covers(&self, other: &Self, margin: Vector2) -> bool {
+        // A move toward a pole changes only the horizontal scale.
+        let widened = other.ratio / self.ratio - 1.0;
+        if self.size != other.size
+            || self.meridian != other.meridian
+            || self.scale != other.scale
+            || self.zoom != other.zoom
+            || widened.abs() > 0.05
+        {
+            return false;
+        }
+        let matrix = self.onto(other);
+        let half = margin / 2.0;
+        matrix.M31 <= half.X * matrix.M11
+            && matrix.M32 <= half.Y * matrix.M22
+            && (self.size.X + half.X) * matrix.M11 + matrix.M31 >= other.size.X
+            && (self.size.Y + half.Y) * matrix.M22 + matrix.M32 >= other.size.Y
     }
 
     pub fn rebase(&mut self, meridian: f32) {
@@ -177,6 +215,14 @@ impl Viewport {
     }
 }
 
+/// Map coordinates: degrees east of the meridian and degrees south.
+pub fn project(point: Point, meridian: f32) -> Vector2 {
+    Vector2::new(
+        wrap((point.longitude - f64::from(meridian)) as f32, 0.0),
+        -point.latitude as f32,
+    )
+}
+
 pub fn wrap(longitude: f32, center: f32) -> f32 {
     longitude + 360.0 * ((center - longitude) / 360.0).round_ties_even()
 }
@@ -218,6 +264,34 @@ mod tests {
         view.zoom_at(4.0, anchor);
         near(view.to_screen(map_point), anchor);
         near(view.to_map(anchor), map_point);
+    }
+
+    #[test]
+    fn a_picture_follows_a_moved_view_across_the_seam_until_half_its_margin_is_used() {
+        let margin = Vector2::new(160.0, 90.0);
+        let mut drawn = view();
+        drawn.zoom_at(4.0, drawn.offset);
+        // The next step east crosses the seam.
+        drawn.pan(Vector2::new(-179.9 * drawn.axis_scale().X, 0.0));
+        let mut moved = drawn;
+        moved.pan(Vector2::new(-70.0, 0.0));
+        assert!(drawn.center.X > 0.0 && moved.center.X < 0.0);
+        let grown = drawn.grown(margin);
+        let matrix = grown.onto(&moved);
+        let point = grown.to_screen(moved.center + Vector2::new(360.0, 0.0));
+        near(
+            Vector2::new(
+                point.X * matrix.M11 + matrix.M31,
+                point.Y * matrix.M22 + matrix.M32,
+            ),
+            moved.offset,
+        );
+        assert!(drawn.covers(&moved, margin));
+        moved.pan(Vector2::new(-20.0, 0.0));
+        assert!(!drawn.covers(&moved, margin));
+        let mut zoomed = drawn;
+        zoomed.zoom_at(1.01, zoomed.offset);
+        assert!(!drawn.covers(&zoomed, margin));
     }
 
     #[test]

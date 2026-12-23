@@ -329,16 +329,16 @@ fn locations_journey(host: &Host) -> Result<()> {
         (11, &loaded.first),
         (12, &loaded.second),
     ] {
-        let place = rows
-            .place(ObservationId(id))
+        let places = rows
+            .places(ObservationId(id))
             .ok_or_else(|| failure("Actual MMDB row is unlocated"))?;
         require(
-            place.cities && place.contains(location) && app.map.has_place(&place),
+            places[0].cities && places[0].contains(location) && app.map.has_any(&places),
             "Ready row location and map disagree with the real shared MMDB lookup",
         )?;
     }
     require(
-        rows.place(ObservationId(13)).is_none(),
+        rows.places(ObservationId(13)).is_none(),
         "Loopback received a geographic place",
     )?;
 

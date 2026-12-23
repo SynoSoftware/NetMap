@@ -142,6 +142,12 @@ pub struct Rates {
     pub sent: f64,
 }
 
+impl Rates {
+    pub fn total(self) -> f64 {
+        self.received + self.sent
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Window {
     pub begin: Duration,

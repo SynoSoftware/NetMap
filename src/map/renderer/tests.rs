@@ -1,12 +1,13 @@
 use super::*;
 use crate::{
     connections::{
-        Bytes, Endpoint, Life, Observation, ObservationId, ProcessId, Rates, TcpState, Tuple,
+        Bytes, Endpoint, Highlight, Life, Observation, ObservationId, ProcessId, Rates, TcpState,
+        Tuple,
     },
     geography::{Point, World},
     geolocation::Location,
     map::{
-        Appearance, Inspection,
+        Appearance, Inspection, Selection,
         model::{Located, Model},
     },
 };
@@ -102,6 +103,15 @@ fn pixel(renderer: &Renderer, x: u32, y: u32) -> [u8; 3] {
         rgb
     }
 }
+
+/// Whether a High Contrast light shows at a point in DIPs. A light has smooth
+/// edges, so its middle pixel can miss full white.
+fn lit(renderer: &Renderer, point: Vector2, scale: f32) -> bool {
+    pixel(renderer, (point.X * scale) as u32, (point.Y * scale) as u32)
+        .iter()
+        .all(|&channel| channel > 200)
+}
+
 impl Drop for Window {
     fn drop(&mut self) {
         // SAFETY: This fixture alone owns the HWND on its creating test thread;
@@ -221,13 +231,14 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         appearance: Appearance::default(),
         speeds: crate::map::Speeds::default(),
         navigation_bounds: None,
+        rest: None,
         revision: 0,
     };
     let settled = |renderer: &mut Renderer, prepared: &Prepared| {
         settle(renderer, window.0, prepared, 640, 360, 96)
     };
     assert!(
-        matches!(settled(&mut renderer, &prepared), Frame::After(delay) if delay == Duration::from_millis(33)),
+        matches!(settled(&mut renderer, &prepared), Frame::After(delay) if delay < Duration::from_secs(1)),
         "Measured bidirectional traffic should animate"
     );
     prepared.appearance.animations = false;
@@ -258,7 +269,7 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         "Source Light background"
     );
 
-    // Three observations at one place retain their distinct directional dots.
+    // One place shows one light in ink, whatever its connections transfer.
     let original = Arc::clone(&prepared.model);
     let original_palette = prepared.appearance.palette;
     let original_origin = prepared.origin.take();
@@ -299,21 +310,12 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
     settled(&mut renderer, &prepared);
     settled(&mut renderer, &prepared);
     let position = viewport.screen(locations[0].point.unwrap());
-    for (offset, expected) in [(-5.0, [0, 0, 255]), (0.0, [0, 255, 0]), (5.0, [255, 0, 0])] {
-        assert_eq!(
-            pixel(&renderer, (position.X + offset) as u32, position.Y as u32),
-            expected
-        );
-    }
+    let [blue, green, red] = pixel(&renderer, position.X as u32, position.Y as u32);
+    assert!(blue > 200 && green < 80 && red < 80);
     prepared.appearance.contrast = Some((color(0.0, 0.0, 0.0), color(1.0, 1.0, 1.0)));
     settled(&mut renderer, &prepared);
     settled(&mut renderer, &prepared);
-    for offset in [-5.0, 0.0, 5.0] {
-        assert_eq!(
-            pixel(&renderer, (position.X + offset) as u32, position.Y as u32),
-            [255, 255, 255]
-        );
-    }
+    assert!(lit(&renderer, position, 1.0));
     prepared.appearance.contrast = None;
     prepared.appearance.palette = original_palette;
     prepared.origin = original_origin;
@@ -419,12 +421,15 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         .model
         .destinations
         .iter()
-        .find(|destination| prepared.model.groups[destination.group].place.code.as_ref() == "JP")
+        .find(|destination| {
+            let group = &prepared.model.groups[destination.landing.group];
+            group.place.code.as_ref() == "JP"
+        })
         .unwrap();
-    let position = prepared.viewport.screen(expired.point);
+    let position = prepared.viewport.screen(expired.landing.point);
     prepared.inspection = Inspection {
-        pointed: Some(expired.key.clone()),
-        selected: Some(prepared.model.groups[expired.group].place.clone()),
+        pointed: Some(expired.landing.key.clone()),
+        selected: Some(Selection::Map(prepared.model.places(expired))),
     };
     prepared.now = Duration::from_secs(14);
     assert!(
@@ -432,15 +437,7 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         "A selected, expired idle mark cannot keep a static animation timer alive"
     );
     assert!(
-        renderer
-            .hit(
-                &prepared.viewport,
-                position,
-                prepared.now,
-                prepared.highlight.unwrap(),
-                true
-            )
-            .is_none(),
+        renderer.hit(&prepared.viewport, position).is_none(),
         "Expired marks must leave hit testing even while selected"
     );
 
@@ -456,10 +453,7 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
     assert_eq!(renderer.device.as_ref().unwrap().factory, factory);
     assert_eq!(pixel(&renderer, 0, 0), [0, 0, 0]);
     let active = prepared.viewport.screen(locations[0].point.unwrap());
-    assert_eq!(
-        pixel(&renderer, (active.X * 1.5) as u32, (active.Y * 1.5) as u32),
-        [255, 255, 255]
-    );
+    assert!(lit(&renderer, active, 1.5));
 
     // Resizing one target cannot replace the other's chain or render caches.
     prepared
@@ -468,17 +462,11 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
     settle(&mut renderer, second.0, &prepared, 1280, 720, 144);
     settle(&mut renderer, second.0, &prepared, 1280, 720, 144);
     let active = prepared.viewport.screen(locations[0].point.unwrap());
-    assert_eq!(
-        pixel(&renderer, (active.X * 1.5) as u32, (active.Y * 1.5) as u32),
-        [255, 255, 255]
-    );
+    assert!(lit(&renderer, active, 1.5));
     prepared.viewport.resize(640.0, 360.0);
     settled(&mut renderer, &prepared);
     let active = prepared.viewport.screen(locations[0].point.unwrap());
-    assert_eq!(
-        pixel(&renderer, active.X as u32, active.Y as u32),
-        [255, 255, 255]
-    );
+    assert!(lit(&renderer, active, 1.0));
     assert_eq!(renderer.device.as_ref().unwrap().context, context);
 
     // Retirement flushes the old flip chain before this same HWND reattaches.

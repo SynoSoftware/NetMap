@@ -1,196 +1,260 @@
-use crate::{
-    connections::Bytes,
-    map::model::{DestinationKey, Model, Place, TrafficSample},
-};
+// Ported from TinyTorrent2 MapDots.cs at a04fa9c4ffb40922b1932cc07ad4e02eb43ff3ef.
+// This Source Code Form is subject to the Mozilla Public License, v. 2.0.
+// If a copy was not distributed with this file, obtain one at https://mozilla.org/MPL/2.0/.
+
+use crate::map::model::{DestinationKey, TrafficSample};
 use std::{
-    collections::{HashMap, HashSet},
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet},
     time::{Duration, Instant},
 };
 
-const MIN_BYTES: u64 = 32 * 1024;
-const MAX_DOTS: usize = 128;
-const TRAVEL: Duration = Duration::from_millis(1400);
+// These values are judgement, carried over from TinyTorrent2's running map.
+const SMALLEST: u64 = 1024;
+const SPEED: f32 = 80.0; // DIPs a second on the fitted map.
+const TRIP: (f32, f32) = (1.0, 6.0); // Seconds.
+const SHORT_ROUTE: f32 = 20.0;
+const AREA_PER_DOT: f64 = 10_000.0;
+const SPACING: f64 = 15.0;
+// Even departures add up to one dot to each route, so the size aims below the
+// target and the maximum rarely drops a dot.
+const MARGIN: f64 = 0.8;
+// Traffic must stay lower this long before the size falls, so it does not
+// flicker between two sizes.
+const HOLD: Duration = Duration::from_secs(10);
+const PHASE_STEP: f64 = 0.618_033_988_749_895;
 
+/// The moving dots. One dot stands for the same number of measured bytes on
+/// every route, and leaves when a route has transferred that many.
+#[derive(Default)]
 pub(super) struct Traffic {
     sample: Option<TrafficSample>,
-    remainder: HashMap<Place, Bytes>,
+    lanes: HashMap<DestinationKey, Lane>,
     dots: Vec<Dot>,
-    quantum: u64,
-    quiet: Option<Instant>,
+    /// The bytes one dot stands for; none before the first traffic.
+    size: Option<u64>,
+    lower_since: Option<Instant>,
+    /// The highest rate this source has shown, in bytes per second.
+    peak: f64,
+    // Where the next new lane starts within its first dot. Steps of the golden
+    // ratio spread the starts evenly; lanes that all started at zero would
+    // each wait a whole dot before the map showed any traffic.
+    phase: f64,
 }
 
-struct Dot {
-    key: DestinationKey,
-    sending: bool,
+/// The share of its next dot, from 0 to 1, that a route has transferred in each
+/// direction. Kept bytes would become many dots when the dot size falls.
+struct Lane {
+    received: f64,
+    sent: f64,
+}
+
+pub(super) struct Dot {
+    pub key: DestinationKey,
+    pub sending: bool,
     start: Instant,
+    trip: Duration,
 }
 
-impl Default for Traffic {
-    fn default() -> Self {
-        Self {
-            sample: None,
-            remainder: HashMap::new(),
-            dots: Vec::new(),
-            quantum: MIN_BYTES,
-            quiet: None,
-        }
+impl Dot {
+    fn end(&self) -> Instant {
+        self.start + self.trip
+    }
+}
+
+/// The bytes one route transferred in a sample, and its length in DIPs on the
+/// fitted map.
+pub(super) struct Load {
+    pub key: DestinationKey,
+    pub received: f64,
+    pub sent: f64,
+    pub length: f32,
+}
+
+impl Load {
+    fn trip(&self) -> f64 {
+        f64::from((self.length / SPEED).clamp(TRIP.0, TRIP.1))
     }
 }
 
 impl Traffic {
-    pub fn accept(&mut self, model: &Model, now: Instant, fade: Duration) {
-        self.dots
-            .retain(|dot| now.saturating_duration_since(dot.start) < TRAVEL);
-        let Some(sample) = model.traffic else {
-            *self = Self::default();
+    /// Whether the sample is new, so `accept` needs its loads.
+    pub fn expects(&self, sample: Option<TrafficSample>) -> bool {
+        match (self.sample, sample) {
+            (Some(old), Some(new)) => {
+                old.source != new.source || (old.window != new.window && old.sampled < new.sampled)
+            }
+            (old, new) => old != new,
+        }
+    }
+
+    /// Launches a new sample's dots across its measured window. `area` is the
+    /// map's size in square DIPs.
+    pub fn accept(
+        &mut self,
+        sample: Option<TrafficSample>,
+        loads: &[Load],
+        area: f32,
+        now: Instant,
+    ) {
+        if !self.expects(sample) {
             return;
-        };
+        }
         // Paint can skip the empty model during source replacement. Carry the
         // boundary with accepted samples, not with a transient rendered frame.
-        if self.sample.is_some_and(|old| old.source != sample.source) {
+        if self.sample.map(|old| old.source) != sample.map(|new| new.source) {
             *self = Self::default();
         }
-        if self
-            .sample
-            .is_some_and(|old| sample.window == old.window || sample.sampled <= old.sampled)
-        {
+        let Some(sample) = sample else {
             return;
-        }
+        };
+        self.dots.retain(|dot| now < dot.end());
         self.sample = Some(sample);
-        let spread = sample
-            .window
-            .end
-            .saturating_sub(sample.window.begin)
-            .min(Duration::from_secs(2));
-        // Launches belong to the measured sample clock, including after a late
-        // lookup, device recreation or presentation resume. Never catch up.
-        if now.saturating_duration_since(sample.sampled) >= spread + TRAVEL {
-            self.remainder.clear();
-            self.quiet = None;
+        let measured = sample.window.end.saturating_sub(sample.window.begin);
+        let spread = measured.min(Duration::from_secs(2));
+        // Launches belong to the measured sample clock. A sample whose launches
+        // have passed, as after a hidden window resumes, is never caught up.
+        if now >= sample.sampled + spread {
+            self.lanes.clear();
             return;
         }
-        self.dots
-            .retain(|dot| model.destinations.iter().any(|d| d.key == dot.key));
-        let mut seen = HashSet::new();
-        let groups: Vec<_> = model
-            .destinations
+        // A dot on a short route would never leave the fades at its ends.
+        let routes: Vec<_> = loads
             .iter()
-            .filter(|destination| seen.insert(destination.group))
-            .map(|destination| &model.groups[destination.group])
+            .filter(|load| load.length >= SHORT_ROUTE)
             .collect();
-        self.remainder
-            .retain(|place, _| groups.iter().any(|group| group.place == *place));
-        let total: u128 = groups
-            .iter()
-            .map(|group| {
-                let remainder = self
-                    .remainder
-                    .get(&group.place)
-                    .copied()
-                    .unwrap_or_default();
-                u128::from(group.bytes.received)
-                    + u128::from(group.bytes.sent)
-                    + u128::from(remainder.received)
-                    + u128::from(remainder.sent)
-            })
-            .sum();
-        let slots = MAX_DOTS - self.dots.len();
-        // The quantum only rises under pressure. A lower threshold and the
-        // configured fade interval keep ordinary sample variation from flicker.
-        if slots > 0 {
-            while total / u128::from(self.quantum) > slots as u128 && self.quantum <= u64::MAX / 2 {
-                self.quantum *= 2;
-                self.quiet = None;
-            }
-        }
-        if self.quantum > MIN_BYTES
-            && total / u128::from(self.quantum / 2) <= (MAX_DOTS / 4) as u128
-            && total / u128::from(self.quantum / 2) <= slots as u128
-        {
-            let quiet = *self.quiet.get_or_insert(now);
-            if now.saturating_duration_since(quiet) >= fade {
-                self.quantum /= 2;
-                for remainder in self.remainder.values_mut() {
-                    remainder.received %= self.quantum;
-                    remainder.sent %= self.quantum;
-                }
-                self.quiet = Some(now);
-            }
-        } else {
-            self.quiet = None;
-        }
-        let mut earned = Vec::new();
-        for group in groups {
-            let remainder = self.remainder.entry(group.place.clone()).or_default();
+        let keys: HashSet<_> = routes.iter().map(|load| &load.key).collect();
+        self.lanes.retain(|key, _| keys.contains(key));
+        self.dots.retain(|dot| keys.contains(&dot.key));
+
+        let maximum = (f64::from(area) / AREA_PER_DOT).floor().max(1.0);
+        self.settle(&routes, measured, spread, maximum, now);
+        let Some(size) = self.size else {
+            return;
+        };
+        let size = size as f64;
+        let mut launches = Vec::new();
+        for load in routes {
+            let phase = &mut self.phase;
+            let mut start = || {
+                *phase = (*phase + PHASE_STEP).fract();
+                *phase
+            };
+            let lane = self.lanes.entry(load.key.clone()).or_insert_with(|| Lane {
+                received: start(),
+                sent: start(),
+            });
             for (bytes, carried, sending) in [
-                (group.bytes.sent, &mut remainder.sent, true),
-                (group.bytes.received, &mut remainder.received, false),
+                (load.received, &mut lane.received, false),
+                (load.sent, &mut lane.sent, true),
             ] {
-                let bytes = u128::from(bytes) + u128::from(*carried);
-                let count = (bytes / u128::from(self.quantum)).min(slots as u128) as usize;
-                // Quiet routes can eventually earn the current quantum. Keep
-                // only its fraction; full chunks that do not fit the live
-                // allowance are discarded rather than queued for later replay.
-                *carried = (bytes % u128::from(self.quantum)) as u64;
-                if slots == 0 || count == 0 {
+                if bytes <= 0.0 {
                     continue;
                 }
-                let destinations: Vec<_> = model
-                    .destinations
-                    .iter()
-                    .filter(|d| model.groups[d.group].place == group.place)
-                    .collect();
-                for index in 0..count {
-                    let share = (index as f64 + 0.5) / count as f64;
-                    let mut cumulative = 0.0;
-                    let destination = destinations
-                        .iter()
-                        .find(|destination| {
-                            cumulative += destination.share;
-                            share < cumulative
-                        })
-                        .unwrap_or_else(|| destinations.last().unwrap());
-                    earned.push((destination.key.clone(), sending));
+                let earned = *carried + bytes / size;
+                let count = earned.floor();
+                for index in 1..=count as usize {
+                    let complete = (index as f64 - *carried) * size / bytes;
+                    launches.push(Dot {
+                        key: load.key.clone(),
+                        sending,
+                        start: sample.sampled + spread.mul_f64(complete.clamp(0.0, 1.0)),
+                        trip: Duration::from_secs_f64(load.trip()),
+                    });
+                }
+                *carried = earned - count;
+            }
+        }
+        launches.retain(|dot| now < dot.end());
+        launches.sort_by_key(|dot| dot.start);
+        let mut flying: BinaryHeap<_> = self.dots.iter().map(|dot| Reverse(dot.end())).collect();
+        launches.retain(|dot| {
+            while flying.peek().is_some_and(|end| end.0 <= dot.start) {
+                flying.pop();
+            }
+            let room = flying.len() < maximum as usize;
+            if room {
+                flying.push(Reverse(dot.end()));
+            }
+            room
+        });
+        self.dots.append(&mut launches);
+    }
+
+    /// Takes the dot size that keeps the dots in flight near a target, which
+    /// grows with the total rate against the highest one seen. The size rises
+    /// at once and falls only after `HOLD`. The bytes were `measured` over one
+    /// time and leave over the `spread`, which is shorter for a late sample.
+    fn settle(
+        &mut self,
+        routes: &[&Load],
+        measured: Duration,
+        spread: Duration,
+        maximum: f64,
+        now: Instant,
+    ) {
+        let bytes: f64 = routes.iter().map(|load| load.received + load.sent).sum();
+        let total = bytes / measured.as_secs_f64();
+        let seconds = spread.as_secs_f64();
+        // Without traffic the size stays.
+        if total <= 0.0 {
+            return;
+        }
+        self.peak = self.peak.max(total);
+        // A trickle must not look like a full connection, so the scale starts
+        // at 1 MiB/s. The cube root spreads the count from there to the peak.
+        let ceiling = self.peak.max(1024.0 * 1024.0);
+        let wanted = (maximum * (total / ceiling).cbrt()).max(1.0);
+        let in_flight: f64 = routes
+            .iter()
+            .map(|load| (load.received + load.sent) / seconds * load.trip())
+            .sum();
+        let needed = routes
+            .iter()
+            .map(|load| {
+                load.received.max(load.sent) / seconds * load.trip() * SPACING
+                    / f64::from(load.length)
+            })
+            .fold(in_flight / (MARGIN * wanted), f64::max);
+        let target = fit(needed);
+        match self.size {
+            Some(size) if target == size => self.lower_since = None,
+            Some(size) if target < size => {
+                let since = *self.lower_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= HOLD {
+                    self.size = Some(target);
+                    self.lower_since = None;
                 }
             }
-        }
-        let count = earned.len();
-        for (index, (key, sending)) in earned.into_iter().enumerate().take(slots) {
-            let start = sample.sampled + spread.mul_f64((index as f64 + 0.5) / count as f64);
-            if now.saturating_duration_since(start) < TRAVEL {
-                self.dots.push(Dot {
-                    key,
-                    sending,
-                    start,
-                });
+            _ => {
+                self.size = Some(target);
+                self.lower_since = None;
             }
         }
     }
 
-    pub fn contains(&self, key: &DestinationKey) -> bool {
-        self.dots.iter().any(|dot| dot.key == *key)
+    /// Ends every dot, as when animation is turned off.
+    pub fn stop(&mut self) {
+        self.dots.clear();
+        self.lanes.clear();
     }
 
-    pub fn remaining(&self, key: &DestinationKey, now: Instant) -> Option<Duration> {
+    /// The routes that still carry dots, including dots yet to leave.
+    pub fn carrying(&self, now: Instant) -> HashSet<&DestinationKey> {
         self.dots
             .iter()
-            .filter(|dot| dot.key == *key)
-            .map(|dot| (dot.start + TRAVEL).saturating_duration_since(now))
-            .max()
+            .filter(|dot| now < dot.end())
+            .map(|dot| &dot.key)
+            .collect()
     }
 
-    pub fn positions<'a>(
-        &'a self,
-        key: &'a DestinationKey,
-        now: Instant,
-    ) -> impl Iterator<Item = (bool, f32)> + 'a {
+    /// The dots in flight, each with its share of the way from the origin.
+    pub fn flying(&self, now: Instant) -> impl Iterator<Item = (&Dot, f64)> {
         self.dots.iter().filter_map(move |dot| {
-            if dot.key != *key || now < dot.start {
-                return None;
-            }
-            let progress = now.duration_since(dot.start).as_secs_f32() / TRAVEL.as_secs_f32();
+            let progress =
+                now.checked_duration_since(dot.start)?.as_secs_f64() / dot.trip.as_secs_f64();
             (progress < 1.0).then_some((
-                dot.sending,
+                dot,
                 if dot.sending {
                     progress
                 } else {
@@ -199,303 +263,288 @@ impl Traffic {
             ))
         })
     }
+
+    /// The time until the dots next change the picture: `frame` while one moves
+    /// on a route in view, and otherwise the next departure or arrival.
+    pub fn next(
+        &self,
+        now: Instant,
+        frame: Duration,
+        in_view: impl Fn(&DestinationKey) -> bool,
+    ) -> Option<Duration> {
+        self.dots
+            .iter()
+            .filter(|dot| now < dot.end())
+            .map(|dot| {
+                if now < dot.start {
+                    dot.start - now
+                } else if in_view(&dot.key) {
+                    frame
+                } else {
+                    dot.end() - now
+                }
+            })
+            .min()
+    }
+}
+
+// The smallest size in the series 1, 1.5, 2, 3, 4, 6 … × SMALLEST that is large
+// enough. Powers of two alone would let a small rise in speed halve the dots.
+fn fit(needed: f64) -> u64 {
+    let mut size = SMALLEST;
+    while (size as f64) < needed {
+        size = if size.is_power_of_two() {
+            size / 2 * 3
+        } else {
+            size / 3 * 4
+        };
+    }
+    size
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{
-        connections::{Endpoint, Life, Observation, ObservationId, Rates, TcpState, Tuple, Window},
+        connections::Window,
         geography::{Point, World},
         geolocation::Location,
-        map::model::Located,
+        map::model::{Located, Model},
     };
 
-    fn model(sampled: Instant, sequence: u64, bytes: &[Bytes]) -> Model {
-        let observations: Vec<_> = bytes
-            .iter()
-            .enumerate()
-            .map(|(index, &bytes)| Observation {
-                id: ObservationId(index as u64),
-                tuple: Tuple {
-                    process: None,
-                    local: Endpoint::new("127.0.0.1:1".parse().unwrap()),
-                    remote: Endpoint::new("8.8.8.8:443".parse().unwrap()),
-                },
-                life: Life::Tcp(TcpState::Established),
-                introduced: Duration::ZERO,
-                bytes,
-                total_bytes: bytes,
-                process_bytes: Bytes::default(),
-                rates: None,
-            })
-            .collect();
-        let locations: Vec<_> = (0..bytes.len())
-            .map(|index| Location {
-                code: format!("P{index}").into(),
-                country: format!("Place {index}").into(),
-                city: None,
-                point: Some(Point {
-                    longitude: index as f64,
-                    latitude: 0.0,
-                }),
-            })
-            .collect();
+    const AREA: f32 = 1_000_000.0;
+    const WINDOW: u64 = 2;
+
+    // A key for each longitude, taken from a real arrangement.
+    fn key(longitude: f64) -> DestinationKey {
+        let observation = crate::app::native_checks::observations().remove(0);
+        let location = Location {
+            code: "US".into(),
+            country: "United States".into(),
+            city: None,
+            point: Some(Point {
+                longitude,
+                latitude: 0.0,
+            }),
+        };
+        let world = World {
+            sections: Box::new([]),
+            countries: Box::new([]),
+        };
         let mut model = Model::arrange(
-            &World {
-                sections: Box::new([]),
-                countries: Box::new([]),
-            },
-            observations
-                .iter()
-                .zip(&locations)
-                .map(|(observation, location)| Located {
-                    observation,
-                    location: Some(location),
-                }),
+            &world,
+            [Located {
+                observation: &observation,
+                location: Some(&location),
+            }],
             true,
             0.0,
             1.0,
         );
-        model.traffic = Some(TrafficSample {
+        model.destinations.remove(0).landing.key
+    }
+
+    fn sample(sampled: Instant, sequence: u64) -> Option<TrafficSample> {
+        Some(TrafficSample {
             source: 1,
             window: Window {
-                begin: Duration::from_secs(sequence * 2),
-                end: Duration::from_secs(sequence * 2 + 2),
+                begin: Duration::from_secs(sequence * WINDOW),
+                end: Duration::from_secs((sequence + 1) * WINDOW),
             },
             sampled,
-        });
-        model
+        })
     }
 
-    #[test]
-    fn tiny_transfers_accumulate_one_meaningful_dot_and_zero_bytes_earn_none() {
-        let start = Instant::now();
-        let mut traffic = Traffic::default();
-        for sequence in 0..8 {
-            let sampled = start + Duration::from_secs(sequence * 2);
-            let model = model(
-                sampled,
-                sequence,
-                &[Bytes {
-                    received: 4096,
-                    sent: 0,
-                }],
-            );
-            traffic.accept(&model, sampled, Duration::from_secs(20));
-            assert_eq!(traffic.dots.len(), usize::from(sequence == 7));
+    fn load(received: f64, sent: f64) -> Load {
+        Load {
+            key: key(10.0),
+            received,
+            sent,
+            length: 160.0,
         }
-        let sampled = start + Duration::from_secs(20);
-        let mut idle = model(sampled, 10, &[Bytes::default()]);
-        // A rate is presentation context, never permission to invent bytes.
-        idle.groups.iter_mut().for_each(|group| {
-            group.rates = Some(Rates {
-                received: 1_000_000.0,
-                sent: 1_000_000.0,
-            });
-        });
-        traffic.accept(&idle, sampled, Duration::from_secs(20));
-        assert!(traffic.dots.is_empty());
     }
 
     #[test]
-    fn replacing_the_source_without_painting_empty_state_discards_old_bytes_and_dots() {
+    fn dots_leave_for_measured_bytes_only() {
         let start = Instant::now();
         let mut traffic = Traffic::default();
-        let old = model(
-            start,
-            0,
-            &[Bytes {
-                received: MIN_BYTES - 1024,
-                sent: MIN_BYTES,
-            }],
+        let bytes = 2.0 * 1024.0 * 1024.0;
+        let mut launched = [0, 0];
+        for sequence in 0..10 {
+            let sampled = start + Duration::from_secs(sequence * WINDOW);
+            traffic.accept(
+                sample(sampled, sequence),
+                &[load(bytes, 0.0)],
+                AREA,
+                sampled,
+            );
+            for dot in traffic.dots.iter().filter(|dot| dot.start >= sampled) {
+                launched[usize::from(dot.sending)] += 1;
+            }
+        }
+        let size = traffic.size.unwrap() as f64;
+        assert!((f64::from(launched[0]) - 10.0 * bytes / size).abs() <= 1.0);
+        assert_eq!(launched[1], 0);
+        let sampled = start + Duration::from_secs(10 * WINDOW);
+        traffic.accept(sample(sampled, 10), &[load(0.0, 0.0)], AREA, sampled);
+        // A quiet sample launches nothing, and the dots in flight travel on.
+        assert!(!traffic.dots.is_empty());
+        assert!(traffic.dots.iter().all(|dot| dot.start < sampled));
+    }
+
+    #[test]
+    fn a_sample_never_replays_and_a_late_one_is_not_caught_up() {
+        let start = Instant::now();
+        let mut traffic = Traffic::default();
+        let loads = [load(1_000_000.0, 1_000_000.0)];
+        traffic.accept(sample(start, 0), &loads, AREA, start);
+        let count = traffic.dots.len();
+        assert!(count > 0);
+        traffic.accept(sample(start, 0), &loads, AREA, start);
+        assert_eq!(traffic.dots.len(), count);
+        let mut resumed = Traffic::default();
+        resumed.accept(
+            sample(start, 0),
+            &loads,
+            AREA,
+            start + Duration::from_secs(5),
         );
-        traffic.accept(&old, start, Duration::from_secs(20));
-        assert_eq!(traffic.dots.len(), 1);
-        let mut new = model(
-            start + Duration::from_millis(100),
-            0,
-            &[Bytes {
-                received: 1024,
-                sent: 0,
-            }],
-        );
-        new.traffic.as_mut().unwrap().source = 2;
+        assert!(resumed.dots.is_empty());
+    }
+
+    #[test]
+    fn a_new_source_starts_without_old_dots_bytes_or_peak() {
+        let start = Instant::now();
+        let mut traffic = Traffic::default();
+        traffic.accept(sample(start, 0), &[load(9_000_000.0, 0.0)], AREA, start);
+        let later = start + Duration::from_millis(100);
+        let mut replaced = sample(later, 0).unwrap();
+        replaced.source = 2;
+        traffic.accept(Some(replaced), &[load(0.0, 0.0)], AREA, later);
+        assert!(traffic.dots.is_empty() && traffic.lanes.is_empty());
+        assert!(traffic.size.is_none() && traffic.peak == 0.0);
+    }
+
+    #[test]
+    fn received_dots_travel_to_the_origin_and_sent_dots_from_it() {
+        let start = Instant::now();
+        let mut traffic = Traffic::default();
         traffic.accept(
-            &new,
-            start + Duration::from_millis(100),
-            Duration::from_secs(20),
-        );
-        assert!(traffic.dots.is_empty());
-        let place = &new.groups[new.destinations[0].group].place;
-        assert_eq!(traffic.remainder[place].received, 1024);
-    }
-
-    #[test]
-    fn measured_directions_are_proportional_and_finish_without_replaying_the_sample() {
-        let start = Instant::now();
-        let mut sample = model(
+            sample(start, 0),
+            &[load(1_000_000.0, 1_000_000.0)],
+            AREA,
             start,
-            0,
-            &[Bytes {
-                received: 2 * MIN_BYTES,
-                sent: 4 * MIN_BYTES,
-            }],
         );
-        let mut traffic = Traffic::default();
-        traffic.accept(&sample, start, Duration::from_secs(20));
-        assert_eq!(traffic.dots.iter().filter(|dot| dot.sending).count(), 4);
-        assert_eq!(traffic.dots.iter().filter(|dot| !dot.sending).count(), 2);
         for sending in [false, true] {
             let dot = traffic
                 .dots
                 .iter()
                 .find(|dot| dot.sending == sending)
                 .unwrap();
-            let positions = |after| {
+            let along = |after| {
                 traffic
-                    .positions(&dot.key, dot.start + after)
-                    .find(|(direction, _)| *direction == sending)
+                    .flying(dot.start + Duration::from_millis(after))
+                    .find(|(flying, _)| std::ptr::eq(*flying, dot))
                     .unwrap()
                     .1
             };
-            let first = positions(Duration::from_millis(100));
-            let second = positions(Duration::from_millis(200));
-            assert_eq!(second > first, sending);
+            assert_eq!(along(200) > along(100), sending);
         }
-        // A newly arranged model for the same window cannot restart its dots.
-        sample.traffic.as_mut().unwrap().sampled = start + Duration::from_secs(5);
-        traffic.accept(
-            &sample,
-            start + Duration::from_secs(5),
-            Duration::from_secs(20),
-        );
-        assert!(traffic.dots.is_empty());
-        let mut restored = Traffic::default();
-        sample.traffic.as_mut().unwrap().sampled = start;
-        restored.accept(
-            &sample,
-            start + Duration::from_secs(5),
-            Duration::from_secs(20),
-        );
-        assert!(
-            restored.dots.is_empty(),
-            "A resumed target cannot catch up stale traffic"
-        );
     }
 
     #[test]
-    fn global_limit_includes_older_dots_and_quantum_falls_only_after_quiet_fade() {
+    fn the_dot_size_rises_at_once_and_falls_after_ten_quieter_seconds() {
         let start = Instant::now();
         let mut traffic = Traffic::default();
-        let heavy = model(
-            start,
-            0,
-            &[Bytes {
-                received: 128 * MIN_BYTES,
-                sent: 0,
-            }],
-        );
-        traffic.accept(&heavy, start, Duration::from_secs(4));
-        assert_eq!(traffic.dots.len(), MAX_DOTS);
-        let later = start + Duration::from_secs(1);
-        let heavy = model(
-            later,
-            1,
-            &[Bytes {
-                received: 128 * MIN_BYTES,
-                sent: 128 * MIN_BYTES,
-            }],
-        );
-        traffic.accept(&heavy, later, Duration::from_secs(4));
-        assert_eq!(traffic.dots.len(), MAX_DOTS);
-        assert!(traffic.dots.iter().any(|dot| dot.start < later));
-        let later = start + Duration::from_secs(5);
-        let heavy = model(
-            later,
-            2,
-            &[Bytes {
-                received: 1024 * MIN_BYTES,
-                sent: 512 * MIN_BYTES,
-            }],
-        );
-        traffic.accept(&heavy, later, Duration::from_secs(4));
-        assert!(traffic.dots.len() <= MAX_DOTS);
-        assert!(traffic.quantum > MIN_BYTES);
-        let quantum = traffic.quantum;
-        for (sequence, seconds) in [(3, 9), (4, 11), (5, 13)] {
-            let sampled = start + Duration::from_secs(seconds);
+        let mut accept = |sequence: u64, bytes: f64| {
+            let sampled = start + Duration::from_secs(sequence * WINDOW);
             traffic.accept(
-                &model(sampled, sequence, &[Bytes::default()]),
+                sample(sampled, sequence),
+                &[load(bytes, 0.0)],
+                AREA,
                 sampled,
-                Duration::from_secs(4),
             );
-            assert_eq!(
-                traffic.quantum,
-                if seconds < 13 { quantum } else { quantum / 2 }
-            );
+            traffic.size.unwrap()
+        };
+        let quiet = accept(0, 100_000.0);
+        let busy = accept(1, 100_000_000.0);
+        assert!(busy > quiet);
+        for sequence in 2..7 {
+            assert_eq!(accept(sequence, 100_000.0), busy);
+        }
+        assert!(accept(7, 100_000.0) < busy);
+    }
+
+    #[test]
+    fn a_smaller_dot_size_launches_only_the_dots_of_its_own_sample() {
+        let start = Instant::now();
+        let mut traffic = Traffic::default();
+        let mut launched = |sequence: u64, bytes: f64| {
+            let sampled = start + Duration::from_secs(sequence * WINDOW);
+            let loads = [load(bytes, 0.0)];
+            traffic.accept(sample(sampled, sequence), &loads, AREA, sampled);
+            let count = traffic.dots.iter().filter(|dot| dot.start >= sampled);
+            (count.count() as f64, traffic.size.unwrap() as f64)
+        };
+        let (_, busy) = launched(0, 100_000_000.0);
+        for sequence in 1..6 {
+            launched(sequence, 100_000.0);
+        }
+        let (count, size) = launched(6, 100_000.0);
+        assert!(size < busy);
+        assert!(count <= 100_000.0 / size + 1.0);
+    }
+
+    #[test]
+    fn a_late_sample_keeps_the_rate_and_makes_the_dots_larger() {
+        let start = Instant::now();
+        let accepted = |windows: u64| {
+            let mut traffic = Traffic::default();
+            let mut sample = sample(start, 0).unwrap();
+            sample.window.end = Duration::from_secs(windows * WINDOW);
+            let loads = [load(windows as f64 * 10_000_000.0, 0.0)];
+            traffic.accept(Some(sample), &loads, AREA, start);
+            (traffic.peak, traffic.size.unwrap())
+        };
+        let (rate, size) = accepted(1);
+        let (late_rate, late_size) = accepted(2);
+        assert_eq!(late_rate, rate);
+        assert!(late_size > size);
+    }
+
+    #[test]
+    fn dots_in_flight_stay_within_the_maximum_for_the_area() {
+        let start = Instant::now();
+        let mut traffic = Traffic::default();
+        let loads: Vec<_> = (0..60)
+            .map(|index| Load {
+                key: key(f64::from(index)),
+                ..load(1_000_000.0, 1_000_000.0)
+            })
+            .collect();
+        for sequence in 0..4 {
+            let sampled = start + Duration::from_secs(sequence * WINDOW);
+            traffic.accept(sample(sampled, sequence), &loads, 200_000.0, sampled);
+            for step in 0..20 {
+                let moment = sampled + Duration::from_millis(step * 100);
+                assert!(traffic.flying(moment).count() <= 20);
+            }
+            // Dots that land make room for new ones until the window ends.
+            let half = sampled + Duration::from_secs(WINDOW) / 2;
+            assert!(traffic.dots.iter().any(|dot| dot.start >= half));
         }
     }
 
     #[test]
-    fn distributed_destinations_share_the_groups_budget_without_duplicate_country_bytes() {
-        let start = Instant::now();
-        let mut model = model(
-            start,
-            0,
-            &[
-                Bytes {
-                    received: 2 * MIN_BYTES,
-                    sent: 0,
-                },
-                Bytes::default(),
-            ],
-        );
-        model.destinations[0].share = 0.5;
-        model.destinations[1].share = 0.5;
-        model.destinations[1].group = model.destinations[0].group;
-        let mut traffic = Traffic::default();
-        traffic.accept(&model, start, Duration::from_secs(20));
-        assert_eq!(traffic.dots.len(), 2);
-        for destination in &model.destinations {
-            assert_eq!(
-                traffic
-                    .dots
-                    .iter()
-                    .filter(|dot| dot.key == destination.key)
-                    .count(),
-                1
-            );
-        }
-    }
-
-    #[test]
-    fn a_quiet_route_eventually_earns_the_shared_quantum_under_sustained_load() {
-        let start = Instant::now();
-        let mut traffic = Traffic::default();
-        for sequence in 0..8 {
-            let sampled = start + Duration::from_secs(sequence * 4);
-            let model = model(
-                sampled,
-                sequence,
-                &[
-                    Bytes {
-                        received: 100 * 512 * 1024,
-                        sent: 0,
-                    },
-                    Bytes {
-                        received: 64 * 1024,
-                        sent: 0,
-                    },
-                ],
-            );
-            traffic.accept(&model, sampled, Duration::from_secs(20));
-            assert_eq!(traffic.quantum, 512 * 1024);
-            let key = &model.destinations[1].key;
-            assert_eq!(
-                traffic.dots.iter().filter(|dot| dot.key == *key).count(),
-                usize::from(sequence == 7)
-            );
+    fn sizes_step_by_a_half_and_a_third() {
+        for (needed, size) in [
+            (1.0, 1024),
+            (1025.0, 1536),
+            (1537.0, 2048),
+            (2049.0, 3072),
+            (100_000.0, 131_072),
+        ] {
+            assert_eq!(fit(needed), size);
         }
     }
 }

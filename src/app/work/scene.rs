@@ -14,8 +14,9 @@ use crate::{
     connections::{Process, ProcessId, Snapshot},
     geography::World,
     geolocation::{Geolocation, Location},
-    map::model::{Located, Model, TrafficSample},
+    map::model::{Located, Model, Places, TrafficSample},
 };
+use windows_numerics::Vector2;
 
 pub(crate) struct Request {
     pub id: u64,
@@ -25,10 +26,12 @@ pub(crate) struct Request {
     pub processes: Arc<HashMap<ProcessId, Process>>,
     pub excluded: Arc<[String]>,
     pub query: crate::app::exploration::Query,
+    pub chosen: Option<Places>,
     pub sampled: std::time::Instant,
     pub cities: bool,
     pub meridian: f32,
     pub scale: f32,
+    pub shown: Vector2,
     pub version: u64,
 }
 
@@ -57,13 +60,18 @@ pub(super) fn run(
         }
         let visible =
             super::filter::visible(&request.snapshot, &request.processes, &request.excluded);
+        // Destinations keep their landings while only the connections change.
+        let retained = previous.as_ref().is_some_and(|old| {
+            Arc::ptr_eq(&old.world, &request.world)
+                && old.source == request.source
+                && old.cities == request.cities
+                && old.meridian == request.meridian
+                && old.scale == request.scale
+                && old.shown == request.shown
+                && old.version == request.version
+        });
         let changed = previous.as_ref().is_none_or(|old| {
-            !Arc::ptr_eq(&old.world, &request.world)
-                || old.source != request.source
-                || old.cities != request.cities
-                || old.meridian != request.meridian
-                || old.scale != request.scale
-                || old.version != request.version
+            !retained
                 || old.excluded != request.excluded
                 || old.processes != request.processes
                 || old.snapshot.interval != request.snapshot.interval
@@ -114,6 +122,11 @@ pub(super) fn run(
                 request.meridian,
                 request.scale,
             );
+            model.merge(
+                request.meridian,
+                request.shown,
+                retained.then_some(prepared.as_ref()),
+            );
             model.traffic = Some(TrafficSample {
                 source: request.source,
                 window: request.snapshot.interval,
@@ -121,17 +134,21 @@ pub(super) fn run(
             });
             prepared = Arc::new(model);
         }
+        let mut rows = Rows::prepare_filtered(
+            &visible,
+            Some(&prepared),
+            &request.processes,
+            Some(&cache),
+            &request.query,
+        );
+        if let Some(chosen) = &request.chosen {
+            rows.include(chosen);
+        }
         if !reporter.send(Reply::Scene {
             traffic: super::traffic::describe(&visible, &request.processes, &cache),
             id: request.id,
             model: Arc::clone(&prepared),
-            rows: Arc::new(Rows::prepare_filtered(
-                &visible,
-                Some(&prepared),
-                &request.processes,
-                Some(&cache),
-                &request.query,
-            )),
+            rows: Arc::new(rows),
             at: request.snapshot.interval.end,
             sampled: request.sampled,
         }) {

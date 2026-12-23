@@ -77,6 +77,9 @@ impl Default for Map {
 #[derive(Default)]
 struct State {
     viewport: Viewport,
+    // When the view last moved, and the scale it last rested at.
+    moved: Option<Instant>,
+    shown: Vector2,
     navigation: Navigation,
     world: Option<Arc<World>>,
     origin: Option<Point>,
@@ -90,8 +93,29 @@ struct State {
     revision: u64,
 }
 
+// Rebuilding detail or merging places at every step of a zoom or pan would be
+// thrown away by the next step, so both wait until the view has stayed this long.
+const REST: Duration = Duration::from_millis(250);
+
+impl State {
+    /// The time left until a moving view rests.
+    fn rest(&self) -> Option<Duration> {
+        REST.checked_sub(self.moved?.elapsed())
+            .filter(|left| !left.is_zero())
+    }
+
+    fn selects(&self, inspection: &Inspection, destination: &model::Destination) -> bool {
+        inspection
+            .selected
+            .as_ref()
+            .is_some_and(|selected| self.model.holds(destination, selected.places()))
+    }
+}
+
 pub struct Prepared {
     pub viewport: Viewport,
+    /// The time left until the view rests; none while it does.
+    pub rest: Option<Duration>,
     pub world: Option<Arc<World>>,
     pub model: Arc<model::Model>,
     pub origin: Option<Point>,
@@ -134,7 +158,23 @@ pub struct Speeds {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Inspection {
     pub pointed: Option<model::DestinationKey>,
-    pub selected: Option<model::Place>,
+    pub selected: Option<Selection>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub enum Selection {
+    /// Chosen on the map, where its arcs stand out.
+    Map(model::Places),
+    /// The places of the selected table row; the map fades every other place.
+    Row(model::Places),
+}
+
+impl Selection {
+    pub fn places(&self) -> &model::Places {
+        match self {
+            Self::Map(places) | Self::Row(places) => places,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -398,47 +438,52 @@ impl Map {
     }
 
     pub fn hit(&self, position: Vector2) -> Option<model::DestinationKey> {
-        let state = self.state.borrow();
-        let now = state.sampled.map_or(Duration::ZERO, |(at, sampled)| {
-            at.saturating_add(sampled.elapsed())
-        });
         self.renderer.borrow().as_ref()?.hit_target(
             self.target.get()?,
-            &state.viewport,
+            &self.state.borrow().viewport,
             position,
-            now,
-            state.highlight?,
-            state.appearance.static_marks(),
         )
     }
 
-    pub fn place(&self, key: &model::DestinationKey) -> Option<model::Place> {
+    pub fn places(&self, key: &model::DestinationKey) -> Option<model::Places> {
         let state = self.state.borrow();
         let destination = state
             .model
             .destinations
             .iter()
-            .find(|destination| destination.key == *key)?;
-        Some(state.model.groups[destination.group].place.clone())
+            .find(|destination| destination.landing.key == *key)?;
+        Some(state.model.places(destination))
     }
 
-    pub fn has_place(&self, place: &model::Place) -> bool {
+    pub fn has_any(&self, places: &[model::Place]) -> bool {
         self.state
             .borrow()
             .model
             .groups
             .iter()
-            .any(|group| group.place == *place)
+            .any(|group| places.contains(&group.place))
     }
 
-    pub(crate) fn place_name(&self, place: &model::Place) -> Option<String> {
-        self.state
-            .borrow()
-            .model
-            .groups
-            .iter()
-            .find(|group| group.place == *place)
-            .map(model::Group::name)
+    pub(crate) fn places_name(&self, places: &[model::Place]) -> Option<String> {
+        self.state.borrow().model.name(places)
+    }
+
+    /// The scale that places are merged for, in DIPs per degree of longitude
+    /// and latitude.
+    pub fn shown(&self) -> Vector2 {
+        self.state.borrow().shown
+    }
+
+    /// Takes the scale of a view that has come to rest. Returns whether it
+    /// changed, so the places must be merged again.
+    pub fn settle(&self) -> bool {
+        let mut state = self.state.borrow_mut();
+        let shown = state.viewport.axis_scale();
+        if state.shown == shown || state.navigation.panning() || state.rest().is_some() {
+            return false;
+        }
+        state.shown = shown;
+        true
     }
 
     pub fn describe(&self, inspection: &Inspection) -> Option<String> {
@@ -447,12 +492,13 @@ impl Map {
             .model
             .destinations
             .iter()
-            .find(|destination| inspection.pointed.as_ref() == Some(&destination.key))
+            .find(|destination| inspection.pointed.as_ref() == Some(&destination.landing.key))
             .or_else(|| {
-                state.model.destinations.iter().find(|destination| {
-                    inspection.selected.as_ref()
-                        == Some(&state.model.groups[destination.group].place)
-                })
+                state
+                    .model
+                    .destinations
+                    .iter()
+                    .find(|destination| state.selects(inspection, destination))
             })?;
         Some(state.model.describe(destination))
     }
@@ -471,11 +517,11 @@ impl Map {
             .destinations
             .iter()
             .filter(|destination| {
-                let group = &state.model.groups[destination.group];
-                highlight.opacity(group.introduced, now, state.appearance.static_marks()) > 0.0
-                    || group
-                        .rates
-                        .is_some_and(|rates| rates.received + rates.sent > 0.0)
+                state.model.groups_of(destination).any(|group| {
+                    group.active > 0
+                        || highlight.opacity(group.introduced, now, state.appearance.static_marks())
+                            > 0.0
+                })
             })
             .collect();
         if destinations.is_empty() {
@@ -483,12 +529,11 @@ impl Map {
         }
         let current = destinations
             .iter()
-            .position(|destination| inspection.pointed.as_ref() == Some(&destination.key))
+            .position(|destination| inspection.pointed.as_ref() == Some(&destination.landing.key))
             .or_else(|| {
-                destinations.iter().position(|destination| {
-                    inspection.selected.as_ref()
-                        == Some(&state.model.groups[destination.group].place)
-                })
+                destinations
+                    .iter()
+                    .position(|destination| state.selects(inspection, destination))
             });
         let index = match current {
             Some(index) if backwards => (index + destinations.len() - 1) % destinations.len(),
@@ -496,7 +541,7 @@ impl Map {
             None if backwards => destinations.len() - 1,
             None => 0,
         };
-        Some(destinations[index].key.clone())
+        Some(destinations[index].landing.key.clone())
     }
 
     pub fn reveal(&self, key: &model::DestinationKey) -> Update {
@@ -506,8 +551,8 @@ impl Map {
                 .model
                 .destinations
                 .iter()
-                .find(|destination| destination.key == *key)
-                .map(|destination| destination.point)
+                .find(|destination| destination.landing.key == *key)
+                .map(|destination| destination.landing.point)
         };
         point.map_or(
             Update {
@@ -525,11 +570,8 @@ impl Map {
                 .model
                 .destinations
                 .iter()
-                .find(|destination| {
-                    inspection.selected.as_ref()
-                        == Some(&state.model.groups[destination.group].place)
-                })
-                .map(|destination| destination.key.clone())
+                .find(|destination| state.selects(inspection, destination))
+                .map(|destination| destination.landing.key.clone())
         });
         if let Some(key) = &key {
             self.reveal(key);
@@ -542,10 +584,10 @@ impl Map {
                         .model
                         .destinations
                         .iter()
-                        .find(|destination| destination.key == *key)
+                        .find(|destination| destination.landing.key == *key)
                 })
                 .map_or(state.viewport.offset, |destination| {
-                    state.viewport.screen(destination.point)
+                    state.viewport.screen(destination.landing.point)
                 })
         };
         self.input(Input::Zoom { steps, anchor })
@@ -570,6 +612,7 @@ impl Map {
         let capture = navigation.input(viewport, input);
         let changed = state.viewport != before;
         if changed {
+            state.moved = Some(Instant::now());
             state.revision += 1;
         }
         Update { changed, capture }
@@ -597,6 +640,7 @@ impl Map {
             f64::from(width) * 96.0 / f64::from(dpi),
             f64::from(height) * 96.0 / f64::from(dpi),
         );
+        state.shown = state.viewport.axis_scale();
         state.revision += 1;
         Update {
             changed: true,
@@ -650,6 +694,7 @@ impl Map {
         let state = self.state.borrow();
         Prepared {
             viewport: state.viewport,
+            rest: state.rest(),
             world: state.world.clone(),
             model: Arc::clone(&state.model),
             origin: state.origin,

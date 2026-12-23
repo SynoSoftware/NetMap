@@ -9,15 +9,21 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::{
-                    D2D1_ALPHA_MODE_IGNORE, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
-                    D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_ALTERNATE, D2D1_PIXEL_FORMAT,
+                    D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
+                    D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_ALTERNATE, D2D1_GRADIENT_STOP,
+                    D2D1_PIXEL_FORMAT,
                 },
                 D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
-                D2D1_BITMAP_PROPERTIES1, D2D1_DEVICE_CONTEXT_OPTIONS_NONE,
-                D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND,
-                D2D1_STROKE_STYLE_PROPERTIES1, D2D1_STROKE_TRANSFORM_TYPE_FIXED, D2D1CreateFactory,
-                ID2D1Bitmap1, ID2D1DeviceContext3, ID2D1Factory1, ID2D1GeometryRealization,
-                ID2D1Image, ID2D1PathGeometry1, ID2D1SolidColorBrush, ID2D1StrokeStyle1,
+                D2D1_BITMAP_PROPERTIES1, D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT, D2D1_COLOR_SPACE_SRGB,
+                D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_EXTEND_MODE_CLAMP,
+                D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR,
+                D2D1_LINE_JOIN_ROUND, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+                D2D1_STROKE_STYLE_PROPERTIES1, D2D1CreateFactory, ID2D1Bitmap1,
+                ID2D1DeviceContext3, ID2D1Factory1, ID2D1GeometryRealization,
+                ID2D1GradientStopCollection1, ID2D1Image, ID2D1PathGeometry1,
+                ID2D1RadialGradientBrush, ID2D1SolidColorBrush, ID2D1StrokeStyle1,
             },
             Direct3D::{
                 D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -47,7 +53,6 @@ pub struct Device {
     pub mode: &'static str,
     pub land: ID2D1SolidColorBrush,
     pub edge: ID2D1SolidColorBrush,
-    pub fixed_stroke: ID2D1StrokeStyle1,
     rounded: ID2D1StrokeStyle1,
     d3d: ID3D11Device,
     swap_factory: IDXGIFactory2,
@@ -114,15 +119,10 @@ impl Device {
             let palette = crate::map::Palette::default();
             let land = context.CreateSolidColorBrush(&palette.land, None)?;
             let edge = context.CreateSolidColorBrush(&palette.edge, None)?;
-            let style = D2D1_STROKE_STYLE_PROPERTIES1 {
-                lineJoin: D2D1_LINE_JOIN_ROUND,
-                ..Default::default()
-            };
-            let rounded = factory.CreateStrokeStyle(&style, None)?;
-            let fixed_stroke = factory.CreateStrokeStyle(
+            let rounded = factory.CreateStrokeStyle(
                 &D2D1_STROKE_STYLE_PROPERTIES1 {
-                    transformType: D2D1_STROKE_TRANSFORM_TYPE_FIXED,
-                    ..style
+                    lineJoin: D2D1_LINE_JOIN_ROUND,
+                    ..Default::default()
                 },
                 None,
             )?;
@@ -134,7 +134,6 @@ impl Device {
                 land,
                 edge,
                 rounded,
-                fixed_stroke,
                 d3d: device,
                 swap_factory,
                 immediate: immediate.unwrap(),
@@ -334,6 +333,103 @@ impl Device {
         &self.immediate
     }
 
+    /// Draws into a cleared `layer` instead of the window, within the frame.
+    pub fn draw_into(&self, layer: &ID2D1Bitmap1, draw: impl FnOnce() -> Result<()>) -> Result<()> {
+        // SAFETY: BeginDraw is live on this thread. The window's target returns
+        // even when drawing into the layer fails.
+        unsafe {
+            let window = self.context.GetTarget()?;
+            self.context.SetTarget(layer);
+            self.context.SetTransform(&Matrix3x2::identity());
+            self.context.Clear(Some(&D2D1_COLOR_F::default()));
+            let drawn = draw();
+            self.context.SetTransform(&Matrix3x2::identity());
+            self.context.SetTarget(&window);
+            drawn
+        }
+    }
+
+    pub fn draw_bitmap(&self, bitmap: &ID2D1Bitmap1, transform: &Matrix3x2) {
+        // SAFETY: BeginDraw is live, and the bitmap belongs to this device.
+        unsafe {
+            self.context.SetTransform(transform);
+            self.context.DrawBitmap(
+                bitmap,
+                None,
+                1.0,
+                D2D1_INTERPOLATION_MODE_LINEAR,
+                None,
+                None,
+            );
+            self.context.SetTransform(&Matrix3x2::identity());
+        }
+    }
+
+    /// A transparent bitmap that can be drawn into and drawn, in pixels.
+    pub fn bitmap(&self, width: u32, height: u32) -> Result<ID2D1Bitmap1> {
+        // SAFETY: Creation reads only the local properties.
+        unsafe {
+            self.context.CreateBitmap(
+                D2D_SIZE_U { width, height },
+                None,
+                0,
+                &D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: self.dpi(),
+                    dpiY: self.dpi(),
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+                    ..Default::default()
+                },
+            )
+        }
+    }
+
+    pub fn stops(&self, stops: &[(f32, D2D1_COLOR_F)]) -> Result<ID2D1GradientStopCollection1> {
+        let stops: Vec<_> = stops
+            .iter()
+            .map(|&(position, color)| D2D1_GRADIENT_STOP { position, color })
+            .collect();
+        // SAFETY: Creation copies the bounded slice.
+        unsafe {
+            self.context.CreateGradientStopCollection(
+                &stops,
+                D2D1_COLOR_SPACE_SRGB,
+                D2D1_COLOR_SPACE_SRGB,
+                D2D1_BUFFER_PRECISION_8BPC_UNORM,
+                D2D1_EXTEND_MODE_CLAMP,
+                D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT,
+            )
+        }
+    }
+
+    pub fn radial(
+        &self,
+        center: Vector2,
+        radius: Vector2,
+        stops: &ID2D1GradientStopCollection1,
+    ) -> Result<ID2D1RadialGradientBrush> {
+        // SAFETY: The brush retains the stop collection of the same device.
+        unsafe {
+            self.context.CreateRadialGradientBrush(
+                &D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES {
+                    center,
+                    gradientOriginOffset: Vector2::zero(),
+                    radiusX: radius.X,
+                    radiusY: radius.Y,
+                },
+                None,
+                stops,
+            )
+        }
+    }
+
+    pub fn dpi(&self) -> f32 {
+        self.size.2 as f32
+    }
+
     pub fn border_width(&self) -> f32 {
         0.5f32.max(96.0 / self.size.2 as f32)
     }
@@ -391,6 +487,11 @@ impl Device {
 pub struct Stroke {
     pub geometry: ID2D1GeometryRealization,
     pub scale: Vector2,
+}
+
+pub fn alpha(mut color: D2D1_COLOR_F, opacity: f32) -> D2D1_COLOR_F {
+    color.a *= opacity;
+    color
 }
 
 impl Drop for Device {

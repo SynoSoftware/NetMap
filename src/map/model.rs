@@ -1,8 +1,8 @@
-// Ported from TinyTorrent2 MapModel.cs at 95be5335eff5261d4f94b2e77a4bc0db0dcbf151.
+// Ported from TinyTorrent2 MapModel.cs at a04fa9c4ffb40922b1932cc07ad4e02eb43ff3ef.
 // This Source Code Form is subject to the Mozilla Public License, v. 2.0.
 // If a copy was not distributed with this file, obtain one at https://mozilla.org/MPL/2.0/.
 
-use super::viewport::wrap;
+use super::viewport::project;
 use crate::{
     connections::{Bytes, Observation, ObservationId, Rates, Window},
     geography::{Area, Point, World},
@@ -10,6 +10,7 @@ use crate::{
 };
 use std::{
     collections::{HashMap, HashSet},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use windows_numerics::Vector2;
@@ -51,7 +52,11 @@ impl Place {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+/// The places one destination shows, its landing first. Never empty.
+pub type Places = Arc<[Place]>;
+
+// The order settles which of two equally busy places a destination lands at.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct DestinationKey {
     code: Box<str>,
     coordinates: (u64, u64),
@@ -70,9 +75,6 @@ pub struct Group {
     pub estimated: bool,
     pub observations: Vec<ObservationId>,
     pub active: usize,
-    pub receiving: usize,
-    pub sending: usize,
-    pub unknown: usize,
     pub rates: Option<Rates>,
     pub bytes: Bytes,
     pub partial: bool,
@@ -89,9 +91,6 @@ impl Group {
             estimated: !cities,
             observations: Vec::new(),
             active: 0,
-            receiving: 0,
-            sending: 0,
-            unknown: 0,
             rates: None,
             bytes: Bytes::default(),
             partial: false,
@@ -107,15 +106,7 @@ impl Group {
         self.bytes.sent += observation.bytes.sent;
         self.estimated |= location.point.is_none();
         self.introduced = self.introduced.max(observation.introduced);
-        match observation.rates {
-            Some(rates) if rates.received > rates.sent => self.receiving += 1,
-            Some(rates) if rates.sent > rates.received => self.sending += 1,
-            _ => self.unknown += 1,
-        }
-        if observation
-            .rates
-            .is_some_and(|rates| rates.received + rates.sent > 0.0)
-        {
+        if observation.rates.is_some_and(|rates| rates.total() > 0.0) {
             self.active += 1;
         }
         if let Some(rates) = observation.rates {
@@ -145,14 +136,39 @@ impl Group {
     }
 }
 
+/// Where a group places its connections: its coordinate, or one region of its
+/// estimated distribution.
 #[derive(Debug)]
-pub struct Destination {
+pub struct Placement {
     pub key: DestinationKey,
     pub group: usize,
     pub point: Point,
     pub share: f64,
     pub area: Option<Box<str>>,
     pub rank: usize,
+}
+
+/// What the map shows at one point: the placements too close to tell apart at
+/// the shown zoom. Its arc and light stand for all of them, at the landing.
+#[derive(Debug)]
+pub struct Destination {
+    pub landing: Placement,
+    pub others: Vec<Placement>,
+}
+
+impl From<Placement> for Destination {
+    fn from(landing: Placement) -> Self {
+        Self {
+            landing,
+            others: Vec::new(),
+        }
+    }
+}
+
+impl Destination {
+    pub fn members(&self) -> impl Iterator<Item = &Placement> {
+        std::iter::once(&self.landing).chain(&self.others)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -252,58 +268,198 @@ impl Model {
             if !group.estimated || country.is_none_or(|country| country.areas.is_empty()) {
                 model
                     .destinations
-                    .push(destination(index, group, group.point, 1.0, None, 0));
+                    .push(placement(index, group, group.point, 1.0, None, 0).into());
                 continue;
             }
             group.regions = regions(&country.unwrap().areas, meridian, scale);
             let used = &group.regions[..reach(&group.regions, group.active.max(1))];
             let total: f64 = used.iter().map(|region| region.population).sum();
             for (rank, region) in used.iter().enumerate() {
-                model.destinations.push(destination(
-                    index,
-                    group,
-                    region.point,
-                    region.population / total,
-                    Some(region.name.clone()),
-                    rank,
-                ));
+                model.destinations.push(
+                    placement(
+                        index,
+                        group,
+                        region.point,
+                        region.population / total,
+                        Some(region.name.clone()),
+                        rank,
+                    )
+                    .into(),
+                );
             }
         }
         model
     }
 
-    pub fn marks(&self, selected: &HashSet<ObservationId>) -> HashMap<Place, usize> {
-        let mut marks = HashMap::new();
-        for destination in &self.destinations {
-            let group = &self.groups[destination.group];
-            if marks.contains_key(&group.place) {
-                continue;
-            }
-            let count = group
-                .observations
+    /// Shows placements closer than `GROUPING` on the map drawn at `shown` DIPs
+    /// per degree of longitude and latitude as one destination. Each takes the
+    /// nearest landing in reach or becomes a landing, most connections first,
+    /// so a line of close places cannot chain into one. `previous` is the model
+    /// on screen when it was merged for the same view and places: its landings
+    /// stay, so changing connection counts never move an arc.
+    pub fn merge(&mut self, meridian: f32, shown: Vector2, previous: Option<&Model>) {
+        if shown.X <= 0.0 {
+            // A map without a size shows nothing to tell apart.
+            return;
+        }
+        let placements: Vec<_> = std::mem::take(&mut self.destinations)
+            .into_iter()
+            .flat_map(|destination| std::iter::once(destination.landing).chain(destination.others))
+            .collect();
+        let mut landings = Landings {
+            positions: placements
                 .iter()
-                .filter(|id| selected.contains(id))
-                .count();
-            if count > 0 {
-                marks.insert(
-                    group.place.clone(),
-                    if group.regions.is_empty() {
-                        1
-                    } else {
-                        reach(&group.regions, count)
-                    },
-                );
+                .map(|placement| project(placement.point, meridian) * shown)
+                .collect(),
+            cells: HashMap::new(),
+        };
+        let mut landing = vec![None; placements.len()];
+        if let Some(previous) = previous {
+            let indices: HashMap<_, _> = placements
+                .iter()
+                .enumerate()
+                .map(|(index, placement)| (&placement.key, index))
+                .collect();
+            for destination in &previous.destinations {
+                let Some(&kept) = indices.get(&destination.landing.key) else {
+                    continue;
+                };
+                for member in destination.members() {
+                    if let Some(&index) = indices.get(&member.key) {
+                        landing[index] = Some(kept);
+                    }
+                }
+                landings.add(kept);
             }
         }
-        marks
+        let connections = |index: usize| {
+            let placement: &Placement = &placements[index];
+            self.groups[placement.group].observations.len() as f64 * placement.share
+        };
+        let mut unplaced: Vec<_> = (0..placements.len())
+            .filter(|&index| landing[index].is_none())
+            .collect();
+        unplaced.sort_by(|&a, &b| {
+            connections(b)
+                .total_cmp(&connections(a))
+                .then_with(|| placements[a].key.cmp(&placements[b].key))
+        });
+        for index in unplaced {
+            landing[index] = landings.nearest(index).or_else(|| {
+                landings.add(index);
+                Some(index)
+            });
+        }
+        // Destinations and their members keep the order of the placements.
+        let mut destinations: HashMap<usize, usize> = HashMap::new();
+        let mut others = Vec::new();
+        for (index, placement) in placements.into_iter().enumerate() {
+            match landing[index] {
+                Some(at) if at != index => others.push((at, placement)),
+                _ => {
+                    destinations.insert(index, self.destinations.len());
+                    self.destinations.push(placement.into());
+                }
+            }
+        }
+        for (at, placement) in others {
+            self.destinations[destinations[&at]].others.push(placement);
+        }
+    }
+
+    /// The rates a destination's arc shows: each member's share of its group's.
+    pub fn rates(&self, destination: &Destination) -> Option<Rates> {
+        destination
+            .members()
+            .filter_map(|member| Some((self.groups[member.group].rates?, member.share)))
+            .fold(None, |total, (rates, share)| {
+                let total = total.unwrap_or(Rates {
+                    received: 0.0,
+                    sent: 0.0,
+                });
+                Some(Rates {
+                    received: total.received + rates.received * share,
+                    sent: total.sent + rates.sent * share,
+                })
+            })
+    }
+
+    /// The bytes received and sent that a destination's arc shows, shared alike.
+    pub fn bytes(&self, destination: &Destination) -> (f64, f64) {
+        destination
+            .members()
+            .fold((0.0, 0.0), |(received, sent), member| {
+                let bytes = self.groups[member.group].bytes;
+                (
+                    received + bytes.received as f64 * member.share,
+                    sent + bytes.sent as f64 * member.share,
+                )
+            })
+    }
+
+    /// The destination's groups, each once although an estimated group can
+    /// place several of its regions there.
+    pub fn groups_of<'a>(
+        &'a self,
+        destination: &'a Destination,
+    ) -> impl Iterator<Item = &'a Group> {
+        let mut seen = HashSet::new();
+        destination
+            .members()
+            .filter(move |member| seen.insert(member.group))
+            .map(|member| &self.groups[member.group])
+    }
+
+    pub fn places(&self, destination: &Destination) -> Places {
+        self.groups_of(destination)
+            .map(|group| group.place.clone())
+            .collect()
+    }
+
+    pub fn holds(&self, destination: &Destination, places: &[Place]) -> bool {
+        destination
+            .members()
+            .any(|member| places.contains(&self.groups[member.group].place))
+    }
+
+    /// The first place's name, with the number of the others.
+    pub fn name(&self, places: &[Place]) -> Option<String> {
+        let name = self
+            .groups
+            .iter()
+            .find(|group| Some(&group.place) == places.first())?
+            .name();
+        Some(match places.len() {
+            1 => name,
+            2 => format!("{name} and 1 more place"),
+            count => format!("{name} and {} more places", count - 1),
+        })
     }
 
     pub fn describe(&self, destination: &Destination) -> String {
-        let group = &self.groups[destination.group];
-        let rates = group.rates.map_or_else(
+        let mut connections = 0;
+        let mut active = 0;
+        let mut rates: Option<Rates> = None;
+        let mut partial = false;
+        let mut estimated = false;
+        for group in self.groups_of(destination) {
+            connections += group.observations.len();
+            active += group.active;
+            partial |= group.partial;
+            estimated |= group.estimated;
+            if let Some(measured) = group.rates {
+                let total = rates.get_or_insert(Rates {
+                    received: 0.0,
+                    sent: 0.0,
+                });
+                total.received += measured.received;
+                total.sent += measured.sent;
+            }
+        }
+        let rates = rates.map_or_else(
             || "Receive: Unavailable\nSend: Unavailable".to_string(),
             |rates| {
-                let partial = if group.partial {
+                let partial = if partial {
                     "\nMeasurement: Partial traffic"
                 } else {
                     ""
@@ -315,39 +471,69 @@ impl Model {
                 )
             },
         );
-        let precision = destination.area.as_ref().map_or_else(
-            || {
-                if group.estimated {
-                    "Approximate country location".to_string()
-                } else {
-                    "Approximate city location".to_string()
-                }
-            },
-            |area| {
-                format!(
-                    "Country estimate near {area}\nShare: {:.0}% of grouped traffic",
-                    destination.share * 100.0
-                )
-            },
-        );
+        let precision = match &destination.landing.area {
+            // Only one region names where an estimate places its share.
+            Some(area) if destination.others.is_empty() => format!(
+                "Country estimate near {area}\nShare: {:.0}% of grouped traffic",
+                destination.landing.share * 100.0
+            ),
+            _ if estimated => "Approximate country location".to_string(),
+            _ => "Approximate city location".to_string(),
+        };
         format!(
-            "{}\nConnections: {} • Active: {}\n{rates}\nAccuracy: {precision}",
-            group.name(),
-            group.observations.len(),
-            group.active
+            "{}\nConnections: {connections} • Active: {active}\n{rates}\nAccuracy: {precision}",
+            self.name(&self.places(destination)).unwrap_or_default(),
         )
     }
 }
 
-fn destination(
+// Destinations closer than this many DIPs would draw arcs that cannot be told
+// apart, so they show as one. This is TinyTorrent2's Small place grouping.
+const GROUPING: f32 = 4.0;
+
+/// Finds the landings near a point in a grid of `GROUPING`-sized cells, because
+/// the placements can number in the thousands.
+struct Landings {
+    positions: Vec<Vector2>,
+    cells: HashMap<(i32, i32), Vec<usize>>,
+}
+
+impl Landings {
+    fn cell(&self, index: usize) -> (i32, i32) {
+        let position = self.positions[index] / GROUPING;
+        (position.X.floor() as i32, position.Y.floor() as i32)
+    }
+
+    fn add(&mut self, index: usize) {
+        let cell = self.cell(index);
+        self.cells.entry(cell).or_default().push(index);
+    }
+
+    fn nearest(&self, index: usize) -> Option<usize> {
+        let (column, row) = self.cell(index);
+        (column - 1..=column + 1)
+            .flat_map(|column| (row - 1..=row + 1).map(move |row| (column, row)))
+            .filter_map(|cell| self.cells.get(&cell))
+            .flatten()
+            .map(|&landing| {
+                let apart = self.positions[landing] - self.positions[index];
+                (landing, apart.length_squared())
+            })
+            .filter(|&(_, apart)| apart < GROUPING * GROUPING)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(landing, _)| landing)
+    }
+}
+
+fn placement(
     index: usize,
     group: &Group,
     point: Point,
     share: f64,
     area: Option<Box<str>>,
     rank: usize,
-) -> Destination {
-    Destination {
+) -> Placement {
+    Placement {
         key: DestinationKey {
             code: group.place.code.clone(),
             coordinates: coordinates(point),
@@ -365,10 +551,7 @@ fn regions(areas: &[Area], meridian: f32, scale: f32) -> Vec<Region> {
     let mut regions: Vec<Region> = Vec::new();
     let mut positions: Vec<Vector2> = Vec::new();
     for area in areas {
-        let position = Vector2::new(
-            wrap((area.point.longitude - f64::from(meridian)) as f32, 0.0),
-            -area.point.latitude as f32,
-        ) * scale;
+        let position = project(area.point, meridian) * scale;
         if let Some(index) = positions
             .iter()
             .position(|&other| (other - position).length_squared().sqrt() < 25.0)
@@ -412,8 +595,85 @@ mod tests {
     use super::*;
     use crate::connections::{Bytes, Endpoint, Life, ProcessId, TcpState, Tuple};
 
+    // One place per longitude, holding the given number of connections.
+    fn places(counts: &[(f64, usize)]) -> Model {
+        let mut model = Model::default();
+        for (index, &(longitude, count)) in counts.iter().enumerate() {
+            let point = Point {
+                latitude: 0.0,
+                longitude,
+            };
+            let location = Location {
+                code: "US".into(),
+                country: "United States".into(),
+                city: Some(format!("City {index}").into()),
+                point: Some(point),
+            };
+            let mut group = Group::new(&location, point, true);
+            group.observations = (0..count as u64).map(ObservationId).collect();
+            group.rates = Some(Rates {
+                received: 1.0,
+                sent: 2.0,
+            });
+            model
+                .destinations
+                .push(placement(index, &group, point, 1.0, None, 0).into());
+            model.groups.push(group);
+        }
+        model
+    }
+
+    fn shown(model: &Model) -> Vec<(f64, usize)> {
+        model
+            .destinations
+            .iter()
+            .map(|destination| {
+                (
+                    destination.landing.point.longitude,
+                    destination.others.len(),
+                )
+            })
+            .collect()
+    }
+
     #[test]
-    fn missing_measurements_preserve_known_group_rates_and_marker_counts() {
+    fn close_places_show_as_one_at_the_busiest_without_chaining() {
+        let mut model = places(&[(0.0, 1), (3.0, 5), (6.0, 1), (9.0, 2)]);
+        model.merge(0.0, Vector2::one(), None);
+        // 0 and 6 join 3; 9 lies 6 DIPs from it although 6 lies between them.
+        assert_eq!(shown(&model), [(3.0, 2), (9.0, 0)]);
+        let busiest = &model.destinations[0];
+        assert_eq!(
+            model.rates(busiest),
+            Some(Rates {
+                received: 3.0,
+                sent: 6.0,
+            })
+        );
+        assert_eq!(
+            model.name(&model.places(busiest)).unwrap(),
+            "City 1, United States and 2 more places"
+        );
+        // Twice the scale tells the places apart.
+        let mut zoomed = places(&[(0.0, 1), (3.0, 5), (6.0, 1), (9.0, 2)]);
+        zoomed.merge(0.0, Vector2::one() * 2.0, None);
+        assert_eq!(shown(&zoomed), [(0.0, 0), (3.0, 0), (6.0, 0), (9.0, 0)]);
+    }
+
+    #[test]
+    fn a_landing_stays_while_it_shows_although_another_place_grows_busier() {
+        let mut before = places(&[(0.0, 5), (3.0, 1)]);
+        before.merge(0.0, Vector2::one(), None);
+        let mut after = places(&[(0.0, 1), (3.0, 9)]);
+        after.merge(0.0, Vector2::one(), Some(&before));
+        assert_eq!(shown(&after), [(0.0, 1)]);
+        let mut without = places(&[(3.0, 9)]);
+        without.merge(0.0, Vector2::one(), Some(&before));
+        assert_eq!(shown(&without), [(3.0, 0)]);
+    }
+
+    #[test]
+    fn missing_measurements_preserve_known_group_rates() {
         let point = Point {
             latitude: 10.0,
             longitude: 20.0,
@@ -473,11 +733,6 @@ mod tests {
                 assert!(group.partial);
             }
         }
-        assert_eq!((group.receiving, group.sending, group.unknown), (1, 1, 4));
-        assert_eq!(
-            group.receiving + group.sending + group.unknown,
-            group.observations.len()
-        );
         assert_eq!(group.active, 3);
         assert_eq!(
             group.rates,
