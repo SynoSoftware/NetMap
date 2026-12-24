@@ -10,6 +10,8 @@ pub(crate) struct Palettes {
     pub system: Palette,
     pub light: Palette,
     pub dark: Palette,
+    /// Whether the person lets Windows show transparency.
+    pub transparency: bool,
 }
 
 pub(super) fn read() -> Result<Palettes> {
@@ -40,6 +42,7 @@ pub(super) fn read() -> Result<Palettes> {
             system: if dark { dark_palette } else { light },
             light,
             dark: dark_palette,
+            transparency: settings.AdvancedEffectsEnabled()?,
         })
     })();
     // SAFETY: All apartment-affine objects were scoped inside the closure.

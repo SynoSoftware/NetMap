@@ -1,8 +1,5 @@
 use super::{ConnectionCommand, ConnectionUpdate, Reporter};
-use crate::{
-    app::exploration::Rows,
-    connections::{Collector, Highlight, etw, pipe},
-};
+use crate::connections::{Collector, Highlight, Publication, etw, pipe};
 use std::{
     sync::{
         Arc, Mutex,
@@ -19,17 +16,22 @@ pub(crate) enum Source {
     Broker(GUID),
 }
 
+/// A map on the desktop shows this much time as one sample. Each update costs a
+/// new map, and a background does not need one every two seconds. Samples take a
+/// little over two seconds, so this joins three of them.
+const BACKGROUND_SAMPLE: Duration = Duration::from_millis(5500);
+
 type Latest = Arc<Mutex<Option<Result<ConnectionUpdate, String>>>>;
 
 /// One worker chooses the available source. Both roles use the same Collector;
 /// switching source retires old identities and never merges measurement clocks.
 pub(super) fn run(
     mut highlight: Highlight,
-    mut excluded: Arc<[String]>,
     requests: mpsc::Receiver<ConnectionCommand>,
     consumers: mpsc::SyncSender<(u64, etw::Consumer)>,
     latest: Latest,
     reporter: Reporter,
+    background: Arc<AtomicBool>,
     retired: Arc<AtomicBool>,
 ) {
     let mut collector: Option<Collector> = None;
@@ -37,20 +39,13 @@ pub(super) fn run(
     let mut generation = 0u64;
     let mut source = None;
     let mut last_broker = None;
-    let mut rows: Option<Arc<Rows>> = None;
     let mut next_probe = Instant::now();
     let mut next_sample = Instant::now();
     let mut next_accumulate = Instant::now();
-    let mut usage = super::resources::Sampler::new();
+    let mut pace = Pace::new(background);
     while !retired.load(Ordering::Acquire) {
         while let Ok(command) = requests.try_recv() {
-            command.apply(
-                &mut highlight,
-                &mut excluded,
-                &mut rows,
-                source,
-                collector.as_mut(),
-            );
+            command.apply(&mut highlight, source, collector.as_mut());
         }
         if client.is_none() && Instant::now() >= next_probe {
             next_probe = Instant::now() + Duration::from_secs(5);
@@ -59,7 +54,6 @@ pub(super) fn run(
                 // source. Its consumer can finish on its registered worker.
                 collector.take();
                 client = Some(connected);
-                rows = None;
             }
         }
         if let Some(connected) = client.as_mut() {
@@ -74,17 +68,14 @@ pub(super) fn run(
                     }
                     last_broker = Some((received.epoch, received.sequence));
                     let current = Source::Broker(received.epoch);
-                    if source != Some(current) {
-                        rows = None;
-                    }
                     source = Some(current);
-                    let update = ConnectionUpdate::prepare(
-                        received.publication,
-                        current,
-                        rows.as_deref(),
-                        Arc::clone(&excluded),
-                        usage.sample(),
-                    );
+                    let Some(publication) = pace.accept(current, received.publication) else {
+                        continue;
+                    };
+                    let update = ConnectionUpdate {
+                        publication,
+                        source: current,
+                    };
                     publish(&latest, &reporter, Ok(update));
                 }
                 Err(error) => {
@@ -104,7 +95,6 @@ pub(super) fn run(
                 Ok((value, consumer)) => {
                     generation = generation.wrapping_add(1);
                     source = Some(Source::Local(generation));
-                    rows = None;
                     collector = Some(value);
                     if let Some(consumer) = consumer
                         && consumers.send((generation, consumer)).is_err()
@@ -134,31 +124,64 @@ pub(super) fn run(
                 let current = Source::Local(generation);
                 let result = collector
                     .sample(highlight)
-                    .map(|publication| {
-                        ConnectionUpdate::prepare(
+                    .map(|publication| pace.accept(current, publication))
+                    .transpose();
+                if let Some(result) = result {
+                    let result = result
+                        .map(|publication| ConnectionUpdate {
                             publication,
-                            current,
-                            rows.as_deref(),
-                            Arc::clone(&excluded),
-                            usage.sample(),
-                        )
-                    })
-                    .map_err(|error| error.to_string());
-                publish(&latest, &reporter, result);
+                            source: current,
+                        })
+                        .map_err(|error| error.to_string());
+                    publish(&latest, &reporter, result);
+                }
                 next_sample = Instant::now() + Duration::from_secs(2);
             }
         }
         match requests.recv_timeout(Collector::POLL_INTERVAL) {
-            Ok(command) => command.apply(
-                &mut highlight,
-                &mut excluded,
-                &mut rows,
-                source,
-                collector.as_mut(),
-            ),
+            Ok(command) => command.apply(&mut highlight, source, collector.as_mut()),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
+    }
+}
+
+/// Joins samples for a map on the desktop.
+struct Pace {
+    background: Arc<AtomicBool>,
+    /// The source whose first measured sample the map already has.
+    started: Option<Source>,
+    held: Option<(Source, Publication)>,
+}
+
+impl Pace {
+    fn new(background: Arc<AtomicBool>) -> Self {
+        Self {
+            background,
+            started: None,
+            held: None,
+        }
+    }
+
+    /// Returns the sample to show now, or keeps it for the next one.
+    fn accept(&mut self, source: Source, mut publication: Publication) -> Option<Publication> {
+        if let Some((_, earlier)) = self.held.take().filter(|(held, _)| *held == source) {
+            Arc::make_mut(&mut publication.snapshot).extend_back(&earlier.snapshot);
+            publication.limitation = publication.limitation.or(earlier.limitation);
+        }
+        let interval = publication.snapshot.interval;
+        let measured = interval.end.saturating_sub(interval.begin);
+        if self.started == Some(source)
+            && self.background.load(Ordering::Acquire)
+            && measured < BACKGROUND_SAMPLE
+        {
+            self.held = Some((source, publication));
+            return None;
+        }
+        if !measured.is_zero() {
+            self.started = Some(source);
+        }
+        Some(publication)
     }
 }
 
@@ -166,18 +189,11 @@ impl ConnectionCommand {
     fn apply(
         self,
         highlight: &mut Highlight,
-        excluded: &mut Arc<[String]>,
-        rows: &mut Option<Arc<Rows>>,
         source: Option<Source>,
         collector: Option<&mut Collector>,
     ) {
         match self {
             Self::Configure(value) => *highlight = value,
-            Self::Exclude(value) => {
-                *excluded = value;
-                *rows = None;
-            }
-            Self::Rows(owner, value) if source == Some(owner) => *rows = Some(value),
             Self::Failed(generation, error) if source == Some(Source::Local(generation)) => {
                 if let Some(collector) = collector {
                     collector.source_failed(error);

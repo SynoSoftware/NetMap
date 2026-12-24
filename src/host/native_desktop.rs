@@ -54,14 +54,14 @@ fn journey(host: &Host) -> Result<()> {
             return Err(Error::from_thread());
         }
     }
-    let snapshot = facts::facts(&host.app, facts::observations(), 100, 1, None);
+    let snapshot = facts::facts(&host.app, facts::observations(), 100, 1);
     let _model = facts::scene(&host.app, &snapshot, false);
     pump(host)?;
     for _ in 0..32 {
         if host.app.map.viewport().zoom == 128.0 {
             break;
         }
-        command(host, ids::IDM_ZOOM_IN)?;
+        host.navigate(Command::ZoomIn);
     }
     host.navigate(Command::Pan(Direction::Right));
     let viewport = host.app.map.viewport();

@@ -1,41 +1,57 @@
-use super::{Detail, Draft, Preferences, SpeedCorner, Theme};
+use super::{Detail, Origin, Preferences, Shortcut, Theme};
+use crate::geography::Point;
 use std::{io, path::Path};
 
 fn encode(value: &Preferences) -> String {
-    let draft = Draft::from(value);
-    let mut text = format!(
-        "NetMap preferences 1\ndetail={}\nspeeds={}\nbright={}\nfade={}\norigin={}\nlatitude={}\nlongitude={}\ndesktop={}\nmonitor={}\ntheme={}\nshow_memory={}\nshow_cpu={}\n",
+    let (origin, point) = match value.origin {
+        Origin::Automatic => (
+            "automatic",
+            Point {
+                latitude: 0.0,
+                longitude: 0.0,
+            },
+        ),
+        Origin::Manual(point) => ("manual", point),
+    };
+    format!(
+        "NetMap preferences 1\ndetail={}\nbright={}\nfade={}\norigin={origin}\nlatitude={}\nlongitude={}\ndesktop={}\nmonitor={}\nmove_key={}\ntheme={}\n",
         match value.detail {
             Detail::Countries => "countries",
             Detail::Cities => "cities",
         },
-        match value.speeds {
-            SpeedCorner::TopLeft => "top-left",
-            SpeedCorner::TopRight => "top-right",
-            SpeedCorner::BottomLeft => "bottom-left",
-            SpeedCorner::BottomRight => "bottom-right",
-        },
-        draft.bright,
-        draft.fade,
-        if draft.manual { "manual" } else { "automatic" },
-        draft.latitude,
-        draft.longitude,
-        draft.desktop,
-        draft.monitor,
+        value.bright_seconds,
+        value.fade_seconds,
+        point.latitude,
+        point.longitude,
+        value.desktop,
+        value.monitor,
+        value.move_key,
         match value.theme {
             Theme::System => "system",
             Theme::Light => "light",
             Theme::Dark => "dark",
         },
-        value.show_memory,
-        value.show_cpu,
-    );
-    for path in &value.excluded {
-        text.push_str("excluded=");
-        text.push_str(path);
-        text.push('\n');
-    }
-    text
+    )
+}
+
+/// Whether NetMap can use the choices, and the file can hold them.
+fn valid(value: &Preferences) -> bool {
+    // The shared frame clock represents elapsed time in u64 milliseconds.
+    let highlight = value
+        .bright_seconds
+        .checked_add(value.fade_seconds)
+        .and_then(|seconds| seconds.checked_mul(1000));
+    let placed = match value.origin {
+        Origin::Automatic => true,
+        Origin::Manual(point) => {
+            (-90.0..=90.0).contains(&point.latitude) && (-180.0..=180.0).contains(&point.longitude)
+        }
+    };
+    value.bright_seconds > 0
+        && highlight.is_some()
+        && placed
+        && value.monitor.len() <= 256
+        && !value.monitor.chars().any(char::is_control)
 }
 
 fn decode(text: &str) -> io::Result<Preferences> {
@@ -50,66 +66,51 @@ fn decode(text: &str) -> io::Result<Preferences> {
         return Err(invalid());
     }
     let mut fields = std::collections::HashMap::new();
-    let mut excluded = Vec::new();
     for line in lines {
         let (key, value) = line.split_once('=').ok_or_else(invalid)?;
-        if key == "excluded" {
-            excluded.push(value.to_owned());
-        } else if fields.insert(key, value).is_some() {
+        // Earlier versions could hide programs, with one such line for each.
+        if key != "excluded" && fields.insert(key, value).is_some() {
             return Err(invalid());
         }
     }
     let field = |key| fields.get(key).copied().ok_or_else(invalid);
-    let detail = match field("detail")? {
-        "countries" => Detail::Countries,
-        "cities" => Detail::Cities,
-        _ => return Err(invalid()),
-    };
-    let draft = Draft {
-        detail,
+    let value = Preferences {
+        detail: match field("detail")? {
+            "countries" => Detail::Countries,
+            "cities" => Detail::Cities,
+            _ => return Err(invalid()),
+        },
         theme: match fields.get("theme").copied() {
             None | Some("system") => Theme::System,
             Some("light") => Theme::Light,
             Some("dark") => Theme::Dark,
             _ => return Err(invalid()),
         },
-        speeds: match field("speeds")? {
-            "top-left" => SpeedCorner::TopLeft,
-            "top-right" => SpeedCorner::TopRight,
-            "bottom-left" => SpeedCorner::BottomLeft,
-            "bottom-right" => SpeedCorner::BottomRight,
+        bright_seconds: field("bright")?.parse().map_err(|_| invalid())?,
+        fade_seconds: field("fade")?.parse().map_err(|_| invalid())?,
+        origin: match field("origin")? {
+            "automatic" => Origin::Automatic,
+            "manual" => Origin::Manual(Point {
+                latitude: field("latitude")?.parse().map_err(|_| invalid())?,
+                longitude: field("longitude")?.parse().map_err(|_| invalid())?,
+            }),
             _ => return Err(invalid()),
         },
-        bright: field("bright")?.into(),
-        fade: field("fade")?.into(),
-        manual: match field("origin")? {
-            "manual" => true,
-            "automatic" => false,
-            _ => return Err(invalid()),
-        },
-        latitude: field("latitude")?.into(),
-        longitude: field("longitude")?.into(),
         desktop: match fields.get("desktop").copied() {
-            None | Some("false") => false,
-            Some("true") => true,
-            _ => return Err(invalid()),
+            None => Preferences::default().desktop,
+            Some(desktop) => desktop.parse().map_err(|_| invalid())?,
         },
         monitor: fields.get("monitor").copied().unwrap_or_default().into(),
-        excluded,
-        show_memory: match fields.get("show_memory").copied() {
-            None | Some("false") => false,
-            Some("true") => true,
-            _ => return Err(invalid()),
-        },
-        show_cpu: match fields.get("show_cpu").copied() {
-            None | Some("false") => false,
-            Some("true") => true,
-            _ => return Err(invalid()),
+        move_key: match fields.get("move_key") {
+            None => Shortcut::default(),
+            Some(key) => key.parse().map_err(|()| invalid())?,
         },
     };
-    draft
-        .validate(true, &Preferences::default())
-        .map_err(|_| invalid())
+    if valid(&value) {
+        Ok(value)
+    } else {
+        Err(invalid())
+    }
 }
 
 // Only registered workers call these I/O entry points. A rollback file is
@@ -129,9 +130,12 @@ fn read_current(file: &crate::app::storage::File<'_>) -> io::Result<Preferences>
 }
 
 pub fn save(directory: &Path, previous: &Preferences, desired: &Preferences) -> io::Result<()> {
-    let desired = Draft::from(desired)
-        .validate(true, desired)
-        .map_err(|invalid| io::Error::new(io::ErrorKind::InvalidInput, invalid.reason))?;
+    if !valid(desired) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NetMap cannot use these choices",
+        ));
+    }
     // Another NetMap process must not interleave this small transaction. An
     // exclusive non-waiting open gives it a retryable error. The empty file
     // persists; the native handle owns the lock and cannot leave a stale lock.
@@ -141,7 +145,7 @@ pub fn save(directory: &Path, previous: &Preferences, desired: &Preferences) -> 
         Err(error) if error.kind() == io::ErrorKind::InvalidData => previous.clone(),
         Err(error) => return Err(error),
     };
-    file.commit(&encode(&previous), &encode(&desired))
+    file.commit(&encode(&previous), &encode(desired))
 }
 
 #[cfg(test)]
@@ -150,8 +154,6 @@ mod tests {
     const FILE_NAME: &str = "preferences.txt";
     const ROLLBACK: &str = "preferences.rollback";
     const LOCK: &str = "preferences.lock";
-    use crate::app::settings::Origin;
-    use crate::geography::Point;
     use std::{
         fs::{self, OpenOptions},
         os::windows::fs::OpenOptionsExt,
@@ -166,16 +168,10 @@ mod tests {
                 longitude: 123.25,
             }),
             detail: Detail::Cities,
-            speeds: SpeedCorner::TopRight,
             theme: Theme::Dark,
             desktop: true,
             monitor: r"\\.\DISPLAY4".into(),
-            excluded: vec![
-                r"C:\Program Files\Browser\browser.exe".into(),
-                r"D:\Tools\app=name.exe".into(),
-            ],
-            show_memory: true,
-            show_cpu: true,
+            move_key: "Ctrl+Shift+F9".parse().unwrap(),
             ..Preferences::default()
         };
         assert_eq!(decode(&encode(&value)).unwrap(), value);
@@ -187,32 +183,18 @@ mod tests {
             .filter(|line| {
                 !line.starts_with("desktop=")
                     && !line.starts_with("monitor=")
+                    && !line.starts_with("move_key=")
                     && !line.starts_with("theme=")
-                    && !line.starts_with("show_memory=")
-                    && !line.starts_with("show_cpu=")
             })
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(decode(&legacy).unwrap(), Preferences::default());
+        let removed = "speeds=top-left\nshow_cpu=true\nexcluded=C:\\a.exe\nexcluded=C:\\b.exe\n";
+        assert_eq!(decode(&(encode(&value) + removed)).unwrap(), value);
         assert!(decode(&encode(&value).replace("theme=dark", "theme=invalid")).is_err());
         assert!(decode(&encode(&value).replace("desktop=true", "desktop=1")).is_err());
         assert!(decode(&encode(&value).replace(r"\\.\DISPLAY4", "bad\0monitor")).is_err());
-        assert!(decode(&encode(&value).replace("show_cpu=true", "show_cpu=1")).is_err());
-        assert!(decode(&encode(&value).replace(r"D:\Tools\app=name.exe", "relative.exe")).is_err());
-    }
-
-    #[test]
-    fn accepted_software_paths_fit_the_bounded_saved_file() {
-        let desired = Preferences {
-            excluded: (0..128)
-                .map(|index| format!(r"C:\Software\{index}\{}.exe", "a".repeat(400)))
-                .collect(),
-            ..Preferences::default()
-        };
-        let accepted = Draft::from(&desired).validate(true, &desired).unwrap();
-        let text = encode(&accepted);
-        assert!(text.len() > 4096 && text.len() <= 65536);
-        assert_eq!(decode(&text).unwrap(), desired);
+        assert!(decode(&encode(&value).replace("fade=20", "fade=18446744073709551615")).is_err());
     }
 
     #[test]

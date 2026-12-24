@@ -208,7 +208,7 @@ foreach ($name in 'pause', 'resume', 'finish') {
 }
 $stdout = Join-Path $EvidenceDirectory 'viewer.stdout.txt'
 $stderr = Join-Path $EvidenceDirectory 'viewer.stderr.txt'
-$test = 'host::native_broker::native_elevated_broker_sources_and_viewer_rows'
+$test = 'host::native_broker::native_elevated_broker_sources_reach_the_viewer'
 $result = [ordered]@{
     Passed = $false; Test = $test; IsAdministrator = $administrator; LogonSid = $logonSid
     Executable = $Executable; SourceExecutable = $sourceExecutable
@@ -407,10 +407,10 @@ try {
     $phases = @(Records 'NETMAP_BROKER_CASE')
     $sequences = @(Records 'NETMAP_BROKER_SEQUENCE')
     if (($phases.phase -join ',') -cne 'measured,paused,reconnected,finished' -or
-        $phases[0].epoch -ceq $phases[2].epoch -or $phases[2].selection_cleared -ne $true -or
-        $phases[0].rx -le 0 -or $phases[0].tx -le 0 -or $phases[0].native_cells -ne 14 -or
+        $phases[0].epoch -ceq $phases[2].epoch -or
+        $phases[0].rx -le 0 -or $phases[0].tx -le 0 -or
         $sequences.Count -ne 2 -or @($sequences | Where-Object { $_.first -lt 1 -or $_.last -lt $_.first -or $_.count -lt 1 }).Count -ne 0) {
-        throw 'Broker typed source, native measured cells or sequence records are incomplete.'
+        throw 'Broker typed source, measured facts or sequence records are incomplete.'
     }
     $result.BrokerSourcePassed = $true
     $result.Passed = $null -eq $saverProblem

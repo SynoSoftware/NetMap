@@ -5,18 +5,12 @@ use crate::app::{
     native_checks as facts,
     work::{self, native_checks as delivery},
 };
-use crate::{connections::ObservationId, geolocation::Availability};
+use crate::geolocation::Availability;
 use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use windows::{
-    Win32::{
-        Graphics::Gdi::UpdateWindow,
-        UI::Controls::{LVIF_TEXT, LVITEMW, LVM_GETITEMCOUNT, LVM_GETITEMW},
-    },
-    core::PWSTR,
-};
+use windows::Win32::Graphics::Gdi::UpdateWindow;
 
 const TIMER: usize = 0x4e4c;
 #[derive(Clone, Copy)]
@@ -73,7 +67,7 @@ pub(super) fn exercise(host: &Host) -> Result<()> {
 fn journey(host: &Host) -> Result<()> {
     start(host)?;
     let app = &host.app;
-    let snapshot = facts::facts(app, facts::observations(), 100, 1, None);
+    let snapshot = facts::facts(app, facts::observations(), 100, 1);
     let baseline = facts::scene(app, &snapshot, false);
     pump(host)?;
     let mut appearance = app.map.appearance();
@@ -96,19 +90,16 @@ fn journey(host: &Host) -> Result<()> {
         "Baseline native Present did not use the accepted model",
     )?;
 
-    // Build both payloads with the existing fixture's authoritative scene/Rows
+    // Build both payloads with the existing fixture's authoritative scene
     // preparation. Only delivery is delayed; acceptance stays in Application.
     let (_, stale) = facts::prepared_scene(app, &snapshot, false);
     let stale_id = scene_id(&stale)?;
     let mut observations = facts::observations();
     observations.retain(|observation| observation.id.0 != 10);
-    let previous = app.exploration_rows();
-    let current_snapshot = facts::facts(app, observations, 200, 1, previous.as_deref());
+    let current_snapshot = facts::facts(app, observations, 200, 1);
     let (model, current) = facts::prepared_scene(app, &current_snapshot, true);
-    let (current_id, rows, sampled) = match &current {
-        work::Reply::Scene {
-            id, rows, sampled, ..
-        } => (*id, Arc::clone(rows), *sampled),
+    let (current_id, sampled) = match &current {
+        work::Reply::Scene { id, sampled, .. } => (*id, *sampled),
         _ => return Err(failure("Expected a prepared Scene reply")),
     };
     require(
@@ -122,7 +113,7 @@ fn journey(host: &Host) -> Result<()> {
     let endpoint = pending.endpoint;
     let old_map = remove_map(host)?;
     require(
-        host.map_window.get().is_invalid() && app.map.graphics_mode().is_none(),
+        host.map_window.get().is_invalid() && !app.map.attached(),
         "Old map destruction did not detach the native target",
     )?;
     // SAFETY: Query only our application-lived endpoint while map is absent.
@@ -134,11 +125,7 @@ fn journey(host: &Host) -> Result<()> {
 
     deliver(host, &pending, &observer, 1, 0)?;
     require(
-        facts::accepted_scene(app) == Some(current_id)
-            && app
-                .exploration_rows()
-                .is_some_and(|accepted| Arc::ptr_eq(&accepted, &rows))
-            && app.map.graphics_mode().is_none(),
+        facts::accepted_scene(app) == Some(current_id) && !app.map.attached(),
         "Current worker reply was not accepted while its map target was absent",
     )?;
     deliver(host, &pending, &observer, 1, 1)?;
@@ -146,11 +133,8 @@ fn journey(host: &Host) -> Result<()> {
     require(
         counts.last_accepted == Some(current_id)
             && counts.last_discarded == Some(stale_id)
-            && facts::accepted_scene(app) == Some(current_id)
-            && app
-                .exploration_rows()
-                .is_some_and(|accepted| Arc::ptr_eq(&accepted, &rows)),
-        "Stale worker reply replaced current accepted scene or rows",
+            && facts::accepted_scene(app) == Some(current_id),
+        "Stale worker reply replaced current accepted scene",
     )?;
     for _ in 0..2 {
         delivery::wake(app);
@@ -163,7 +147,7 @@ fn journey(host: &Host) -> Result<()> {
     drop(pending);
 
     // Recreate only the map using its existing native class, context and owners.
-    // Main Host, application, endpoint, accepted rows and viewport stay alive.
+    // Main Host, application, endpoint, accepted scene and viewport stay alive.
     let replacement = replace_map(host)?;
     // SAFETY: The same application-lived endpoint must survive replacement.
     let endpoint_alive = unsafe { IsWindow(Some(endpoint)).as_bool() };
@@ -197,22 +181,12 @@ fn journey(host: &Host) -> Result<()> {
             && frame.at >= minimum_age,
         "Replacement Present did not use the current accepted model and original sample anchor",
     )?;
-    let table = host
-        .exploration
-        .get()
-        .ok_or_else(|| failure("Exploration control unavailable"))?;
-    // SAFETY: Numeric query to our owned native virtual ListView.
-    let row_count = unsafe { SendMessageW(table.window(), LVM_GETITEMCOUNT, None, None) }.0;
-    require(
-        row_count == current_snapshot.observations.len() as isize,
-        "Native table did not resume from current accepted rows",
-    )?;
     require(
         observer.counts() == counts,
         "Reattaching a map replayed an accepted worker reply",
     )?;
     println!(
-        "NETMAP_LIFETIME_CASE {{\"accepted\":{},\"discarded\":{},\"current_id\":{},\"stale_id\":{},\"endpoint\":{},\"old_map\":{},\"replacement_map\":{},\"rows\":{},\"present_attempts\":{},\"age_ms\":{}}}",
+        "NETMAP_LIFETIME_CASE {{\"accepted\":{},\"discarded\":{},\"current_id\":{},\"stale_id\":{},\"endpoint\":{},\"old_map\":{},\"replacement_map\":{},\"present_attempts\":{},\"age_ms\":{}}}",
         counts.accepted,
         counts.discarded,
         current_id,
@@ -220,7 +194,6 @@ fn journey(host: &Host) -> Result<()> {
         endpoint.0 as usize,
         old_map.0 as usize,
         replacement.0 as usize,
-        row_count,
         presentations.attempts.get(),
         frame.at.as_millis()
     );
@@ -234,7 +207,7 @@ fn locations_journey(host: &Host) -> Result<()> {
     for observation in &mut observations {
         observation.introduced = Duration::from_secs(300);
     }
-    let snapshot = facts::facts(app, observations, 300, 1, None);
+    facts::facts(app, observations, 300, 1);
     pump(host)?;
     let baseline = app.map.observe_presentations()?;
     repaint(host.map_window.get())?;
@@ -277,7 +250,7 @@ fn locations_journey(host: &Host) -> Result<()> {
     // SAFETY: Query only the retained application-lived endpoint, not old HWNDs.
     let endpoint_alive = unsafe { IsWindow(Some(endpoint)).as_bool() };
     require(
-        endpoint_alive && app.map.graphics_mode().is_none(),
+        endpoint_alive && !app.map.attached(),
         "Local result lost its live endpoint during target removal",
     )?;
     deliver_ready(host, &load.delivery)?;
@@ -299,7 +272,7 @@ fn locations_journey(host: &Host) -> Result<()> {
     )?;
 
     require(
-        app.zoom_inspection(1.0).changed,
+        app.zoom_pointed(1.0).changed,
         "Non-fitted origin check could not zoom",
     )?;
     app.prepare_scene();
@@ -321,27 +294,6 @@ fn locations_journey(host: &Host) -> Result<()> {
         "Local origin change moved the non-fitted geographic centre",
     )?;
     let accepted = facts::accepted_scene(app);
-    let rows = app
-        .exploration_rows()
-        .ok_or_else(|| failure("Actual Scene supplied no ready rows"))?;
-    for (id, location) in [
-        (10, &loaded.first),
-        (11, &loaded.first),
-        (12, &loaded.second),
-    ] {
-        let places = rows
-            .places(ObservationId(id))
-            .ok_or_else(|| failure("Actual MMDB row is unlocated"))?;
-        require(
-            places[0].cities && places[0].contains(location) && app.map.has_any(&places),
-            "Ready row location and map disagree with the real shared MMDB lookup",
-        )?;
-    }
-    require(
-        rows.places(ObservationId(13)).is_none(),
-        "Loopback received a geographic place",
-    )?;
-
     // Release the actual pre-load Report only after version 1 is established.
     // Its rejection must not trigger replacement/relookup or regress origin.
     let counts = observer.counts();
@@ -382,7 +334,7 @@ fn locations_journey(host: &Host) -> Result<()> {
     }
     drop(stale);
     require(
-        app.map.graphics_mode().is_none(),
+        !app.map.attached(),
         "Local workers recreated a presentation during the gap",
     )?;
 
@@ -421,24 +373,6 @@ fn locations_journey(host: &Host) -> Result<()> {
             && facts::scene_current(app),
         "Replacement did not present current local facts at their actual age",
     )?;
-    let table = host
-        .exploration
-        .get()
-        .ok_or_else(|| failure("Native ListView unavailable"))?;
-    // SAFETY: Numeric count query to the owned virtual native ListView.
-    let row_count = unsafe { SendMessageW(table.window(), LVM_GETITEMCOUNT, None, None) }.0;
-    require(
-        row_count == snapshot.observations.len() as isize,
-        "Native table did not receive current real-location rows",
-    )?;
-    for (index, location) in [(0, &loaded.first), (2, &loaded.second)] {
-        require(
-            location_text(table.window(), index, 6)? == location.country.as_ref()
-                && location_text(table.window(), index, 7)?
-                    == location.city.as_deref().unwrap_or("—"),
-            "Native row callback did not expose its actual dataset country and city",
-        )?;
-    }
     for _ in 0..2 {
         delivery::wake(app);
     }
@@ -448,7 +382,7 @@ fn locations_journey(host: &Host) -> Result<()> {
         "Empty endpoint wakes replayed accepted local Scene work",
     )?;
     println!(
-        "NETMAP_LOCAL_LOCATIONS_CASE {{\"version\":{},\"previous_version\":{},\"origin_requests\":2,\"stale_origin_replies\":2,\"accepted_scenes\":{},\"discarded_scenes\":{},\"scene\":{},\"endpoint\":{},\"old_map\":{},\"replacement_map\":{},\"rows\":{},\"fitted_meridian\":{},\"centre_longitude\":{},\"present_attempts\":{},\"age_ms\":{}}}",
+        "NETMAP_LOCAL_LOCATIONS_CASE {{\"version\":{},\"previous_version\":{},\"origin_requests\":2,\"stale_origin_replies\":2,\"accepted_scenes\":{},\"discarded_scenes\":{},\"scene\":{},\"endpoint\":{},\"old_map\":{},\"replacement_map\":{},\"fitted_meridian\":{},\"centre_longitude\":{},\"present_attempts\":{},\"age_ms\":{}}}",
         loaded.current.version,
         loaded.previous.version,
         counts.accepted,
@@ -457,7 +391,6 @@ fn locations_journey(host: &Host) -> Result<()> {
         endpoint.0 as usize,
         old_map.0 as usize,
         replacement.0 as usize,
-        row_count,
         fitted.meridian,
         after.longitude,
         presentations.attempts.get(),
@@ -466,38 +399,11 @@ fn locations_journey(host: &Host) -> Result<()> {
     Ok(())
 }
 
-fn location_text(window: HWND, row: i32, column: i32) -> Result<String> {
-    let mut buffer = [0u16; 512];
-    let mut item = LVITEMW {
-        mask: LVIF_TEXT,
-        iItem: row,
-        iSubItem: column,
-        pszText: PWSTR(buffer.as_mut_ptr()),
-        cchTextMax: buffer.len() as i32,
-        ..Default::default()
-    };
-    // SAFETY: The synchronous native GETDISPINFO call borrows these in-process
-    // stack records; both remain valid until ListView finishes copying text.
-    let read = unsafe {
-        SendMessageW(
-            window,
-            LVM_GETITEMW,
-            None,
-            Some(LPARAM(&mut item as *mut _ as isize)),
-        )
-    }
-    .0;
-    require(read != 0, "Native location cell callback failed")?;
-    let length = buffer
-        .iter()
-        .position(|&unit| unit == 0)
-        .ok_or_else(|| failure("Native location text is unterminated"))?;
-    Ok(String::from_utf16_lossy(&buffer[..length]))
-}
-
 fn start(host: &Host) -> Result<()> {
     // SAFETY: Owned windows and a callback-free timer bound the ordinary pump.
+    // The second call overrides Hidden STARTUPINFO on the first native show.
     unsafe {
+        let _ = ShowWindow(host.window.get(), SW_SHOWNORMAL);
         let _ = ShowWindow(host.window.get(), SW_SHOWNORMAL);
         if SetTimer(Some(host.window.get()), TIMER, 20, None) == 0 {
             return Err(Error::from_thread());
@@ -509,13 +415,8 @@ fn start(host: &Host) -> Result<()> {
 fn remove_map(host: &Host) -> Result<HWND> {
     let old_map = host.map_window.get();
     host.app.set_presentation(None);
-    // SAFETY: Tooltip subclass references must be retired before the owned map.
-    // Real NCDESTROY retires accessibility and detaches the native render target.
+    // SAFETY: Real NCDESTROY retires accessibility and detaches the native render target.
     unsafe {
-        let tooltip = host.tooltip.replace(HWND::default());
-        if !tooltip.is_invalid() {
-            DestroyWindow(tooltip)?;
-        }
         DestroyWindow(old_map)?;
     }
     Ok(old_map)
@@ -659,9 +560,9 @@ fn dispatch(host: &Host, message: &MSG) {
 fn replace_map(host: &Host) -> Result<HWND> {
     // SAFETY: Reuse the registered production class and the still-live Host
     // context. Native creation establishes/clears its normal GWLP_USERDATA.
-    let (instance, map) = unsafe {
+    let map = unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
-        let map = CreateWindowExW(
+        CreateWindowExW(
             Default::default(),
             w!("NetMap.Map"),
             w!("Network map"),
@@ -674,14 +575,12 @@ fn replace_map(host: &Host) -> Result<HWND> {
             Some(HMENU(ids::IDC_MAP as usize as *mut _)),
             Some(instance),
             Some((host as *const Host).cast()),
-        )?;
-        (instance, map)
+        )?
     };
     host.map_window.set(map);
     host.accessibility.attach(map)?;
-    host.create_tooltip(instance, host.window.get(), map)?;
     host.app.map.attach(map)?;
-    host.layout(true)?;
+    host.layout()?;
     Ok(map)
 }
 

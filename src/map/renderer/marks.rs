@@ -11,9 +11,6 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 const LIGHT: f32 = 1.5;
 const HALO: f32 = 4.0;
-/// How far a dot's tail reaches behind its head.
-pub(super) const TAIL: f32 = 8.0;
-const GLOW: f32 = 3.5;
 const WHITE: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 1.0,
     g: 1.0,
@@ -21,14 +18,12 @@ const WHITE: D2D1_COLOR_F = D2D1_COLOR_F {
     a: 1.0,
 };
 
-/// The small white images that a window's lights and moving dots tint.
+/// The small white images that a window's lights tint.
 pub(super) struct Marks {
     /// A destination's light, with a soft halo.
     pub light: Image,
     /// Its High Contrast form.
     pub solid: Image,
-    /// A moving dot that heads along +X.
-    pub dot: Image,
     pub batch: ID2D1SpriteBatch,
 }
 
@@ -89,30 +84,6 @@ impl Marks {
                     (1.0, alpha(WHITE, 0.0)),
                 ])?,
             )?;
-            let head = device.radial(
-                Vector2::zero(),
-                Vector2::new(GLOW, GLOW),
-                &device.stops(&[
-                    (0.0, WHITE),
-                    (0.5, WHITE),
-                    (2.25 / GLOW, alpha(WHITE, 0.45)),
-                    (1.0, alpha(WHITE, 0.0)),
-                ])?,
-            )?;
-            let fade = device.context.CreateLinearGradientBrush(
-                &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-                    startPoint: Vector2::zero(),
-                    endPoint: Vector2::new(-TAIL, 0.0),
-                },
-                None,
-                &device.stops(&[(0.0, alpha(WHITE, 0.6)), (1.0, alpha(WHITE, 0.0))])?,
-            )?;
-            let tail = [
-                Vector2::new(0.0, -1.2),
-                Vector2::new(0.0, 1.2),
-                Vector2::new(-TAIL, 0.0),
-            ];
-            let tail = device.path([tail.as_slice()], true)?;
             Ok(Self {
                 light: Image::new(device, around(HALO + 1.0), || {
                     device.context.FillEllipse(&circle(HALO), &halo);
@@ -121,19 +92,6 @@ impl Marks {
                 solid: Image::new(device, around(LIGHT + 1.0), || {
                     device.context.FillEllipse(&circle(LIGHT), &white);
                 })?,
-                dot: Image::new(
-                    device,
-                    D2D_RECT_F {
-                        left: -TAIL - 1.0,
-                        ..around(GLOW + 0.5)
-                    },
-                    || {
-                        device
-                            .context
-                            .FillGeometry(&tail, &fade, None::<&ID2D1Brush>);
-                        device.context.FillEllipse(&circle(GLOW), &head);
-                    },
-                )?,
                 batch: device.context.CreateSpriteBatch()?,
             })
         }

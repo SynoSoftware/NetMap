@@ -7,7 +7,7 @@ stage and shared validation before implementing or accepting that stage.
 The [software specification](../plans/rust-map.md) owns the target and acceptance
 criteria. [Architecture](architecture.md) owns structure and lifetimes;
 [porting](porting.md) owns the source reference and required map mechanisms.
-The integrated map, collection, Settings and hosting implementations are present.
+The integrated map, collection and hosting implementations are present.
 The steps below define required results, not evidence of completion; consult the
 [current acceptance checkpoint](../plans/rust-map.md#current-acceptance-checkpoint-2026-10-24)
 before repeating earlier work. Use the [current build commands](../../README.md#build-and-check)
@@ -199,11 +199,9 @@ the default and postpone optimization parity.
 Verify: matched scenes and view sizes against TinyTorrent2 in Light, Dark and
 High Contrast; geometry cuts and holes; dense/idle/selected routes; unknown
 locations; reduced motion; stable DIP sizes; all existing map navigation and
-focus behavior; and no recurring frames after interpolation, fades, pulses and
-rebuilds finish. During a static bright hold, check that the continuous timer is
-off and only the next transition is scheduled. Verify pulse direction with
-send-only, receive-only and bidirectional fixtures; zero/unavailable rates never
-pulse. Check High Contrast and reduced motion use the static alternative.
+focus behavior; and no recurring frames after fades and rebuilds finish. During a static bright hold, check that the continuous timer is
+off and only the next transition is scheduled. Verify route colors with
+send-only, receive-only and bidirectional fixtures. Check High Contrast and reduced motion use the static alternative.
 Check native precision-touchpad input. Tick every [optimization row](porting.md#optimization-parity-checklist) against code
 and observed behavior. New connection drill-down/list UI remains stage 2.
 
@@ -245,7 +243,7 @@ sampling interval, the exact bright/fade boundaries, zero-duration fade and save
 duration changes. New traffic and close events do not restart establishment;
 live idle TCP remains in the model after its mark fades. A shared destination
 uses its newest contributing establishment without resetting older identities;
-retired observations never replay bytes. Verify pulse/fade frames reuse geometry
+retired observations never replay bytes. Verify fade frames reuse geometry
 and blur caches, and measure their added CPU/GPU cost under resource acceptance.
 Also close/cancel during origin discovery and city
 download/install, change manual origin during an older request, and check stale
@@ -258,7 +256,7 @@ record actual EXE, asset, memory and collection costs. Ship/accept the useful
 stage 1 map independently of the later hosting work. Do not mark stage 1 done
 with unfinished optimization parity, no real UDP coverage or fabricated rates.
 
-## Stage 2 implementation: background, screensaver and exploration
+## Stage 2 implementation: background and screensaver
 
 ### 2.1 Add desktop hosting to the accepted map
 
@@ -297,27 +295,6 @@ any still-needed collector running. Repeat preview launches when full collection
 is unavailable: show truthful coverage without an elevation prompt or sample traffic,
 and release collection resources when their final owner exits.
 
-### 2.3 Add click-to-explore on the same connection facts
-
-Connect the ported hit testing and selection to a native connection details/list
-view. Add the related map/table choices and layout behavior from TinyTorrent2.
-Keep the authoritative snapshot, selected destination, row identity and highlight
-mapping in their existing owners.
-
-Verify: marker and arc clicks open exactly their contributing observations;
-country estimates and supplied coordinates select the correct groups; multiple
-applications sharing a destination remain distinguishable; unplottable flows
-are available through All connections; updates/process exit do not retarget
-selection; retiring a completed observation clears exact row selection without
-pinning it; fading a live TCP mark retains its row. Clear/Escape restores the full
-view; row selection highlights the map;
-and focus/keyboard/split behavior remains usable. Background and screensaver
-paths do not intercept these interactions.
-Repeat the same-tuple reconnect with the ended connection's row selected:
-selection does not move to its live successor and clears when the ended row
-expires. A selected place remains selected while the successor or other
-observations still contribute to it.
-
 ## Shared validation and resource measurements
 
 Use TinyTorrent2's existing capture journeys as the reference: Tokyo and Buenos
@@ -333,7 +310,7 @@ from GPU execution. Report median, p95 and worst frame/interval, pending rebuild
 work, geometry/effect allocations, private bytes, working set and dedicated/shared
 GPU memory. In stage 1 include settled, changing-data, resize and navigation
 scenarios at 1080p and 4K, with 100, 200 and larger connection sets. Stage 2 adds
-desktop mode switches, screensaver/preview launches and connection exploration.
+desktop mode switches and screensaver/preview launches.
 There must be no unexplained regression against the matched reference and no
 growth across repeated settled navigation or host-lifetime cycles.
 For memory comparisons, record the source revision, release configuration,

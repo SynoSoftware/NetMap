@@ -4,25 +4,23 @@
 
 use super::{
     Budget, Visibility,
-    activity::Activity,
+    activity::{Activity, Route},
     device::{Device, Stroke, alpha},
     guides::{Guide, Guides, distance_squared},
-    marks::{Marks, Sprite, TAIL},
-    traffic::{Load, Traffic},
+    marks::{Marks, Sprite},
 };
 use crate::{
     geography::Point,
     map::{
-        Inspection, Prepared, Selection,
+        Prepared,
         model::{Destination, DestinationKey, Model},
-        viewport::{Viewport, wrap},
+        viewport::Viewport,
     },
 };
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
     sync::Arc,
-    time::{Duration, Instant},
 };
 use windows::{
     Win32::Graphics::Direct2D::{Common::*, *},
@@ -30,15 +28,13 @@ use windows::{
 };
 use windows_numerics::{Matrix3x2, Vector2};
 
-// Asks for every frame: a timer cannot fire sooner, and Present paces the frames.
-const MOTION: Duration = Duration::from_millis(10);
 const KEPT: usize = 200;
 // Within this change of scale a stroke or brush looks the same.
 const TOLERANCE: f32 = 0.05;
-/// The arcs and dots fade within this many DIPs of the origin.
+/// The arcs fade within this many DIPs of the origin.
 const ORIGIN_RADIUS: f32 = 40.0;
 
-/// One window's arcs, lights and moving dots.
+/// One window's arcs and lights.
 #[derive(Default)]
 pub(super) struct Routes {
     model: Arc<Model>,
@@ -48,8 +44,8 @@ pub(super) struct Routes {
     // The arcs that left the map last, newest first. Each keeps its guide and
     // brush for its return; its strokes hold most of the memory.
     departed: VecDeque<(DestinationKey, Paint)>,
-    /// The opacity of each of the activity's routes.
-    pub routes: Vec<f32>,
+    /// How each of the activity's arcs shows; none while it is hidden.
+    pub arcs: Vec<Option<Shown>>,
     /// The opacity of each destination's light.
     lights: Vec<f32>,
     /// The drawn arcs that were made for another width or scale.
@@ -59,7 +55,12 @@ pub(super) struct Routes {
     mask: Option<(f32, ID2D1RadialGradientBrush)>,
     ink: Option<ID2D1SolidColorBrush>,
     marks: Option<Marks>,
-    traffic: Traffic,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Shown {
+    opacity: f32,
+    style: Style,
 }
 
 struct Paint {
@@ -70,17 +71,14 @@ struct Paint {
     core: Option<Core>,
 }
 
-/// How an arc looks at its current traffic and selection.
+/// How an arc looks at its current traffic.
 #[derive(Clone, Copy, PartialEq)]
-struct Style {
+pub(super) struct Style {
     strength: f32,
-    /// Whether the selection holds one of its places.
-    marked: bool,
     line: f32,
     /// The glow's width; an arc without traffic has none.
     halo: Option<f32>,
-    core: D2D1_COLOR_F,
-    glow: D2D1_COLOR_F,
+    color: D2D1_COLOR_F,
 }
 
 struct Core {
@@ -114,7 +112,7 @@ impl Routes {
             .glow
             .as_ref()
             .map_or(0, |glow| glow.image.as_raw() as usize);
-        value.dots = self
+        value.lights = self
             .marks
             .as_ref()
             .map_or(0, |marks| marks.batch.as_raw() as usize);
@@ -130,8 +128,8 @@ impl Routes {
         }
     }
 
-    /// Takes the current places and traffic: which arcs, lights and dots show,
-    /// and how clearly.
+    /// Takes the current places and traffic: which arcs and lights show, and
+    /// how clearly.
     pub fn arrange(
         &mut self,
         device: &Device,
@@ -139,14 +137,12 @@ impl Routes {
         prepared: &Prepared,
         visibility: &Visibility,
         guides: &mut Guides,
-        clock: Instant,
     ) -> Result<()> {
         let view = &prepared.viewport;
         if self.origin != prepared.origin || self.meridian != view.meridian {
             self.paints.clear();
             self.departed.clear();
             self.glow = None;
-            self.traffic = Traffic::default();
             self.origin = prepared.origin;
             self.meridian = view.meridian;
         }
@@ -159,61 +155,29 @@ impl Routes {
                 .iter()
                 .map(|destination| visibility.of(destination)),
         );
-        self.routes.clear();
+        self.arcs.clear();
         let Some(origin) = self.origin else {
             return Ok(());
         };
 
-        if prepared.appearance.static_marks() {
-            self.traffic.stop();
-        } else {
-            if self.traffic.expects(model.traffic) {
-                // A quiet route keeps its flying dots and its bytes toward the
-                // next one, so every route counts.
-                let mut loads = Vec::with_capacity(activity.routes.len());
-                for route in &activity.routes {
-                    let destination = &model.destinations[route.destination];
-                    let (received, sent) = model.bytes(destination);
-                    let guide =
-                        self.guide(device, guides, &route.key, origin, destination, view)?;
-                    loads.push(Load {
-                        key: route.key.clone(),
-                        received,
-                        sent,
-                        length: guide.degrees * view.scale,
-                    });
-                }
-                let area = view.size.X * view.size.Y;
-                self.traffic.accept(model.traffic, &loads, area, clock);
-            }
-            // An arc stays while its last dots travel.
-            let carrying = self.traffic.carrying(clock);
-            for route in &activity.routes {
-                if carrying.contains(&route.key) {
-                    self.lights[route.destination] = 1.0;
-                }
-            }
-        }
         for route in &activity.routes {
             let opacity = self.lights[route.destination];
-            if opacity > 0.0 {
+            let shown = if opacity > 0.0 {
                 let destination = &model.destinations[route.destination];
-                self.guide(device, guides, &route.key, origin, destination, view)?;
-            }
-            self.routes.push(opacity);
+                let style = Style::new(prepared, route.sending, route.strength);
+                self.paint(device, guides, &route.key, origin, destination, view)?
+                    .style = style;
+                Some(Shown { opacity, style })
+            } else {
+                None
+            };
+            self.arcs.push(shown);
         }
-        let shown = self.routes.iter().filter(|&&opacity| opacity > 0.0);
-        if shown.count() < self.paints.len() {
-            let shown: HashMap<_, _> = activity
-                .routes
-                .iter()
-                .zip(&self.routes)
-                .map(|(route, &opacity)| (&route.key, opacity > 0.0))
+        if self.arcs.iter().flatten().count() < self.paints.len() {
+            let shown: HashSet<_> = showing(activity, &self.arcs)
+                .map(|(route, _)| &route.key)
                 .collect();
-            for (key, mut paint) in self
-                .paints
-                .extract_if(|key, _| !shown.get(key).copied().unwrap_or(false))
-            {
+            for (key, mut paint) in self.paints.extract_if(|key, _| !shown.contains(key)) {
                 paint.line = None;
                 paint.halo = None;
                 self.departed.push_front((key, paint));
@@ -223,7 +187,7 @@ impl Routes {
         Ok(())
     }
 
-    fn guide(
+    fn paint(
         &mut self,
         device: &Device,
         guides: &mut Guides,
@@ -231,7 +195,7 @@ impl Routes {
         origin: Point,
         destination: &Destination,
         view: &Viewport,
-    ) -> Result<&Guide> {
+    ) -> Result<&mut Paint> {
         if !self.paints.contains_key(key) {
             let kept = self.departed.iter().position(|(kept, _)| kept == key);
             let paint = match kept.and_then(|index| self.departed.remove(index)) {
@@ -243,7 +207,7 @@ impl Routes {
             };
             self.paints.insert(key.clone(), paint);
         }
-        Ok(&self.paints[key].guide)
+        Ok(self.paints.get_mut(key).unwrap())
     }
 
     /// Makes what the arcs in `view` need. Runs before the frame's drawing
@@ -264,15 +228,16 @@ impl Routes {
         };
         let moving = prepared.rest.is_some();
         let scale = view.axis_scale();
-        let mut glowing = Vec::new();
+        let glowing: Vec<_> = showing(activity, &self.arcs)
+            .filter(|(_, shown)| shown.style.halo.is_some())
+            .map(|(route, shown)| (route.key.clone(), shown.style))
+            .collect();
+        // Recording the glow at every step of a zoom would slow each one, so a
+        // moving view carries the glow of the same arcs along.
+        let carried = moving && self.glow.as_ref().is_some_and(|glow| glow.fits(&glowing));
         let mut replaced = false;
-        for (route, &opacity) in activity.routes.iter().zip(&self.routes) {
-            if opacity == 0.0 {
-                continue;
-            }
-            let destination = &self.model.destinations[route.destination];
+        for (route, _) in showing(activity, &self.arcs) {
             let paint = self.paints.get_mut(&route.key).unwrap();
-            paint.style = Style::new(prepared, destination, route.sending, route.strength.shown);
             if !paint.guide.shows(view) {
                 continue;
             }
@@ -283,38 +248,34 @@ impl Routes {
                     budget.waits = true;
                 } else if budget.allows() {
                     let detail = 2.0f32.powf(view.view_scale().log2().ceil());
-                    let end = destination.landing.point;
+                    let end = self.model.destinations[route.destination].landing.point;
                     paint.guide = guides.guide(device, &route.key, origin, end, detail)?;
                     paint.line = None;
                     paint.halo = None;
                 }
             }
-            if paint.line.is_none() || !paint.current(scale) && budget.lasts() {
-                replaced |= paint.restyle(device, scale)?;
-            } else if !paint.current(scale) && (!activity.fading() || paint.rescaled(scale)) {
-                // Each step of a fade draws new widths anyway.
+            let current = paint.current(scale, carried);
+            if paint.line.is_none() || !current && budget.lasts() {
+                replaced |= paint.restyle(device, scale, carried)?;
+            } else if !current {
                 self.stale.push(route.key.clone());
             }
+            // The strokes of a carried glow wait for the view to rest.
+            budget.waits |= carried && !fits(&paint.halo, paint.style.halo, scale);
             if paint
                 .core
                 .as_ref()
-                .is_none_or(|core| core.color != paint.style.core)
+                .is_none_or(|core| core.color != paint.style.color)
             {
-                paint.core = Some(Core::new(device, &paint.guide, paint.style.core, scale)?);
-            }
-            if paint.style.halo.is_some() {
-                glowing.push((route.key.clone(), paint.style));
+                paint.core = Some(Core::new(device, &paint.guide, paint.style.color, scale)?);
             }
         }
         if let Some(glow) = &mut self.glow {
             glow.stale |= replaced;
-            if glow.arcs == glowing {
-                let current = !glow.stale && glow.view == *view;
-                if current || moving {
-                    // A moving view carries its glow along.
-                    budget.waits |= !current;
-                    return Ok(());
-                }
+            let current = !glow.stale && glow.view == *view && glow.arcs == glowing;
+            if current || carried {
+                budget.waits |= !current;
+                return Ok(());
             }
         }
         self.glow = if glowing.is_empty() {
@@ -339,12 +300,18 @@ impl Routes {
 
     /// Replaces the stale strokes within the budget, so the picture is drawn
     /// again once for all of them.
-    pub fn restyle(&mut self, device: &Device, view: &Viewport, budget: &mut Budget) -> Result<()> {
+    pub fn restyle(
+        &mut self,
+        device: &Device,
+        view: &Viewport,
+        moving: bool,
+        budget: &mut Budget,
+    ) -> Result<()> {
         while let Some(key) = self.stale.last()
             && budget.allows()
         {
             if let Some(paint) = self.paints.get_mut(key)
-                && paint.restyle(device, view.axis_scale())?
+                && paint.restyle(device, view.axis_scale(), moving)?
                 && let Some(glow) = &mut self.glow
             {
                 glow.stale = true;
@@ -361,14 +328,14 @@ impl Routes {
         arcs: Vec<(DestinationKey, Style)>,
     ) -> Result<Glow> {
         for (_, style) in &arcs {
-            if !self.halos.iter().any(|(color, _)| *color == style.glow) {
-                let stops = device.stops(&[(0.0, alpha(style.glow, 0.3)), (1.0, style.glow)])?;
+            if !self.halos.iter().any(|(color, _)| *color == style.color) {
+                let stops = device.stops(&[(0.0, alpha(style.color, 0.3)), (1.0, style.color)])?;
                 let halo = device.radial(Vector2::zero(), Vector2::one(), &stops)?;
-                self.halos.push((style.glow, halo));
+                self.halos.push((style.color, halo));
             }
         }
         self.halos
-            .retain(|(color, _)| arcs.iter().any(|(_, style)| style.glow == *color));
+            .retain(|(color, _)| arcs.iter().any(|(_, style)| style.color == *color));
         let radius = Vector2::new(30.0, 30.0) / view.axis_scale();
         // SAFETY: The render thread owns the context and retained resources.
         // This session ends and restores its target before the main frame starts.
@@ -391,7 +358,7 @@ impl Routes {
                     let halos = &self.halos;
                     let (_, brush) = halos
                         .iter()
-                        .find(|(color, _)| *color == style.glow)
+                        .find(|(color, _)| *color == style.color)
                         .unwrap();
                     brush.SetCenter(paint.guide.end);
                     brush.SetRadiusX(radius.X);
@@ -494,10 +461,7 @@ impl Routes {
                 );
             }
             for turn in -1..=1 {
-                for (route, &opacity) in activity.routes.iter().zip(&self.routes) {
-                    if opacity == 0.0 {
-                        continue;
-                    }
+                for (route, shown) in showing(activity, &self.arcs) {
                     let paint = &self.paints[&route.key];
                     let (Some((_, stroke)), Some(core)) = (&paint.line, &paint.core) else {
                         continue;
@@ -509,7 +473,7 @@ impl Routes {
                         draw_stroke(device, view, turn, stroke, ink);
                     } else {
                         core.brush
-                            .SetOpacity((0.18 + 0.82 * paint.style.strength) * opacity);
+                            .SetOpacity((0.18 + 0.82 * shown.style.strength) * shown.opacity);
                         draw_stroke(device, view, turn, stroke, &core.brush);
                     }
                 }
@@ -538,21 +502,20 @@ impl Routes {
             }
         }
         let ink = prepared.appearance.colors().ink;
-        let pointed = prepared.inspection.pointed.as_ref();
+        let pointed = prepared.pointed.as_ref();
         let mut lights = Vec::new();
         for (destination, &opacity) in self.model.destinations.iter().zip(&self.lights) {
             let point = view.screen(destination.landing.point);
             if opacity == 0.0 || !near(view, point, 8.0) {
                 continue;
             }
-            let marked = marked(&prepared.inspection, &self.model, destination);
-            let size = if marked || pointed == Some(&destination.landing.key) {
+            let size = if pointed == Some(&destination.landing.key) {
                 1.5
             } else {
                 1.0
             };
             lights.push(Sprite::new(
-                shade(prepared, marked, ink),
+                ink,
                 opacity,
                 Matrix3x2::scale(size, size) * Matrix3x2::translation(point.X, point.Y),
             ));
@@ -566,84 +529,29 @@ impl Routes {
         marks.draw(device, light, &lights)
     }
 
-    /// Draws the moving dots, above the arcs.
-    pub fn draw_dots(&self, device: &Device, prepared: &Prepared, clock: Instant) -> Result<()> {
-        let Some(origin) = self.origin else {
-            return Ok(());
-        };
+    /// Draws the pointed place's lines again in ink, over the kept picture, so
+    /// pointing never draws that picture anew.
+    pub fn draw_pointed(&self, device: &Device, prepared: &Prepared) {
         let view = &prepared.viewport;
-        let palette = prepared.appearance.colors();
-        let opacity = self.origin_opacity();
-        let mut dots = Vec::new();
-        for (dot, along) in self.traffic.flying(clock) {
-            let Some(paint) = self.paints.get(&dot.key) else {
-                continue;
-            };
-            let circle = &paint.guide.circle;
-            let here = circle.at(along);
-            let point = view.screen(here);
-            if !near(view, point, TAIL + 1.0) {
-                continue;
-            }
-            let home = apart(view, here, origin).length_squared().sqrt();
-            let end = circle.at(1.0);
-            let peer = apart(view, here, end).length_squared().sqrt();
-            let strength = under(home)
-                * under(peer)
-                * landing(peer)
-                * origin_fade(home / ORIGIN_RADIUS, opacity);
-            if strength <= 0.0 {
-                continue;
-            }
-            let step = if dot.sending { 0.01 } else { -0.01 };
-            let ahead = circle.at((along + step).clamp(0.0, 1.0));
-            let heading = apart(view, here, ahead);
-            let length = heading.length_squared().sqrt();
-            let (cos, sin) = if length > 0.0 {
-                (heading.X / length, heading.Y / length)
-            } else {
-                (1.0, 0.0)
-            };
-            let color = if dot.sending {
-                palette.upload
-            } else {
-                palette.download
-            };
-            dots.push(Sprite::new(
-                shade(prepared, paint.style.marked, color),
-                strength,
-                Matrix3x2 {
-                    M11: cos,
-                    M12: sin,
-                    M21: -sin,
-                    M22: cos,
-                    M31: point.X,
-                    M32: point.Y,
-                },
-            ));
-            #[cfg(test)]
-            if let Some(observations) = &device.observations {
-                observations
-                    .pulses
-                    .borrow_mut()
-                    .push(crate::map::PresentedPulse {
-                        key: dot.key.clone(),
-                        sending: dot.sending,
-                        position: point,
-                    });
+        let paint = prepared
+            .pointed
+            .as_ref()
+            .and_then(|key| self.paints.get(key));
+        let (Some(paint), Some(ink)) = (paint, &self.ink) else {
+            return;
+        };
+        let Some((_, stroke)) = &paint.line else {
+            return;
+        };
+        for turn in -1..=1 {
+            if paint.guide.reaches(view, turn) {
+                draw_stroke(device, view, turn, stroke, ink);
             }
         }
-        let marks = self.marks.as_ref().unwrap();
-        marks.draw(device, &marks.dot, &dots)
-    }
-
-    /// The time until the dots next change the map.
-    pub fn next(&self, view: &Viewport, clock: Instant) -> Option<Duration> {
-        self.traffic.next(clock, MOTION, |key| {
-            self.paints
-                .get(key)
-                .is_some_and(|paint| paint.guide.shows(view))
-        })
+        // SAFETY: BeginDraw is live on this render thread's device.
+        unsafe {
+            device.context.SetTransform(&Matrix3x2::identity());
+        }
     }
 
     pub fn hit(&self, view: &Viewport, point: Vector2) -> Option<DestinationKey> {
@@ -711,29 +619,46 @@ impl Routes {
     }
 }
 
+impl Glow {
+    /// Whether it shows the same arcs in the same colors, whatever their
+    /// strengths.
+    fn fits(&self, arcs: &[(DestinationKey, Style)]) -> bool {
+        self.arcs.len() == arcs.len()
+            && self
+                .arcs
+                .iter()
+                .zip(arcs)
+                .all(|((key, style), (other, shown))| key == other && style.color == shown.color)
+    }
+}
+
+/// The activity's arcs that show.
+fn showing<'a>(
+    activity: &'a Activity,
+    arcs: &'a [Option<Shown>],
+) -> impl Iterator<Item = (&'a Route, Shown)> {
+    activity
+        .routes
+        .iter()
+        .zip(arcs)
+        .filter_map(|(route, shown)| Some((route, (*shown)?)))
+}
+
 impl Style {
-    fn new(prepared: &Prepared, destination: &Destination, sending: bool, strength: f32) -> Self {
+    fn new(prepared: &Prepared, sending: bool, strength: f32) -> Self {
         let palette = prepared.appearance.colors();
         let color = if sending {
             palette.upload
         } else {
             palette.download
         };
-        let inspection = &prepared.inspection;
-        let marked = marked(inspection, &prepared.model, destination);
-        let chosen = marked && matches!(inspection.selected, Some(Selection::Map(_)));
         let glows = strength > 0.0 && prepared.appearance.contrast.is_none();
         Self {
             strength,
-            marked,
-            line: step(1.0 + 5.0 * strength, 4.0).max(if marked { 2.0 } else { 1.0 }),
+            // Strength is a logarithm, so its power sets busy arcs clearly apart.
+            line: step(1.0 + 6.0 * strength.powf(2.2), 4.0),
             halo: glows.then(|| step(2.0 + 3.0 * strength, 2.0)),
-            core: if chosen {
-                palette.ink
-            } else {
-                shade(prepared, marked, color)
-            },
-            glow: shade(prepared, marked, color),
+            color,
         }
     }
 }
@@ -744,11 +669,9 @@ impl Paint {
             guide,
             style: Style {
                 strength: 0.0,
-                marked: false,
                 line: 1.0,
                 halo: None,
-                core: D2D1_COLOR_F::default(),
-                glow: D2D1_COLOR_F::default(),
+                color: D2D1_COLOR_F::default(),
             },
             line: None,
             halo: None,
@@ -756,36 +679,38 @@ impl Paint {
         }
     }
 
-    /// Whether everything it draws fits its style and the scale.
-    fn current(&self, scale: Vector2) -> bool {
+    /// Whether everything it draws fits its style and the scale. The halo does
+    /// not count while the glow is `carried`.
+    fn current(&self, scale: Vector2, carried: bool) -> bool {
         fits(&self.line, Some(self.style.line), scale)
-            && fits(&self.halo, self.style.halo, scale)
-            && !self.rescaled(scale)
+            && (carried || fits(&self.halo, self.style.halo, scale))
+            && !self.rescaled(scale, carried)
     }
 
     /// Whether something it draws was made for another scale.
-    fn rescaled(&self, scale: Vector2) -> bool {
+    fn rescaled(&self, scale: Vector2, carried: bool) -> bool {
         self.line
             .iter()
-            .chain(&self.halo)
+            .chain(self.halo.iter().filter(|_| !carried))
             .any(|(_, stroke)| !stroke.current(scale, TOLERANCE))
             || self.core.as_ref().is_some_and(|core| !core.current(scale))
     }
 
-    /// Returns whether it replaced the glow's stroke.
-    fn restyle(&mut self, device: &Device, scale: Vector2) -> Result<bool> {
+    /// Returns whether it replaced the glow's stroke, which it leaves alone
+    /// while the glow is `carried`.
+    fn restyle(&mut self, device: &Device, scale: Vector2, carried: bool) -> Result<bool> {
         let make = |width: f32| -> Result<_> {
             Ok((width, device.stroke(&self.guide.path, scale, width)?))
         };
         if !fits(&self.line, Some(self.style.line), scale) {
             self.line = Some(make(self.style.line)?);
         }
-        let replaced = !fits(&self.halo, self.style.halo, scale);
+        let replaced = !carried && !fits(&self.halo, self.style.halo, scale);
         if replaced {
             self.halo = self.style.halo.map(make).transpose()?;
         }
         if self.core.as_ref().is_some_and(|core| !core.current(scale)) {
-            self.core = Some(Core::new(device, &self.guide, self.style.core, scale)?);
+            self.core = Some(Core::new(device, &self.guide, self.style.color, scale)?);
         }
         Ok(replaced)
     }
@@ -864,51 +789,11 @@ fn draw_stroke(device: &Device, view: &Viewport, turn: i32, stroke: &Stroke, bru
     }
 }
 
-fn marked(inspection: &Inspection, model: &Model, destination: &Destination) -> bool {
-    inspection
-        .selected
-        .as_ref()
-        .is_some_and(|selected| model.holds(destination, selected.places()))
-}
-
-/// A selected table row fades every other place, except in High Contrast.
-fn shade(prepared: &Prepared, marked: bool, color: D2D1_COLOR_F) -> D2D1_COLOR_F {
-    let fades = matches!(prepared.inspection.selected, Some(Selection::Row(_)))
-        && prepared.appearance.contrast.is_none();
-    if fades && !marked {
-        faded(color)
-    } else {
-        color
-    }
-}
-
-fn faded(color: D2D1_COLOR_F) -> D2D1_COLOR_F {
-    let gray = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
-    D2D1_COLOR_F {
-        r: gray,
-        g: gray,
-        b: gray,
-        a: color.a * 0.25,
-    }
-}
-
 fn near(view: &Viewport, point: Vector2, margin: f32) -> bool {
     point.X >= -margin
         && point.Y >= -margin
         && point.X <= view.size.X + margin
         && point.Y <= view.size.Y + margin
-}
-
-/// The way on screen between two places in DIPs, the short way round.
-fn apart(view: &Viewport, from: Point, to: Point) -> Vector2 {
-    let mut step = view.coordinates(to) - view.coordinates(from);
-    step.X = wrap(step.X, 0.0);
-    step * view.axis_scale()
-}
-
-/// Hides a dot near an end of its arc, so it seems to pass under the light.
-fn under(distance: f32) -> f32 {
-    ((distance - 3.5) / 6.5).clamp(0.0, 1.0)
 }
 
 /// An arc's strength at a distance in DIPs from its destination.

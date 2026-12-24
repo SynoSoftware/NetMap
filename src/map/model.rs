@@ -4,22 +4,25 @@
 
 use super::viewport::project;
 use crate::{
-    connections::{Bytes, Observation, ObservationId, Rates, Window},
+    connections::{Observation, ObservationId, Rates},
     geography::{Area, Point, World},
     geolocation::Location,
 };
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
-    time::{Duration, Instant},
+    time::Duration,
 };
 use windows_numerics::Vector2;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct Place {
-    pub code: Box<str>,
-    coordinates: Option<(u64, u64)>,
-    pub cities: bool,
+/// What a person reads about one place on the map.
+#[derive(Clone, PartialEq)]
+pub struct Facts {
+    pub name: String,
+    pub connections: usize,
+    pub active: usize,
+    pub rates: Option<Rates>,
+    /// Some of the place's traffic is missing from `rates`.
+    pub partial: bool,
 }
 
 fn coordinates(point: Point) -> (u64, u64) {
@@ -27,33 +30,6 @@ fn coordinates(point: Point) -> (u64, u64) {
     let bits = |value: f64| if value == 0.0 { 0 } else { value.to_bits() };
     (bits(point.longitude), bits(point.latitude))
 }
-
-impl Place {
-    fn new(location: &Location, cities: bool) -> Self {
-        Self {
-            code: location.code.clone(),
-            coordinates: if cities {
-                location.point.map(coordinates)
-            } else {
-                None
-            },
-            cities,
-        }
-    }
-
-    pub fn contains(&self, location: &Location) -> bool {
-        self.code == location.code
-            && self.coordinates
-                == if self.cities {
-                    location.point.map(coordinates)
-                } else {
-                    None
-                }
-    }
-}
-
-/// The places one destination shows, its landing first. Never empty.
-pub type Places = Arc<[Place]>;
 
 // The order settles which of two equally busy places a destination lands at.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -70,40 +46,37 @@ pub struct Located<'a> {
 
 #[derive(Debug)]
 pub struct Group {
-    pub place: Place,
+    pub location: Location,
+    /// Whether it holds one place, and not a whole country.
+    pub city: bool,
     pub point: Point,
     pub estimated: bool,
     pub observations: Vec<ObservationId>,
     pub active: usize,
     pub rates: Option<Rates>,
-    pub bytes: Bytes,
     pub partial: bool,
     pub introduced: Duration,
     pub regions: Vec<Region>,
-    location: Location,
 }
 
 impl Group {
     fn new(location: &Location, point: Point, cities: bool) -> Self {
         Self {
-            place: Place::new(location, cities),
+            location: location.clone(),
+            city: cities,
             point,
             estimated: !cities,
             observations: Vec::new(),
             active: 0,
             rates: None,
-            bytes: Bytes::default(),
             partial: false,
             introduced: Duration::ZERO,
             regions: Vec::new(),
-            location: location.clone(),
         }
     }
 
     fn add(&mut self, observation: &Observation, location: &Location) {
         self.observations.push(observation.id);
-        self.bytes.received += observation.bytes.received;
-        self.bytes.sent += observation.bytes.sent;
         self.estimated |= location.point.is_none();
         self.introduced = self.introduced.max(observation.introduced);
         if observation.rates.is_some_and(|rates| rates.total() > 0.0) {
@@ -116,13 +89,13 @@ impl Group {
             });
             total.received += rates.received;
             total.sent += rates.sent;
-        } else {
+        } else if observation.unmeasured() {
             self.partial = true;
         }
     }
 
     pub fn name(&self) -> String {
-        if !self.place.cities {
+        if !self.city {
             return self.location.country.to_string();
         }
         match (&self.location.city, self.location.point) {
@@ -145,7 +118,6 @@ pub struct Placement {
     pub point: Point,
     pub share: f64,
     pub area: Option<Box<str>>,
-    pub rank: usize,
 }
 
 /// What the map shows at one point: the placements too close to tell apart at
@@ -184,14 +156,8 @@ pub struct Model {
     pub groups: Vec<Group>,
     pub destinations: Vec<Destination>,
     pub unlocated: usize,
-    pub traffic: Option<TrafficSample>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TrafficSample {
-    pub source: u64,
-    pub window: Window,
-    pub sampled: Instant,
+    /// The end of the sample it shows, on the collection clock.
+    pub sampled: Duration,
 }
 
 impl Model {
@@ -264,17 +230,17 @@ impl Model {
             country_order
         } {
             let group = &mut model.groups[index];
-            let country = countries.get(group.place.code.as_ref());
+            let country = countries.get(group.location.code.as_ref());
             if !group.estimated || country.is_none_or(|country| country.areas.is_empty()) {
                 model
                     .destinations
-                    .push(placement(index, group, group.point, 1.0, None, 0).into());
+                    .push(placement(index, group, group.point, 1.0, None).into());
                 continue;
             }
             group.regions = regions(&country.unwrap().areas, meridian, scale);
             let used = &group.regions[..reach(&group.regions, group.active.max(1))];
             let total: f64 = used.iter().map(|region| region.population).sum();
-            for (rank, region) in used.iter().enumerate() {
+            for region in used {
                 model.destinations.push(
                     placement(
                         index,
@@ -282,7 +248,6 @@ impl Model {
                         region.point,
                         region.population / total,
                         Some(region.name.clone()),
-                        rank,
                     )
                     .into(),
                 );
@@ -384,19 +349,6 @@ impl Model {
             })
     }
 
-    /// The bytes received and sent that a destination's arc shows, shared alike.
-    pub fn bytes(&self, destination: &Destination) -> (f64, f64) {
-        destination
-            .members()
-            .fold((0.0, 0.0), |(received, sent), member| {
-                let bytes = self.groups[member.group].bytes;
-                (
-                    received + bytes.received as f64 * member.share,
-                    sent + bytes.sent as f64 * member.share,
-                )
-            })
-    }
-
     /// The destination's groups, each once although an estimated group can
     /// place several of its regions there.
     pub fn groups_of<'a>(
@@ -410,45 +362,36 @@ impl Model {
             .map(|member| &self.groups[member.group])
     }
 
-    pub fn places(&self, destination: &Destination) -> Places {
-        self.groups_of(destination)
-            .map(|group| group.place.clone())
-            .collect()
-    }
-
-    pub fn holds(&self, destination: &Destination, places: &[Place]) -> bool {
-        destination
-            .members()
-            .any(|member| places.contains(&self.groups[member.group].place))
-    }
-
-    /// The first place's name, with the number of the others.
-    pub fn name(&self, places: &[Place]) -> Option<String> {
-        let name = self
-            .groups
+    pub fn destination(&self, key: &DestinationKey) -> Option<&Destination> {
+        self.destinations
             .iter()
-            .find(|group| Some(&group.place) == places.first())?
-            .name();
-        Some(match places.len() {
+            .find(|destination| destination.landing.key == *key)
+    }
+
+    /// The landing's name, with the number of the other places.
+    pub fn name(&self, destination: &Destination) -> String {
+        let name = self.groups[destination.landing.group].name();
+        match self.groups_of(destination).count() {
             1 => name,
             2 => format!("{name} and 1 more place"),
             count => format!("{name} and {} more places", count - 1),
-        })
+        }
     }
 
-    pub fn describe(&self, destination: &Destination) -> String {
-        let mut connections = 0;
-        let mut active = 0;
-        let mut rates: Option<Rates> = None;
-        let mut partial = false;
-        let mut estimated = false;
+    pub fn facts(&self, destination: &Destination) -> Facts {
+        let mut facts = Facts {
+            name: self.name(destination),
+            connections: 0,
+            active: 0,
+            rates: None,
+            partial: false,
+        };
         for group in self.groups_of(destination) {
-            connections += group.observations.len();
-            active += group.active;
-            partial |= group.partial;
-            estimated |= group.estimated;
+            facts.connections += group.observations.len();
+            facts.active += group.active;
+            facts.partial |= group.partial;
             if let Some(measured) = group.rates {
-                let total = rates.get_or_insert(Rates {
+                let total = facts.rates.get_or_insert(Rates {
                     received: 0.0,
                     sent: 0.0,
                 });
@@ -456,6 +399,17 @@ impl Model {
                 total.sent += measured.sent;
             }
         }
+        facts
+    }
+
+    pub fn describe(&self, destination: &Destination) -> String {
+        let Facts {
+            name,
+            connections,
+            active,
+            rates,
+            partial,
+        } = self.facts(destination);
         let rates = rates.map_or_else(
             || "Receive: Unavailable\nSend: Unavailable".to_string(),
             |rates| {
@@ -477,12 +431,13 @@ impl Model {
                 "Country estimate near {area}\nShare: {:.0}% of grouped traffic",
                 destination.landing.share * 100.0
             ),
-            _ if estimated => "Approximate country location".to_string(),
+            _ if self.groups_of(destination).any(|group| group.estimated) => {
+                "Approximate country location".to_string()
+            }
             _ => "Approximate city location".to_string(),
         };
         format!(
-            "{}\nConnections: {connections} • Active: {active}\n{rates}\nAccuracy: {precision}",
-            self.name(&self.places(destination)).unwrap_or_default(),
+            "{name}\nConnections: {connections} • Active: {active}\n{rates}\nAccuracy: {precision}"
         )
     }
 }
@@ -531,11 +486,10 @@ fn placement(
     point: Point,
     share: f64,
     area: Option<Box<str>>,
-    rank: usize,
 ) -> Placement {
     Placement {
         key: DestinationKey {
-            code: group.place.code.clone(),
+            code: group.location.code.clone(),
             coordinates: coordinates(point),
             estimated: group.estimated,
         },
@@ -543,7 +497,6 @@ fn placement(
         point,
         share,
         area,
-        rank,
     }
 }
 
@@ -617,7 +570,7 @@ mod tests {
             });
             model
                 .destinations
-                .push(placement(index, &group, point, 1.0, None, 0).into());
+                .push(placement(index, &group, point, 1.0, None).into());
             model.groups.push(group);
         }
         model
@@ -651,7 +604,7 @@ mod tests {
             })
         );
         assert_eq!(
-            model.name(&model.places(busiest)).unwrap(),
+            model.name(busiest),
             "City 1, United States and 2 more places"
         );
         // Twice the scale tells the places apart.
@@ -712,7 +665,7 @@ mod tests {
                 &Observation {
                     id: ObservationId(index as u64),
                     tuple: Tuple {
-                        process: (index != 0).then_some(ProcessId {
+                        process: Some(ProcessId {
                             pid: 1,
                             generation: 1,
                         }),

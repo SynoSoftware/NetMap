@@ -30,6 +30,20 @@ pub(crate) enum Mode {
     Preview(HWND),
 }
 
+/// Answers the Settings button of Windows' screen saver page.
+pub(crate) fn configure(owner: Option<usize>) {
+    let owner = owner.map(|value| HWND(value as *mut _));
+    // SAFETY: Windows supplied this window, and it only owns the modal message.
+    unsafe {
+        MessageBoxW(
+            owner.filter(|&owner| IsWindow(Some(owner)).as_bool()),
+            w!("This screen saver has no settings of its own. It shows the same map as NetMap."),
+            w!("NetMap"),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
 struct Saver {
     app: Rc<Application>,
     mode: Mode,

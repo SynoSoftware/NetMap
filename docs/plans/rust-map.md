@@ -12,8 +12,13 @@ Mandatory implementation guidance lives in [Architecture](../agents/architecture
 [Porting](../agents/porting.md) and [Development](../agents/development.md).
 Those documents own module organization, native mechanisms and working
 procedures; this specification owns the result they must deliver.
-The [Settings specification](settings.md) owns the dialog's content tree, search,
-resets, editing behavior and Goz shell porting requirements.
+
+Since 2026-12-24 NetMap is only the map. The menu bar, the status bar, the Fit
+and Maximize buttons, the connection table, the process tree, the filters and the
+Settings window are gone, because the program exists to show in the background what
+the PC connects to. Program names can come back later. The
+[Settings](settings.md) and [exploration](connection-filters.md) plans record the
+removed windows. The checkpoint and the history below also describe them.
 
 ## Implementation status
 
@@ -1097,7 +1102,7 @@ the whole PC instead of the torrent engine. Preserve the map's appearance,
 projection, navigation, rendering effects, architecture and optimizations.
 The person should recognize the same map and be able to move around it in the
 same way. The work is a port with a new observation source, followed by new
-presentation modes and deeper connection exploration.
+presentation modes.
 
 The port must use memory efficiently, with retained resources proportionate to
 the required map, observations and active presentation targets. Preserve the
@@ -1110,14 +1115,13 @@ Deliver it in two stages, in this order:
 
 | Stage | Person's experience | Required result |
 | --- | --- | --- |
-| 1. Converted map and all PC connections | Open an ordinary movable, resizable Windows window. See live destinations and measured receive/send activity for the PC. Pan, zoom, Fit and use the existing map's basic hover/selection behavior. | The complete optimized Rust map works with the whole-PC observation source and local geolocation. Its visual and performance parity is verified before more hosting modes are added. |
-| 2. Background, screensaver and exploration | Put that same map behind desktop icons, use it as a Windows screensaver, or open it as an interactive window. Click a destination or connection guide to examine the actual connections and applications represented there. | New hosts and drill-down consume the existing map and connection facts; they do not create another renderer, projection or collector implementation. |
+| 1. Converted map and all PC connections | Open an ordinary movable, resizable Windows window. See live destinations and measured receive/send activity for the PC. Pan, zoom, fit and point at a place to read its facts. | The complete optimized Rust map works with the whole-PC observation source and local geolocation. Its visual and performance parity is verified before more hosting modes are added. |
+| 2. Background and screensaver | Put that same map behind desktop icons, use it as a Windows screensaver, or open it as an interactive window. | New hosts consume the existing map and connection facts; they do not create another renderer, projection or collector implementation. |
 
 Stage 1 is a useful deliverable in its own right. Desktop attachment, tray-based
-hosting transitions, screensaver installation/preview and a connection-exploration
-pane are stage 2 work, not prerequisites for starting or accepting stage 1.
-Existing map hit testing, selected-route rendering and hover descriptions still
-belong to the port; the new click-to-explore workflow comes later.
+hosting transitions and the screensaver are stage 2 work, not prerequisites for
+starting or accepting stage 1. Existing map hit testing and hover descriptions
+still belong to the port.
 
 ### What all PC connections means
 
@@ -1184,23 +1188,21 @@ in TinyTorrent2; save window placement and map-detail choice. Stage 2 adds host
 selection and appropriate lifetime rules without changing the map's behavior.
 
 All existing map optimizations are stage 1 requirements. Background/screensaver
-hosting and richer exploration are the only planned feature deferrals; a
+hosting is the only planned feature deferral; a
 TCP-only or simulated-activity viewer is an intermediate development result,
 not the completed whole-PC stage.
 
-### Stage 1 window and visible states
+### Window and visible states
 
-Open directly on the fitted world map, initially in Countries detail as in
-TinyTorrent2. The normal title bar moves/resizes the window. Keep the current
-map's compact Fit/zoom controls and speed placement; native menu commands expose
-Countries/Cities, Settings and Exit. Dataset maintenance and origin fallback
-belong to Settings > Location, rather than a separate Location menu.
-Keep normal Win32 chrome and common controls. The native
-[Settings dialog](settings.md) includes Map, Connections and Location pages,
-search, page/global reset and OK/Cancel/Apply with a status bar. Commands that
-also appear in menus use the same preference and operation owners.
-There is no dashboard, sidebar, tray lifetime or connection-exploration list in
-this stage. Choose the lightest native composition that keeps commands reachable.
+The window holds only the map: a borderless acrylic window that resizes at its
+edges. It has no title bar, menu bar, status bar or buttons. Every command is in
+one menu, which a right-click on the map or on the tray icon opens. Esc closes the
+window, and the map returns to the desktop. Only Exit stops NetMap. Pointing at a
+place, or choosing it with the arrow keys, shows its facts in a small card.
+
+The map shows places in Cities detail. City data is a separate download, so the
+menu offers Get city data until it is installed and Cancel city download while it
+runs. Countries detail stays available in the preferences file.
 
 A compact summary reports observed connections, those transferring measured
 bytes and those with map locations. Its scope is the accepted whole-PC snapshot;
@@ -1224,7 +1226,7 @@ traffic in their descriptions; do not label a closed flow as a live socket.
 Establishment and traffic are separate signals. A newly observed connection
 starts bright, stays at full establishment visibility for Bright for, then
 linearly fades to zero over Fade out. Initial defaults are 10 seconds bright
-and 20 seconds fading; both are saved, configurable durations. Bright for is a
+and 20 seconds fading; both are saved. Bright for is a
 positive whole number of seconds; Fade out may be zero for immediate removal
 after the bright period. Accepting changed durations applies them to existing
 highlight ages without restarting an observation or resurrecting a retired one.
@@ -1237,37 +1239,31 @@ introduces a UDP flow. Traffic, close events, polling, lookup completion,
 selection and redraw do not restart the establishment clock. An unlocatable
 observation remains represented in the summary, without a fabricated map point.
 
-Measured bytes earn finite directional dots on the existing guide: send moves
-toward the destination, receive toward the origin. Bidirectional traffic shows
-both directions. Heavier measured traffic has thicker guides and more dots.
-Dots represent byte batches, not packets. Every dot on the map stands for the
-same number of bytes. That size follows the total traffic: it rises at once and
-falls after ten quieter seconds, so the map stays readable at 10 KiB/s and at
-100 MiB/s. The map shows at most one dot for every 10,000 square DIPs.
-Zero measured bytes earn no dots, and an unchanged sample cannot repeat them.
+Nothing on the map moves, because continuous motion disturbs a desktop
+background and costs a redraw in every frame. The color of a route shows where
+most of its traffic goes: the download color when this PC receives more, and the
+upload color when it sends more. The color changes only when the other direction
+is half again as busy. Total traffic sets the route's thickness, from 1 DIP to
+7 DIPs at 5 MiB/s, and its brightness. Rejected: moving dots, for the reasons
+above, and still arrows on the routes, because they repeat what the color says.
+The map changes at most once with each sample, and the establishment fade moves
+with it.
 Partial collection may still show the bytes actually observed without claiming
-complete rates or attribution. Sub-dot remainders accumulate; expired samples
-and suspended views do not create a catch-up animation. Establishment brightness
+complete rates or attribution. Establishment brightness
 alone never claims transferred bytes. The establishment highlight may finish
-while measured traffic continues; idle TCP facts remain available in All
-connections even when their map trace is hidden. The
-[exploration prototype](connection-filters.md) records the proposed adaptive
-legend and configurable budget; those controls are not yet a selected design.
+while measured traffic continues.
 
 Destinations still aggregate observations. The establishment visibility of a
 group is the maximum of its contributing highlights; directional activity uses
 their measured rates. A new connection may brighten a shared destination, but
 does not reset older identities or their expiry. Retention alone creates no new
-traffic pulse or repeated bytes; bytes captured in the current interval may
-still pulse even if that connection has ended. Once neither establishment nor
-current activity contributes, its map trace disappears; live facts remain
-available and completed facts retire under the retention rule above. Hidden
+traffic or repeated bytes; bytes captured in the current interval may
+still show even if that connection has ended. Once neither establishment nor
+current activity contributes, its map trace disappears; completed facts retire under the retention rule above. Hidden
 marks are excluded from hit testing and the map's inspection cycle.
 
 Keep High Contrast marks solid and readable. In High Contrast or reduced motion,
-replace moving pulses and gradual dimming with a static activity indication and
-timed removal at the same deadline. Selection/focus stays legible without pinning
-completed observations. These temporal effects are the deliberate extension to
+replace gradual dimming with timed removal at the same deadline. These temporal effects are the deliberate extension to
 the source map; its spatial landing fade, projection and navigation remain.
 
 ### Distribution and saved data
@@ -1277,7 +1273,7 @@ and required notices/font resources. Keep each asset once; the distribution does
 not depend on the sibling TinyTorrent2 checkout or its build outputs. Save city
 MMDB, settings and download temporaries under `%LOCALAPPDATA%/NetMap`, not beside
 an executable installed in a read-only directory. Save only the chosen window
-placement, detail, speed position, origin and visibility durations; live
+placement, view, detail, theme, display, move key, origin and visibility durations; live
 connection history is not persisted. Screensaver packaging is stage 2 work.
 
 Use the existing monthly country-data acquisition policy when preparing a
@@ -1305,10 +1301,10 @@ settings and a usable dataset. A pending settings choice may not have been
 saved. Dataset updates retain the previous usable data until the new reader
 opens successfully.
 
-## Stage 2: hosting and exploration target
+## Stage 2: hosting target
 
 This section specifies the next product stage. None of its Windows hosting
-experiments or new exploration UI blocks completion of the stage 1 normal window.
+experiments blocks completion of the stage 1 normal window.
 
 ### Desktop background
 
@@ -1316,21 +1312,36 @@ Add explicit window and desktop hosting modes when both exist. One command owns
 each transition, whether invoked from the tray or the window menu. Screensaver
 activation is a Windows launch/lifetime path using the same compiled map modules.
 
-- Background mode is opt-in; remember the chosen mode after it is enabled.
-  Provide Open map, Use as desktop background and Exit through the tray. In
+- A new installation starts in background mode; remember the chosen mode.
+  Provide Open map, Use as desktop background and Exit through the tray. A click
+  on the tray icon opens that menu while the map is on the desktop, so the
+  background never leaves by accident; otherwise it opens the map. In
   window mode, the title bar moves the window; dragging inside the map pans it.
 - Desktop mode is passive. Icons, icon selection, drag-and-drop, desktop menus
   and ordinary shortcuts remain Explorer's. Do not use global input hooks or
-  steal focus to make the wallpaper interactive. Open map is the way to inspect
-  or reposition the map, then return it to the background.
-- Preserve zoom, geographic centre, map detail, inspected destination and
-  selection through a mode change. Resize only constrains the view as the
+  steal focus to make the wallpaper interactive.
+- The map on the desktop stops drawing while other windows cover its screen, and
+  resumes within a second when they no longer do. Collection continues.
+- The map on the desktop changes about every six seconds and shows the average
+  rates of that time, because each change costs a new drawing. The opened map and
+  a map being moved change every two seconds.
+- Move map repositions the map on the desktop. It brings the map in front of
+  the icons on the same display, at the same size, with a line that says what the
+  mouse and the keys do. Drag pans, the wheel zooms. Esc, the same key again, or
+  turning to another program puts the map back behind the icons.
+- A shortcut starts Move map, Win+Ctrl+Alt+M by default. NetMap holds it only
+  while at least half of the map is in sight or the desktop has the focus, so
+  other programs can use the same keys the rest of the time.
+  Change move key in the menu takes the next keys pressed: Win, Ctrl or Alt with
+  a letter, a digit or F1 to F24, unless another program holds them.
+- Preserve zoom, geographic centre, map detail and the pointed destination
+  through a mode change. Resize only constrains the view as the
   existing viewport already does. Clear transient hover and end an active drag
   cleanly before moving hosts. Preserve the normal window's bounds separately.
 - When desktop background is enabled, closing the normal window returns the map
   to the desktop. Otherwise closing it exits, as in stage 1. Exit in the tray
-  always shuts down the application. Save window placement, chosen monitor and
-  map detail; keep zoom/pan session-only, matching TinyTorrent2's map.
+  always shuts down the application. Save window placement, chosen monitor,
+  map detail, and the map's zoom and centre, which the next start restores.
 - Initially show the background map on one chosen monitor, defaulting to the
   primary monitor. The normal window can move between monitors. Verify mixed
   DPI, negative monitor coordinates, taskbar placement and monitor removal.
@@ -1341,7 +1352,7 @@ activation is a Windows launch/lifetime path using the same compiled map modules
   Exiting removes only NetMap's windows; the person's existing wallpaper stays
   underneath and becomes visible again.
 
-The [host implementation guidelines](../agents/architecture.md#stage-2-hosts-and-exploration)
+The [host implementation guidelines](../agents/architecture.md#stage-2-hosts)
 own Explorer attachment and native target replacement. This stage is accepted
 only after desktop placement, input and DPI work on the target Windows 11 build.
 
@@ -1354,13 +1365,12 @@ until it actually works.
 
 Provide a real Windows-selectable `.scr` entry using the same Rust application
 modules. Support full-screen execution, the settings preview parent window and
-configuration entry (`/s`, `/p <HWND>` and `/c` forms), with native argument
+the configuration entry, which only says that the saver has no options (`/s`, `/p <HWND>` and `/c` forms), with native argument
 handling and resource cleanup. Installation/selection is a deliberate user
 action through the standard Windows screensaver workflow.
 
-Full-screen mode renders the live map without exploration controls. Follow
+Full-screen mode renders the live map alone. Follow
 normal screensaver dismissal on input and leave sign-in-on-resume to Windows.
-A click dismisses the saver; it does not open connection details on top of it.
 Preview stays within its supplied parent and does not capture input or start a
 second full-screen surface. Do not display false sample traffic in a product
 preview when live collection is unavailable.
@@ -1376,86 +1386,17 @@ sign-in-on-resume, display sleep, multi-monitor DPI and preview-window teardown.
 The screensaver must not prevent the display from sleeping or replace Windows'
 lock/sign-in behavior.
 
-### Click-to-explore connections
+### Traffic facts
 
-In the ordinary window, clicking a destination marker or route opens a program
-summary for that location: one row per full executable path, with its connection
-count, combined receive/send rates and connection totals. Deduplicate capture-wide
-process totals by process instance. Missing paths fall back to known process
-instances; unidentified owners form an explicitly unidentified group. Do not
-invent software identity from an endpoint or a matching executable name.
-Show connections explicitly drills into that program's sockets; Back to programs
-returns to the location summary, even when the drilled result has become empty.
-The unfiltered All connections view still exposes individual observations.
-The table has a persistent destination caption and an **All connections** button
-above its rows. Clear remains reachable when the filter has no rows. Escape first
-clears row/destination selection, then returns to Map; F2, F3 and F4 select Map,
-Both and Table respectively.
-
-Table mode uses the selected [B composition](connection-filters.md#selected-native-behavior):
-the map is hidden, a native process tree sits beside the connection table, and
-Programs is the initial grouping. Users can choose Processes or Connections,
-search, filter by activity/protocol/country, and select a process with optional
-descendants. These temporary criteria affect Table mode; Map and Both preserve
-their geographic exploration behavior. Parent links require verified process
-instances, never a parent PID alone. Unidentified ownership stays explicit.
-Clear remains reachable with zero results and leaves saved software exclusions
-intact. A shared command serves the pane's hide button, edge reveal button and
-checked View menu item. Hiding preserves tree interaction state and only moves
-focus when its current control becomes hidden. Visibility and requested DIP width
-restore with window placement; narrow-window clamping does not overwrite that
-width. Query preparation uses the existing worker and rejects superseded results.
-
-Country detail includes that country's observations; coordinate detail includes
-that location; an estimated destination clearly identifies its country-level
-precision. Clicking a representative population point never claims exact
-knowledge of a connection's city.
-
-The connection list shows application/process name where accessible, PID,
-protocol, local and remote address/port, TCP state or UDP last-seen time,
-separate Country and City columns and measured receive/send rates where available.
-Do not put approximate coordinates in those cells. Compact state labels retain
-full TCP state or UDP last-seen information in the native row infotip. Show
-cumulative received/sent bytes for both connection and process, accumulated from
-accepted traffic during the current capture. Process totals survive connection
-retirement while that process remains current; loss/restricted coverage stays
-explicit and does not become a fabricated zero. All
-connections is the unfiltered entry, including unplottable endpoints. Selecting
-a row highlights the corresponding destination/route through the existing map
-selection mechanism. Escape/clear returns to all observations without moving
-the viewport. Keep selection identity stable through updates. A completed TCP
-connection is shown as ended while its observation remains retained under
-[connection visibility](#connection-visibility-and-traffic); UDP keeps its
-last-seen/flow-expiry distinction. When a completed observation retires, remove
-the row and clear that exact row's selection, without selecting another
-connection or extending retention. A selected destination group may remain
-while it still represents other accepted
-observations. Reused PIDs/sockets never inherit the expired connection's identity.
-
-Keep the related Map only, Table only and Map and table choices. Port the source's
-fitted-scale arrangement decision and per-orientation split proportions. All
-lists, counts, descriptions and map highlights read the same accepted snapshot.
-This stage explores local connection facts; packet content, remote-machine
-inspection, firewall controls and historical traffic recording are outside it.
-
-Captured traffic remains useful when application attribution is unavailable.
+Captured traffic remains useful when its process or connection is unknown.
 Retain remote/local endpoints and observed bytes as explicit endpoint-traffic
-observations, with no invented process or TCP lifetime. Unknown-owner activity
-does not authorize process actions or software exclusions. It has bounded idle
-retention and reuses the normal map, table and geolocation pipeline. Missing
+observations, with no invented process or TCP lifetime. It has bounded idle
+retention and reuses the normal map and geolocation pipeline. Missing
 measurements must not suppress other known activity in a shared destination.
-Under partial coverage, positive captured rates are lower bounds and are labeled
-accordingly; absent measurements remain unavailable. Byte conservation includes
-unknown-owner activity exactly once, separately from process totals.
-
-The map shows traffic through route thickness and finite measured-byte dots:
-received traffic moves toward this PC, sent traffic toward the destination. Keep
-numeric receive/send totals compact, with any partial-measurement warning.
-Detailed source rankings belong to exploration and accessible descriptions,
-rather than permanent text covering the map. Avoid double-counting country and
-coordinate representations. The table defaults to highest received rate and
-supports native rate-column sorting. A user receiving 13 MiB/s can see the
-contributing routes, then inspect the programs involved.
+Under partial coverage, positive captured rates are lower bounds; absent
+measurements remain unavailable. Byte conservation includes unknown-owner activity
+exactly once, separately from process totals. Avoid double-counting country and
+coordinate representations.
 
 Event ingestion and identity settlement must keep pace independently of the
 two-second presentation cadence. Draining native events or resolving a partial
@@ -1463,44 +1404,6 @@ batch must not reset the pending byte interval. Publication retains the worst
 coverage and all loss deltas across its accumulation passes; a later clean pass
 cannot erase a gap. Transient trace-statistics failures and old malformed records
 must not permanently poison later clean measurement intervals.
-
-Double-click/Enter on a known live process opens Process Explorer with that PID;
-when unavailable, open Task Manager and explain that PID selection is manual.
-The native process menu offers Explore process, Terminate process and a VirusTotal
-SHA-256 lookup. Termination validates native creation time against the same held
-process handle. VirusTotal opens a browser report and never uploads the executable.
-PID 0 is **Owner not reported**, with an explanation that a closed TCP table entry
-may no longer identify its original executable. Preserve previously observed
-owners for their genuine process/connection identity; never infer an owner from
-an endpoint, a reused PID or a remote address.
-
-**Filter out this software** hides that executable's observations from both map
-and table, without changing collection or whole-PC traffic totals. Match the full
-reported executable path using Windows ordinal case-insensitive comparison, not
-PID or basename. Unknown paths cannot be silently assigned to a filter. A map
-marker/guide shared by applications lists the contributing executables for the
-user to choose. Settings > Connections > Filtered software lists saved paths and
-restores selected/all entries through the ordinary draft/Apply transaction.
-The connection-menu addition saves through the same preference owner.
-
-The map has a native Maximize/Restore button. F11 toggles borderless full screen
-on the same window; leaving it restores the previous style, placement and view.
-Zoom/Fit and Maximize/Restore share a three-second expiry; hovering the bottom
-control area reveals them again. Feed updates do not renew the expiry. Speed
-readouts support all four corners. System/Light/Dark changes the map palette,
-supported native title-bar attribute and connection-list colors. Other controls
-retain their native Windows appearance; High Contrast remains authoritative.
-
-The main status bar groups capture health, compact network rates/counts and active
-operation state. City downloads expose native progress and Cancel, distinguish
-compressed transfer size from installed dataset size, and show Cancelling until
-cleanup finishes. Optional Settings toggles show NetMap private memory and CPU
-share of all logical processors; label the process scope and retain full details
-in native accessibility/tooltip text. Do not treat these as collector or PC totals.
-
-From the desktop, Open map enters this normal-window exploration experience.
-Desktop icons retain their input behavior. Exploration never runs on the lock
-screen or intercepts screensaver dismissal.
 
 ## Map parity requirements
 
@@ -1555,14 +1458,11 @@ restore the view from before that change.
   Ctrl+Arrow pan by one eighth of the view, Ctrl+0 Fit,
   arrow-key inspection/reveal, Escape clearing and native context-menu keys.
 - Preserve marker-first hit testing: the nearest light within 12 DIPs, then the
-  nearest arc within 4 DIPs. Preserve selected route/marker highlights,
+  nearest arc within 4 DIPs. Preserve
   descriptions and accessible keyboard help. Pointing enlarges a light and
   leaves its arc unchanged. Zooming or panning ends the pointing. Countries
   themselves do not acquire new hover or selection states.
-- Keep the compact zoom label and Fit button at bottom centre, shown when the
-  view is not fitted, with correct focus restoration. Keep native Zoom in,
-  Zoom out, Fit and detail commands and the existing Fit glyph. Reuse only the
-  required icon/font resources. No permanent toolbar is added.
+- Zooming and fitting need no buttons: the wheel, the keys and Ctrl+0 do it.
 
 ### Appearance, effects and map-related controls
 
@@ -1570,36 +1470,26 @@ restore the view from before that change.
   subdued country activity shading, route brightness profile and marker sizes.
   Start from the current TinyTorrent2 palette rather than inventing a new theme.
 - Show each destination as one small light in the text color, with a soft halo,
-  and the origin as a plain dot. A pointed or selected light is half again as
-  large. A place chosen on the map draws its arcs in the text color. A selected
-  table row keeps its arcs in color and fades every other arc, light and dot to
-  gray at 25% opacity, except in High Contrast. Keep explanatory counts and
+  and the origin as a plain dot. A pointed light is half again as large. Keep explanatory counts and
   precision in descriptions rather than relying on colour alone; apply the
   [establishment visibility](#connection-visibility-and-traffic) to connection marks.
 - Keep the fixed logarithmic rate scale, normalized to 5 MiB/s, and the existing
-  1.6-second activity interpolation. Add only the establishment fade and measured
-  directional pulse specified above, using the same renderer; no particle system.
+  strengths. Add only the establishment fade specified above, using the same
+  renderer; no moving dots, arrows or particle system.
 - Preserve the 30-DIP destination landing fade, halo strength
   `0.5 * 0.35 * strength^2`, one shared 1.5-DIP Gaussian blur and sharp arc cores.
 - Composite arcs and glow together, apply the existing adaptive origin mask over
   40 DIPs and cap that layer at 80% opacity. Preserve the source arc-count formula
-  and its eight-to-twenty-arc transition. Keep lights under that layer and moving
-  dots above it. A dot has a round head and an 8-DIP tail, and it fades near both
-  ends of its arc.
+  and its eight-to-twenty-arc transition. Keep lights under that layer.
 - Show the whole land in the first picture of the map. Later detail replaces the
   old one in place, and only when the view rests.
 - Keep widths, marker radii, hit targets and fades in screen-space DIPs under
-  nonuniform scale and DPI changes. Preserve the source's selected 2-DIP routes.
+  nonuniform scale and DPI changes.
 - Preserve Light/Dark behavior, High Contrast solid lines without glow/dimming,
   reduced-motion behavior, focus indicators and accessible inspection text.
-- Preserve the map speed display and its Top-left, Bottom-left and Bottom-right
-  choices, with zoom/Fit independent of that placement. Show only measured
-  receive/send totals and keep unmapped traffic in totals when it is available.
-- Stage 1 presents the map with its existing navigation and basic descriptions.
-  Stage 2 adds the associated Map only, Table only and Map and table behavior
-  through the connection-exploration workflow defined above. Preserve the
-  renderer's existing hit-testing and highlight machinery during the initial
-  port, so exploration later consumes it without a replacement implementation.
+- Show the speeds with the connection and country counts under them, top right on
+  the desktop and bottom right in the window. Show only measured receive/send
+  totals and keep unmapped traffic in totals when it is available.
 
 Torrent selection, seed/leecher identities, Library navigation and torrent
 commands are not PC connection concepts. Translate labels and observation roles
@@ -1669,6 +1559,11 @@ rights. Stage 1 can use an explicitly elevated application as its initial full
 collection path; a normal launch reports insufficient coverage clearly. The
 port does not change group membership, install a service or add a collector
 process without a demonstrated need.
+
+A normal start without those rights asks for them once, through Windows' own
+administrator prompt, because speeds and moving traffic need them. After a
+refusal NetMap shows the connections without speeds and asks again only when the
+person chooses Whole-PC capture. A running shared collector needs no prompt.
 
 Interrupted prior runs must not terminate unrelated trace sessions. After sleep
 or network changes, collection recovers and reports intervals with missing facts.
@@ -1785,10 +1680,9 @@ measurements satisfy [resource acceptance](#resource-acceptance); actual sizes
 replace preliminary estimates.
 
 Stage 2 is complete when that accepted map additionally works as an opt-in
-desktop background and a native Windows screensaver, and click-to-explore works
-in its ordinary window. Host changes preserve the view, Explorer and screensaver
-lifetime/input rules hold, and all exploration views agree with one observation
-model. Repeated host launches/transitions and changing selections do not leak
+desktop background and a native Windows screensaver. Host changes preserve the
+view, and Explorer and screensaver lifetime/input rules hold.
+Repeated host launches/transitions do not leak
 resources or create duplicate observation/renderer implementations. Dismissal
 does not wait for native work or terminate a collector still in use elsewhere.
 

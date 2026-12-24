@@ -107,6 +107,12 @@ pub enum Life {
 }
 
 impl Life {
+    /// Whether a complete capture measures its traffic. Windows gives closing
+    /// TCP connections no owner, and their traffic is observed separately.
+    fn measurable(self, tuple: &Tuple) -> bool {
+        tuple.process.is_some() || matches!(self, Self::ObservedTraffic { .. })
+    }
+
     fn ended(self) -> bool {
         matches!(self, Self::EndedTcp | Self::ExpiredUdp { .. })
     }
@@ -252,6 +258,13 @@ pub struct Observation {
     pub rates: Option<Rates>,
 }
 
+impl Observation {
+    /// Whether it can have traffic that its rates leave out.
+    pub fn unmeasured(&self) -> bool {
+        self.rates.is_none() && self.life.measurable(&self.tuple)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub counts: Counts,
@@ -263,6 +276,42 @@ pub struct Snapshot {
     pub total_bytes: Bytes,
     pub rates: Option<Rates>,
     pub ambiguous_events: u64,
+}
+
+impl Snapshot {
+    /// Adds the interval just before this one, so both show as one sample with
+    /// their average rates. An interval that does not touch this one stays out.
+    pub fn extend_back(&mut self, earlier: &Self) {
+        if earlier.interval.end != self.interval.begin {
+            return;
+        }
+        self.interval.begin = earlier.interval.begin;
+        let elapsed = self.interval.end.saturating_sub(self.interval.begin);
+        self.bytes.add(earlier.bytes);
+        self.unattributed.add(earlier.unattributed);
+        self.ambiguous_events += earlier.ambiguous_events;
+        if self.coverage == Coverage::Complete {
+            self.coverage = earlier.coverage;
+        }
+        self.rates = (self.rates.or(earlier.rates)).and_then(|_| self.bytes.rates(elapsed));
+        // Both lists are in the order of their identities.
+        let mut before = earlier.observations.iter().peekable();
+        self.counts.transferring = 0;
+        for observation in Arc::make_mut(&mut self.observations) {
+            while before.next_if(|old| old.id < observation.id).is_some() {}
+            let old = before.next_if(|old| old.id == observation.id);
+            if let Some(old) = old {
+                observation.bytes.add(old.bytes);
+            }
+            observation.rates = observation
+                .rates
+                .or(old.and_then(|old| old.rates))
+                .and_then(|_| observation.bytes.rates(elapsed));
+            if observation.rates.is_some() && observation.bytes.active() {
+                self.counts.transferring += 1;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -957,12 +1006,12 @@ impl Model {
                 } else {
                     std::mem::take(&mut record.pending)
                 };
-                let measured =
-                    tuple.process.is_some() || matches!(record.state, State::ObservedTraffic(_));
-                let rates =
-                    (measured && (complete || bytes.active()) && !record.uncertain && !record.gap)
-                        .then(|| bytes.rates(elapsed))
-                        .flatten();
+                let rates = (life.measurable(&tuple)
+                    && (complete || bytes.active())
+                    && !record.uncertain
+                    && !record.gap)
+                    .then(|| bytes.rates(elapsed))
+                    .flatten();
                 if rates.is_some_and(|rates| rates.received > 0.0 || rates.sent > 0.0) {
                     counts.transferring += 1;
                 }

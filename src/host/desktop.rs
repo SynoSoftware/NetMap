@@ -179,6 +179,27 @@ unsafe extern "system" fn find_host(window: HWND, value: LPARAM) -> BOOL {
     BOOL(1)
 }
 
+impl Monitor {
+    /// Windows' own name for a display, such as `\\.\DISPLAY5`, matches nothing
+    /// that a person sees. The size tells the screens apart.
+    pub(crate) fn label(&self, number: usize) -> String {
+        let width = self.rect.right - self.rect.left;
+        let height = self.rect.bottom - self.rect.top;
+        let main = if self.primary { " (main)" } else { "" };
+        format!("Screen {number}, {width} × {height}{main}")
+    }
+}
+
+/// The display that the map uses: the person's choice while it is connected,
+/// and otherwise the main one.
+pub(crate) fn chosen<'a>(displays: &'a [Monitor], choice: &str) -> Option<&'a Monitor> {
+    displays
+        .iter()
+        .find(|display| display.device == choice)
+        .or_else(|| displays.iter().find(|display| display.primary))
+        .or_else(|| displays.first())
+}
+
 pub(crate) fn monitors() -> Result<Vec<Monitor>> {
     let mut found: Result<Vec<Monitor>> = Ok(Vec::new());
     // SAFETY: The callback receives this live stack-owned result only during

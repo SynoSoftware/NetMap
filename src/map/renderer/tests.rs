@@ -7,7 +7,7 @@ use crate::{
     geography::{Point, World},
     geolocation::Location,
     map::{
-        Appearance, Inspection, Selection,
+        Appearance,
         model::{Located, Model},
     },
 };
@@ -123,6 +123,16 @@ impl Drop for Window {
 }
 
 #[test]
+fn closing_the_last_window_releases_the_model() {
+    let model = Arc::new(crate::map::model::Model::default());
+    let mut renderer = Renderer::default();
+    renderer.activity.accept(&model);
+    assert_eq!(Arc::strong_count(&model), 2);
+    renderer.retain_targets(|_| false);
+    assert_eq!(Arc::strong_count(&model), 1);
+}
+
+#[test]
 #[ignore = "Creates an owned hidden D3D/D2D window; checks native sprite/effect/static rendering"]
 fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
     let window = Window::new(640, 360);
@@ -204,17 +214,11 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         0.0,
         viewport.scale,
     );
-    model.traffic = Some(crate::map::model::TrafficSample {
-        source: 1,
-        window: crate::connections::Window {
-            begin: Duration::from_secs(8),
-            end: Duration::from_secs(10),
-        },
-        sampled: Instant::now(),
-    });
+    model.sampled = Duration::from_secs(10);
     let model = Arc::new(model);
     let mut prepared = Prepared {
         traffic: Arc::from(""),
+        hint: Arc::from(""),
         viewport,
         world: Some(world),
         model,
@@ -227,10 +231,9 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
             bright: Duration::from_secs(1),
             fade: Duration::from_secs(2),
         }),
-        inspection: Inspection::default(),
+        pointed: None,
         appearance: Appearance::default(),
         speeds: crate::map::Speeds::default(),
-        navigation_bounds: None,
         rest: None,
         revision: 0,
     };
@@ -239,16 +242,12 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
     };
     assert!(
         matches!(settled(&mut renderer, &prepared), Frame::After(delay) if delay < Duration::from_secs(1)),
-        "Measured bidirectional traffic should animate"
+        "A mark that will fade must schedule its next step"
     );
     prepared.appearance.animations = false;
     assert!(
         matches!(settled(&mut renderer, &prepared), Frame::After(delay) if delay == Duration::from_secs(3)),
         "Reduced motion should use the capture-clock removal deadline"
-    );
-    assert!(
-        presentations.pulses.borrow().is_empty(),
-        "Reduced motion must not submit moving traffic dots"
     );
     // Each flip buffer must contain the current appearance before readback.
     prepared.appearance.palette =
@@ -380,14 +379,10 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         received: 1024.0 * 1024.0,
         sent: 512.0 * 1024.0,
     });
-    prepared.traffic = Arc::from(
-        "Partial traffic detail · some rates unavailable\n↓ 13.0 MiB/s · From Vienna, Austria · 52.123.244.196 · Owner not reported\n↑ 512.0 KiB/s · To Paris, France · 203.0.113.1 · example.exe",
-    );
+    prepared.traffic = Arc::from("48 connections · 13 countries");
     for corner in [
-        crate::map::SpeedCorner::TopLeft,
-        crate::map::SpeedCorner::TopRight,
-        crate::map::SpeedCorner::BottomLeft,
-        crate::map::SpeedCorner::BottomRight,
+        crate::map::SpeedCorner::Top,
+        crate::map::SpeedCorner::Bottom,
     ] {
         prepared.speeds.corner = corner;
         settled(&mut renderer, &prepared);
@@ -423,22 +418,19 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         .iter()
         .find(|destination| {
             let group = &prepared.model.groups[destination.landing.group];
-            group.place.code.as_ref() == "JP"
+            group.location.code.as_ref() == "JP"
         })
         .unwrap();
     let position = prepared.viewport.screen(expired.landing.point);
-    prepared.inspection = Inspection {
-        pointed: Some(expired.landing.key.clone()),
-        selected: Some(Selection::Map(prepared.model.places(expired))),
-    };
+    prepared.pointed = Some(expired.landing.key.clone());
     prepared.now = Duration::from_secs(14);
     assert!(
         matches!(settled(&mut renderer, &prepared), Frame::Idle),
-        "A selected, expired idle mark cannot keep a static animation timer alive"
+        "A pointed, expired idle mark cannot keep a static animation timer alive"
     );
     assert!(
         renderer.hit(&prepared.viewport, position).is_none(),
-        "Expired marks must leave hit testing even while selected"
+        "Expired marks must leave hit testing even while pointed"
     );
 
     // A second target shares the device/context while retaining its own extent

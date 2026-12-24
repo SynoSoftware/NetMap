@@ -32,7 +32,6 @@ mod outlines;
 mod picture;
 mod routes;
 mod speeds;
-mod traffic;
 
 #[derive(Default)]
 pub struct Renderer {
@@ -67,7 +66,7 @@ pub(crate) struct NativeRendering {
     pub guides: Vec<(DestinationKey, usize)>,
     pub route_strokes: Vec<usize>,
     pub glow: usize,
-    pub dots: usize,
+    pub lights: usize,
 }
 
 impl Renderer {
@@ -84,7 +83,7 @@ impl Renderer {
             guides: Vec::new(),
             route_strokes: Vec::new(),
             glow: 0,
-            dots: 0,
+            lights: 0,
         };
         if let Some(outlines) = &target.outlines {
             outlines.native_rendering(&mut value);
@@ -149,12 +148,6 @@ impl Renderer {
             .hit(view, position)
     }
 
-    pub fn graphics_mode(&self) -> &'static str {
-        self.device
-            .as_ref()
-            .map_or("Graphics recovering", |device| device.mode)
-    }
-
     #[cfg(test)]
     pub fn new(window: HWND) -> Result<Self> {
         let mut renderer = Self {
@@ -184,6 +177,7 @@ impl Renderer {
         if self.targets.is_empty() {
             self.outlines = None;
             self.guides = guides::Guides::default();
+            self.activity = activity::Activity::default();
             self.device = None;
         }
         removed
@@ -264,10 +258,6 @@ impl Renderer {
             .observations
             .as_ref()
             .is_some_and(|observations| observations.capture.borrow().is_some());
-        #[cfg(test)]
-        if let Some(observations) = &device.observations {
-            observations.pulses.borrow_mut().clear();
-        }
         device.apply_appearance(prepared.appearance);
         if device.select(window, width, height, dpi)? {
             // Borders are widened for one pixel size. The first drawing of new
@@ -291,12 +281,6 @@ impl Renderer {
             }
         }
         let target = self.targets.get_mut(&(window.0 as isize)).unwrap();
-        let now = Instant::now();
-        // The dots and the highlights follow the capture clock, also when a
-        // presentation is delayed or resumed.
-        let clock = prepared.model.traffic.map_or(now, |sample| {
-            sample.sampled + prepared.now.saturating_sub(sample.window.end)
-        });
         let mut budget = Budget::new(Duration::from_millis(6));
         let view = prepared.viewport;
         let drawable = view.view_scale() > 0.0;
@@ -313,10 +297,9 @@ impl Renderer {
             }
             let picture = target.picture.as_mut().unwrap();
             let raster = picture.raster(&view);
-            let static_marks = prepared.appearance.static_marks();
             let visibility = Visibility::new(prepared);
             self.guides.update(prepared.origin, view.meridian);
-            self.activity.accept(&prepared.model, static_marks, now);
+            self.activity.accept(&prepared.model);
             target.routes.prepare_marks(device)?;
             target.routes.arrange(
                 device,
@@ -324,35 +307,33 @@ impl Renderer {
                 prepared,
                 &visibility,
                 &mut self.guides,
-                clock,
             )?;
-            next = [
-                next,
-                visibility.next,
-                self.activity.next(now),
-                target.routes.next(&view, clock),
-            ]
-            .into_iter()
-            .flatten()
-            .min();
+            next = [next, visibility.next].into_iter().flatten().min();
             let facts = picture::Facts {
                 appearance: prepared.appearance,
-                activity: self.activity.revision,
-                selected: prepared.inspection.selected.clone(),
+                origin: prepared.origin,
+                arrangement: self.activity.arrangement,
                 countries: self
                     .activity
                     .countries
                     .iter()
-                    .map(|country| visibility.groups[country.group])
+                    .map(|country| {
+                        let amount = if country.active {
+                            0.1 + 0.35 * country.strength
+                        } else {
+                            0.08
+                        };
+                        amount * visibility.groups[country.group]
+                    })
                     .collect(),
-                routes: target.routes.routes.clone(),
+                arcs: target.routes.arcs.clone(),
             };
             let moving = prepared.rest.is_some();
             let outlines = target.outlines.get_or_insert_with(outlines::Outlines::new);
             let mut kept = picture.shows(&view, &facts, moving);
             if kept && (outlines.stale() || target.routes.stale()) {
                 outlines.restroke(device, &view, &mut budget)?;
-                target.routes.restyle(device, &view, &mut budget)?;
+                target.routes.restyle(device, &view, moving, &mut budget)?;
                 kept = outlines.stale() || target.routes.stale();
             }
             if !kept {
@@ -384,7 +365,7 @@ impl Renderer {
         let drawing = (|| -> Result<()> {
             if drawable {
                 let paths = self.outlines.as_ref();
-                target.draw_map(device, paths, &self.activity, prepared, redraw, clock)?;
+                target.draw_map(device, paths, &self.activity, prepared, redraw)?;
             }
             target.speeds.as_ref().unwrap().draw(device, prepared);
             Ok(())
@@ -423,7 +404,6 @@ impl Target {
         activity: &activity::Activity,
         prepared: &Prepared,
         redraw: Option<picture::Drawn>,
-        clock: Instant,
     ) -> Result<()> {
         let view = &prepared.viewport;
         let picture = self.picture.as_mut().unwrap();
@@ -432,13 +412,8 @@ impl Target {
             let colors = prepared.appearance.colors();
             let mut tints = HashMap::new();
             if !device.contrast {
-                for (country, opacity) in activity.countries.iter().zip(&drawn.facts.countries) {
-                    let amount = if country.active {
-                        0.1 + 0.35 * country.strength.shown
-                    } else {
-                        0.08
-                    };
-                    let tint = outlines::blend(colors.land, colors.download, amount * opacity);
+                for (country, &amount) in activity.countries.iter().zip(&drawn.facts.countries) {
+                    let tint = outlines::blend(colors.land, colors.download, amount);
                     tints.insert(country.code.as_ref(), tint);
                 }
             }
@@ -471,12 +446,12 @@ impl Target {
         picture.draw(device, &picture.land, view);
         let lights = self.routes.draw_lights(device, prepared);
         picture.draw(device, &picture.arcs, view);
+        self.routes.draw_pointed(device, prepared);
         // SAFETY: This pops the clip pushed above.
         unsafe {
             device.context.PopAxisAlignedClip();
         }
-        lights?;
-        self.routes.draw_dots(device, prepared, clock)
+        lights
     }
 }
 
@@ -492,6 +467,18 @@ impl Visibility {
     fn new(prepared: &Prepared) -> Self {
         let now = prepared.now;
         let static_marks = prepared.appearance.static_marks();
+        // Each step redraws the picture, so all groups fade at the same steps.
+        // It moves with each sample, so one drawing shows both. Samples are at
+        // most about three steps apart, and it moves by itself when they stop.
+        let step = prepared
+            .highlight
+            .map_or(Duration::ZERO, |highlight| highlight.fade / 10)
+            .max(Duration::from_millis(33));
+        let sampled = prepared.model.sampled.min(now);
+        let since = now - sampled;
+        let late = since >= 4 * step;
+        let into = Duration::from_nanos((since.as_nanos() % step.as_nanos()) as u64);
+        let seen = if late { now - into } else { sampled };
         let mut next: Option<Duration> = None;
         let groups = prepared
             .model
@@ -504,25 +491,20 @@ impl Visibility {
                 let Some(highlight) = prepared.highlight else {
                     return 0.0;
                 };
-                let deadline = highlight.deadline(group.introduced, now, static_marks);
-                let Some(deadline) = deadline else {
+                let shown = if static_marks { now } else { seen };
+                let Some(deadline) = highlight.deadline(group.introduced, shown, static_marks)
+                else {
                     return 0.0;
                 };
-                let mut wait = deadline.saturating_sub(now);
-                let mut seen = now;
-                if !static_marks {
-                    // Each step redraws the picture, so all groups fade at the
-                    // same steps.
-                    let step = (highlight.fade / 32).max(Duration::from_millis(33));
-                    let into = (now.as_nanos() % step.as_nanos()) as u64;
-                    let into = Duration::from_nanos(into);
-                    seen = now - into;
-                    if now >= group.introduced.saturating_add(highlight.bright) {
-                        wait = wait.min(step - into);
-                    }
-                }
+                let wait = if static_marks {
+                    deadline - now
+                } else if late {
+                    step - into
+                } else {
+                    4 * step - since
+                };
                 next = Some(next.map_or(wait, |next| next.min(wait)));
-                highlight.opacity(group.introduced, seen, static_marks)
+                highlight.opacity(group.introduced, shown, static_marks)
             })
             .collect();
         Self { groups, next }

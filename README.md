@@ -4,45 +4,27 @@ A lightweight native Windows app that visualizes your PC's TCP/UDP connections
 and live traffic on a world map, with desktop background and screensaver modes.
 Built in Rust with Win32, porting TinyTorrent2's map without its UI framework.
 **Current state: both stages implemented; acceptance remains open.**
-The executable draws the bundled world in a native GPU window and loads its
-geography away from the UI thread. Mouse wheel/double-click zoom, drag pan,
-Plus/Minus, Ctrl+Arrow pan and Ctrl+0 Fit work with native menus and controls.
-The Location menu downloads/updates optional city data, reports progress and
-supports cancellation. Installed country/city data uses read-only memory mapping.
-File > Settings opens a native searchable dialog with Map, Connections,
-Location, Desktop and Screen saver pages, draft resets, validation and
-asynchronous Apply/OK persistence.
-Its city-data actions use the same application operations as the Location menu.
-Automatic origin uses a bounded public-address HTTPS request and local location
-lookup; a saved Manual origin suppresses discovery. Origin changes preserve the
-geographic view during zoom/pan. Live connection plotting and basic inspection
-are integrated. The map follows Windows appearance/motion settings, shades
-country activity and displays whole-PC speeds in any of four corners. Settings
-also offers System/Light/Dark map palettes and optional NetMap memory/CPU readouts.
-Native controls keep their Windows appearance. Zoom/Fit controls disappear three
-seconds after zooming; a native Maximize/Restore button and F11 control window size.
-Window position, restored bounds and maximized state survive restart separately
-from editable preferences. The map exposes a stable accessible name and current
-description through the native HWND accessibility proxy. A native virtual
-connection table exposes the same observations, including unplottable endpoints
-and their reasons. Map/table choices and a draggable split preserve native focus
-and selection behavior. F2/F3/F4 choose Map/Both/Table; **All connections** and Escape
-clear destination filters. Country and City have separate columns, and per-flow
-and per-process captured byte totals accompany the rates. Double-click opens
-Process Explorer (or Task Manager); the process menu also offers termination and
-a VirusTotal SHA-256 report without file upload. **Filter out this software** hides
-an executable path from the map and table; restore it in Settings > Connections >
-Filtered software. Collection and whole-PC totals continue while software is hidden.
-Desktop mode is opt-in, with Open map and Exit in the
-notification area. The same executable is packaged as `netmap.scr` with `/s`,
-`/p` and `/c` launch paths.
+NetMap starts as the desktop background, behind the icons. The tray icon's menu
+holds every command: open the map in a window, move it on the desktop, choose the
+display, get city data, start whole-PC capture, change the move key, and Exit.
+Arcs lead from this PC to the places it talks to. A thicker arc carries more
+traffic; its color shows whether this PC mostly receives or sends. The speeds and
+the connection and country counts stand in the corner.
+
+The window has no bars or buttons. Drag pans, the wheel and Plus/Minus zoom,
+Ctrl+Arrow pans and Ctrl+0 fits. Pointing at a place, or the
+arrow keys, shows its facts. Esc puts the map back on the desktop. The map follows
+Windows' light or dark colors, High Contrast and reduced motion.
+
+Preferences live in `%LOCALAPPDATA%/NetMap/preferences.txt`. The same executable is
+packaged as `netmap.scr` with `/s`, `/p` and `/c` launch paths; the saver has no
+settings of its own.
 
 Whole-PC traffic collection requires Windows tracing rights. Explicitly choosing
 the capture command requests elevation for the same collector in a separate
 process; ordinary viewers subscribe through a restricted read-only local pipe.
-Without tracing rights or a broker, NetMap shows TCP table observations and
-reports unavailable traffic rates/UDP coverage. Startup and saver activation
-never request elevation. Controlled production ETW and authenticated broker
+NetMap asks for those rights once at each start; the saver never does.
+Without tracing rights or a broker, NetMap shows TCP connections without traffic. Controlled production ETW and authenticated broker
 source-replacement checks pass under their recorded scopes. Complete Windows
 hosting, visual/performance and resource acceptance remains open; see the
 [current acceptance checkpoint](docs/plans/rust-map.md#current-acceptance-checkpoint-2026-10-24)
@@ -85,6 +67,18 @@ pwsh -File .\scripts\build.ps1 -Configuration Release
 pwsh -File .\scripts\check.ps1
 ```
 
+GitHub can do the build and the checks instead, which leaves this PC free:
+
+```powershell
+pwsh -File .\scripts\github.ps1 -DryRun
+pwsh -File .\scripts\github.ps1 -Add <new files>
+```
+
+It sends the working tree to the temporary branch `work`, waits for the result
+and puts the program in `artifacts\github`. The repository is public, so what it
+sends is public too. Name each new untracked file with `-Add`; `-DryRun` lists
+them and sends nothing.
+
 Asset preparation downloads and verifies the country database pinned in
 `assets/country.json`. It runs separately from builds and checks.
 Build copies available runtime assets beside the executable and prints its path.
@@ -102,6 +96,11 @@ cargo test --locked --all-targets --target x86_64-pc-windows-msvc
 Direct Cargo builds do not copy assets. Run with `--assets <directory>` to use
 the repository's `assets` directory. Pure geography and viewport tests live
 beside their owners; passing them is not map or collection acceptance.
+
+Five of the hand-run scripts below `tests/` still press controls that NetMap no
+longer has, so they fail until someone adapts them: `native-navigation`,
+`native-city-data`, `native-stage2`, `native-user-bugs` and
+`native-product-resources`.
 
 The interactive navigation check launches and closes only its own instance:
 
@@ -127,25 +126,6 @@ as evidence:
 pwsh -File .\tests\native-city-data.ps1 -Executable <built-netmap.exe> -ProfileDirectory <new-temporary-directory>
 ```
 
-The Settings journey uses an isolated temporary profile and no downloads:
-
-```powershell
-pwsh -File .\tests\native-settings.ps1 -Executable <built-netmap.exe> -EvidenceDirectory <new-output-directory>
-```
-
-It checks search, raw edits, validation, reset/Cancel, Apply/OK, save failure/
-retry, narrow/compact reflow, scroll/focus, reopen, process restart and native
-resource counts. Compact sizing is simulated on its owned window, without
-changing display settings.
-Optional `-Keyboard` requires its owned dialog to obtain foreground focus before
-sending input. See [Settings evidence](docs/verification/settings.md) for the
-observed results and remaining acceptance work.
-The optional `-AutomaticOrigin` also exercises real public-address discovery,
-local lookup, manual supersession and close/restart. It makes external HTTPS
-requests but changes no adapters or routes; see [Origin evidence](docs/verification/origin.md).
-Optional `-Hosting` checks Desktop draft/Cancel/Apply/reset on a connected display
-and the Screen saver page's status/commands, without invoking saver actions.
-
 The Stage 2 journey checks owned window commands, split capture/rollback,
 configuration and preview teardown. Optional desktop and full-screen checks are
 visible but do not install/select a saver, request UAC or inject global input:
@@ -158,8 +138,8 @@ See [Stage 2 evidence](docs/verification/stage2.md) for what these checks establ
 and the remaining attended, elevated and resource acceptance work.
 
 The native integration fixture uses controlled accepted observations through the
-real Host/ListView/map owners. It also launches an owned full-screen saver briefly
-to verify actual foreground drawing suspension and Settings-modal delivery:
+real Host/map owners. It also launches an owned full-screen saver briefly
+to verify actual foreground drawing suspension:
 
 ```powershell
 cargo test --locked --release --target x86_64-pc-windows-msvc --no-run
@@ -170,13 +150,6 @@ Use the test executable reported by Cargo. This ordinary-token check has bounded
 process cleanup and runs no installation, UAC or physical-input operation. Its
 fixture code is absent from the product binary; live collector/MMDB and resource
 acceptance remain separate checks.
-
-The real TCP exploration journey can keep its owned window off-screen while
-checking native rows, same-tuple reconnect and selection retirement:
-
-```powershell
-pwsh -File .\tests\native-exploration.ps1 -Executable <built-netmap.exe> -EvidenceDirectory <new-output-directory> -Offscreen
-```
 
 Resource checks reuse the exported source facts and destination manifests:
 

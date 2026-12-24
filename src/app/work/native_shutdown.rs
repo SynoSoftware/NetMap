@@ -12,8 +12,6 @@ use windows::Win32::System::SystemInformation::GetTickCount64;
 pub(crate) enum Kind {
     HttpRead,
     Uncooperative,
-    PreferencesCommit,
-    PreferencesFallback,
     DatasetFallback,
 }
 
@@ -22,8 +20,6 @@ impl Kind {
         match self {
             Self::HttpRead => "http",
             Self::Uncooperative => "uncooperative",
-            Self::PreferencesCommit => "preferences-commit",
-            Self::PreferencesFallback => "preferences-fallback",
             Self::DatasetFallback => "dataset-fallback",
         }
     }
@@ -126,7 +122,7 @@ pub(crate) fn start(app: &Application, kind: Kind) -> io::Result<Check> {
                 record(kind, "gate_returned", "");
             })?;
         }
-        Kind::PreferencesCommit | Kind::PreferencesFallback | Kind::DatasetFallback => {
+        Kind::DatasetFallback => {
             return Err(io::Error::other(
                 "Application shutdown observes its actual registered operation",
             ));

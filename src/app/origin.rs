@@ -483,10 +483,5 @@ mod tests {
         assert_eq!(origin.point(Some(&world)), Some(point));
         origin.network_changed(Instant::now());
         assert_eq!(origin.point(Some(&world)), None);
-        assert!(
-            super::super::settings::Page::Location
-                .caption("disclosure")
-                .contains(PROVIDER)
-        );
     }
 }

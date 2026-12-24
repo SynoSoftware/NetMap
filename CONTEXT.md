@@ -48,9 +48,9 @@ configured dimming period. It denotes establishment, not ongoing traffic.
 Measured send/receive bytes in the current observation interval. An open TCP
 connection may be idle, and an establishment highlight does not imply activity.
 
-**Traffic pulse**:
-A directional indication of measured activity on a guide: send toward the
-destination and receive toward the origin.
+**Route color**:
+The main direction of a guide's measured traffic: the download color when this PC
+receives more, and the upload color when it sends more.
 
 **Place**:
 A geographic scope: a country, a supplied coordinate, or a country's

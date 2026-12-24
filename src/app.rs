@@ -21,18 +21,17 @@ use crate::{
         dataset::{Error as DatasetError, Phase},
     },
     host,
-    map::{Inspection, Map, Selection, Update, model::Places},
+    map::{Map, Update, model::DestinationKey},
 };
 
 mod desktop;
-pub(crate) mod exploration;
 mod launch;
 #[cfg(test)]
 pub(crate) mod native_checks;
 mod origin;
 pub(crate) mod placement;
 pub(crate) mod settings;
-pub(crate) mod status;
+mod status;
 mod storage;
 pub(crate) mod work;
 pub const REFRESH_MESSAGE: u32 = WM_APP + 2;
@@ -44,23 +43,12 @@ pub struct Application {
     pub map: Map,
     assets: RefCell<Option<PathBuf>>,
     collection_allowed: Cell<bool>,
-    exploration_rows: RefCell<Option<Arc<exploration::Rows>>>,
     desktop_discovery: RefCell<desktop::Discovery>,
     desktop_result: RefCell<Option<DesktopResult>>,
-    exploration_filter: RefCell<Option<Places>>,
-    exploration_requested: Cell<bool>,
-    exploration_query: RefCell<exploration::Query>,
-    query_generation: Cell<u64>,
-    monitors: RefCell<Vec<(String, bool)>>,
-    saver_status: RefCell<String>,
-    saver_pending: Cell<bool>,
     capture: RefCell<CaptureRequest>,
     palettes: Cell<work::Palettes>,
-    process_action: RefCell<Option<String>>,
-    usage: Cell<work::resources::Usage>,
     connection_source: Cell<Option<work::Source>>,
     connection_generation: Cell<u64>,
-    source_reset: Cell<bool>,
     work: RefCell<work::Work>,
     status: RefCell<String>,
     wake: Cell<HWND>,
@@ -69,15 +57,14 @@ pub struct Application {
     city: RefCell<City>,
     city_generation: Cell<u64>,
     settings: RefCell<settings::Settings>,
-    settings_dialog: Cell<Option<(u64, HWND)>>,
-    dialog_generation: Cell<u64>,
     origin: RefCell<origin::Origin>,
     origin_timer: Cell<Option<Instant>>,
     connections: RefCell<Option<Publication>>,
     scene: Cell<Option<SceneKey>>,
     scene_generation: Cell<u64>,
     presented_scene: Cell<Option<u64>>,
-    inspection: RefCell<Inspection>,
+    /// The place that the pointer or the keys chose.
+    pointed: RefCell<Option<DestinationKey>>,
     placement: RefCell<placement::Restore>,
 }
 
@@ -90,7 +77,6 @@ struct SceneKey {
     meridian: f32,
     scale: f32,
     shown: windows_numerics::Vector2,
-    query: u64,
 }
 
 enum City {
@@ -130,24 +116,29 @@ pub fn run() -> Result<()> {
     {
         launch.mode = launch::Mode::Configure(None);
     }
-    let app = Rc::new(Application::new());
-    if launch.mode == launch::Mode::Collector {
-        return data_directory()
-            .and_then(work::Work::run_collector)
-            .map_err(|error| {
-                windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
-            });
+    match launch.mode {
+        launch::Mode::Collector => {
+            return data_directory()
+                .and_then(work::Work::run_collector)
+                .map_err(|error| {
+                    windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
+                });
+        }
+        launch::Mode::Configure(owner) => {
+            host::screensaver::configure(owner);
+            return Ok(());
+        }
+        _ => {}
     }
+    let app = Rc::new(Application::new());
     app.work.borrow_mut().start_retirement().map_err(|error| {
         windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
     })?;
     app.assets.replace(Some(launch.assets));
-    app.collection_allowed
-        .set(!matches!(launch.mode, launch::Mode::Configure(_)));
     let endpoint = work::Endpoint::new(&app)?;
     app.wake.set(endpoint.window());
     let result = match launch.mode {
-        launch::Mode::Collector => unreachable!(),
+        launch::Mode::Collector | launch::Mode::Configure(_) => unreachable!(),
         launch::Mode::Window => host::run(Rc::clone(&app)),
         launch::Mode::ScreenSaver => {
             host::screensaver::run(Rc::clone(&app), host::screensaver::Mode::FullScreen)
@@ -156,23 +147,6 @@ pub fn run() -> Result<()> {
             Rc::clone(&app),
             host::screensaver::Mode::Preview(HWND(parent as *mut _)),
         ),
-        launch::Mode::Configure(owner) => (|| {
-            let _apartment = host::configuration_apartment()?;
-            app.load_world().map_err(|error| {
-                windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
-            })?;
-            // A supplied configuration owner is borrowed, never destroyed.
-            let owner = owner.map_or(HWND::default(), |value| HWND(value as *mut _));
-            // SAFETY: Validation is a native handle query; modal code owns no foreign HWND.
-            let owner = if unsafe {
-                windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(owner)).as_bool()
-            } {
-                owner
-            } else {
-                HWND::default()
-            };
-            settings::show(&app, owner, settings::Page::Map)
-        })(),
     };
     app.finish();
     drop(endpoint);
@@ -218,9 +192,6 @@ impl Application {
     }
 
     fn finish(&self) {
-        if let Some(rows) = self.exploration_rows.take() {
-            self.retire_rows(rows);
-        }
         if let Some(publication) = self.connections.take() {
             self.work.borrow().retire_publication(publication);
         }
@@ -240,23 +211,12 @@ impl Application {
             map: Map::default(),
             assets: RefCell::new(None),
             collection_allowed: Cell::new(true),
-            exploration_rows: RefCell::new(None),
             desktop_discovery: RefCell::new(desktop::Discovery::default()),
             desktop_result: RefCell::new(None),
-            exploration_filter: RefCell::new(None),
-            exploration_requested: Cell::new(false),
-            exploration_query: RefCell::new(exploration::Query::default()),
-            query_generation: Cell::new(0),
-            monitors: RefCell::new(Vec::new()),
-            saver_status: RefCell::new("Checking screen saver availability…".into()),
-            saver_pending: Cell::new(false),
             capture: RefCell::new(CaptureRequest::Idle),
             palettes: Cell::new(work::Palettes::default()),
-            process_action: RefCell::new(None),
-            usage: Cell::new(work::resources::Usage::default()),
             connection_source: Cell::new(None),
             connection_generation: Cell::new(0),
-            source_reset: Cell::new(false),
             work: RefCell::new(work::Work::new()),
             status: RefCell::new("Preparing the map and connection collection…".into()),
             wake: Cell::new(HWND::default()),
@@ -265,15 +225,13 @@ impl Application {
             city: RefCell::new(City::Idle),
             city_generation: Cell::new(0),
             settings: RefCell::new(settings::Settings::default()),
-            settings_dialog: Cell::new(None),
-            dialog_generation: Cell::new(0),
             origin: RefCell::new(origin::Origin::default()),
             origin_timer: Cell::new(None),
             connections: RefCell::new(None),
             scene: Cell::new(None),
             scene_generation: Cell::new(0),
             presented_scene: Cell::new(None),
-            inspection: RefCell::new(Inspection::default()),
+            pointed: RefCell::new(None),
             placement: RefCell::new(placement::Restore::Pending),
         }
     }
@@ -303,7 +261,6 @@ impl Application {
             if network_changed {
                 let redraw = self.reconcile_origin(now);
                 self.refresh_presentation(redraw);
-                self.refresh_settings();
             }
             return;
         };
@@ -311,13 +268,6 @@ impl Application {
     }
 
     fn accept_reply(&self, reply: work::Reply, now: Instant) {
-        let settings_changed = !matches!(
-            &reply,
-            work::Reply::Connections(_)
-                | work::Reply::Scene { .. }
-                | work::Reply::Palette(_)
-                | work::Reply::ProcessAction(_)
-        );
         let mut redraw = false;
         match reply {
             work::Reply::CaptureCommand(result) => {
@@ -328,20 +278,6 @@ impl Application {
                     Ok(()) => CaptureRequest::Connecting,
                     Err(error) => CaptureRequest::Failed(error),
                 });
-            }
-            work::Reply::ProcessAction(result) => {
-                self.process_action.replace(Some(match result {
-                    Ok(message) => message,
-                    Err(error) => format!("Process action failed: {error}"),
-                }));
-            }
-            work::Reply::HostingInfo { monitors, saver } => {
-                self.monitors.replace(monitors);
-                self.saver_status.replace(saver);
-            }
-            work::Reply::SaverAction(result) => {
-                self.saver_pending.set(false);
-                self.saver_status.replace(match result { Ok(()) => "Windows command launched. Screen saver selection and installation still require verification in Windows.".into(), Err(error) => error });
             }
             work::Reply::Desktop { id, result } => self.receive_desktop(id, result),
             work::Reply::Placement(result) => {
@@ -360,7 +296,6 @@ impl Application {
                 redraw |= self.apply_theme();
             }
             work::Reply::Connections(Ok(update)) => {
-                self.usage.set(update.usage);
                 if matches!(update.source, work::Source::Broker(_))
                     || update.publication.snapshot.coverage == Coverage::Complete
                 {
@@ -371,28 +306,13 @@ impl Application {
                         .set(self.connection_generation.get() + 1);
                     self.scene.set(None);
                     self.presented_scene.set(None);
-                    self.exploration_filter.take();
-                    if self.exploration_query.borrow().owner != exploration::Owner::All {
-                        self.exploration_query.borrow_mut().owner = exploration::Owner::All;
-                        self.query_generation.set(self.query_generation.get() + 1);
-                    }
-                    self.inspection.replace(Inspection::default());
-                    self.source_reset.set(true);
+                    self.pointed.take();
                     redraw |= self.present_model(
                         Arc::default(),
                         update.publication.snapshot.interval.end,
                         update.publication.sampled,
                     );
                     redraw |= self.map.set_traffic(Arc::from(""));
-                }
-                if update.excluded.as_ref() == self.settings.borrow().committed.excluded.as_slice()
-                    && update.rows.query() == &*self.exploration_query.borrow()
-                {
-                    if let Some(previous) = self.exploration_rows.replace(Some(update.rows)) {
-                        self.retire_rows(previous);
-                    }
-                } else {
-                    self.retire_rows(update.rows);
                 }
                 let publication = update.publication;
                 let snapshot = &publication.snapshot;
@@ -454,30 +374,19 @@ impl Application {
             work::Reply::Scene {
                 id,
                 model,
-                rows,
                 traffic,
                 at,
                 sampled,
             } => {
-                let current = id == self.scene_generation.get()
-                    && rows.query() == &*self.exploration_query.borrow();
+                let current = id == self.scene_generation.get();
                 #[cfg(test)]
                 native_checks::observed_scene(id, current, Arc::as_ptr(&model) as usize);
                 if current {
-                    if let Some(source) = self.connection_source.get() {
-                        self.work
-                            .borrow_mut()
-                            .configure_rows(source, Arc::clone(&rows));
-                    }
-                    if let Some(previous) = self.exploration_rows.replace(Some(rows)) {
-                        self.retire_rows(previous);
-                    }
                     redraw |= self.present_model(model, at, sampled);
                     redraw |= self.map.set_traffic(traffic);
                     self.presented_scene.set(Some(id));
-                    self.reconcile_inspection();
+                    self.reconcile_pointed();
                 } else {
-                    self.retire_rows(rows);
                     self.work.borrow().retire_model(model);
                 }
             }
@@ -497,15 +406,11 @@ impl Application {
             }
             work::Reply::PreferencesSaved { id, result } => {
                 let before = self.settings.borrow().committed.origin;
-                let excluded = self.settings.borrow().committed.excluded.clone();
                 let accepted = self.settings.borrow_mut().saved(id, result);
                 let settings = self.settings.borrow();
                 let choice = settings.committed.origin;
                 let success = accepted && settings.error.is_none();
                 drop(settings);
-                if success && self.settings.borrow().committed.excluded != excluded {
-                    self.scene.set(None);
-                }
                 if success && (choice != before || self.origin.borrow().needs_preferences()) {
                     self.origin.borrow_mut().configure(choice, now);
                 }
@@ -557,9 +462,6 @@ impl Application {
         redraw |= self.apply_theme();
         {
             let settings = self.settings.borrow();
-            self.work
-                .borrow_mut()
-                .configure_exclusions(&settings.committed.excluded);
             let highlight = Highlight {
                 bright: Duration::from_secs(settings.committed.bright_seconds),
                 fade: Duration::from_secs(settings.committed.fade_seconds),
@@ -568,14 +470,16 @@ impl Application {
                 self.work.borrow_mut().configure_connections(highlight);
                 redraw = true;
             }
-            redraw |= self.map.set_speeds(crate::map::Speeds {
-                corner: settings.committed.speeds,
-                rates: self
-                    .connections
-                    .borrow()
-                    .as_ref()
-                    .and_then(|publication| publication.snapshot.rates),
-            });
+            let rates = self
+                .connections
+                .borrow()
+                .as_ref()
+                .and_then(|publication| publication.snapshot.rates);
+            let asking = matches!(
+                *self.capture.borrow(),
+                CaptureRequest::Requesting | CaptureRequest::Connecting
+            );
+            redraw |= self.map.set_rates(rates, asking || !self.restricted());
             if self.collection_allowed.get()
                 && !self.wake.get().is_invalid()
                 && let Err(error) = self
@@ -589,9 +493,6 @@ impl Application {
         }
         self.prepare_scene();
         self.refresh_presentation(redraw);
-        if settings_changed {
-            self.refresh_settings();
-        }
     }
 
     fn refresh_presentation(&self, redraw: bool) {
@@ -624,14 +525,11 @@ impl Application {
         let Some(world) = self.map.world() else {
             return;
         };
-        let Some((snapshot, sampled, processes)) =
-            self.connections.borrow().as_ref().map(|publication| {
-                (
-                    Arc::clone(&publication.snapshot),
-                    publication.sampled,
-                    Arc::clone(&publication.processes),
-                )
-            })
+        let Some((snapshot, sampled)) = self
+            .connections
+            .borrow()
+            .as_ref()
+            .map(|publication| (Arc::clone(&publication.snapshot), publication.sampled))
         else {
             return;
         };
@@ -655,7 +553,6 @@ impl Application {
             meridian: viewport.meridian,
             scale: viewport.scale,
             shown,
-            query: self.query_generation.get(),
         };
         if self.scene.get() == Some(key) {
             return;
@@ -668,10 +565,6 @@ impl Application {
                 world,
                 snapshot,
                 sampled,
-                processes,
-                excluded: Arc::from(self.settings.borrow().committed.excluded.as_slice()),
-                query: self.exploration_query(),
-                chosen: self.exploration_filter(),
                 cities,
                 meridian: viewport.meridian,
                 scale: viewport.scale,
@@ -697,9 +590,6 @@ impl Application {
             CaptureRequest::Failed(error) => status.push_str(&format!(" {error}")),
             CaptureRequest::Idle => {}
         }
-        if let Some(message) = &*self.process_action.borrow() {
-            status.push_str(&format!(" {message}"));
-        }
         if let Some(error) = &self.settings.borrow().error {
             status.push_str(&format!(" {error}"));
         }
@@ -708,8 +598,7 @@ impl Application {
                 status.push_str(&format!(" {located} located; {unlocated} unmapped."));
                 let traffic = self.map.traffic_description();
                 if !traffic.is_empty() {
-                    status.push_str(" Captured sources: ");
-                    status.push_str(&traffic.replace('\n', "; "));
+                    status.push_str(&format!(" {}.", traffic.replace('\n', ". ")));
                 }
             } else {
                 status.push_str(" Locations updating.");
@@ -735,7 +624,7 @@ impl Application {
                 Availability::Missing => {}
             }
         }
-        if let Some(description) = self.inspection_description() {
+        if let Some(description) = self.pointed_description() {
             status = format!("{description}. {status}");
         }
         self.city_status()
@@ -747,94 +636,70 @@ impl Application {
         if self.map.settle() {
             self.prepare_scene();
         }
-        let inspection = self.inspection.borrow().clone();
-        self.map.paint(width, height, dpi, inspection)
+        let pointed = self.pointed.borrow().clone();
+        self.map.paint(width, height, dpi, pointed)
     }
 
-    pub fn inspection_description(&self) -> Option<String> {
-        self.map.describe(&self.inspection.borrow())
+    /// The facts of the pointed place, and where it is on the map in DIPs.
+    pub fn pointed(&self) -> Option<(crate::map::model::Facts, windows_numerics::Vector2)> {
+        self.map.pointed(self.pointed.borrow().as_ref()?)
     }
 
-    fn reconcile_inspection(&self) {
-        let mut inspection = self.inspection.borrow_mut();
-        if inspection
-            .pointed
+    /// Whether the map is a desktop background, which needs fewer updates.
+    pub fn set_background(&self, background: bool) {
+        self.work.borrow().set_background(background);
+    }
+
+    /// Whether the elevated collector measures the whole PC.
+    pub fn capturing(&self) -> bool {
+        matches!(self.connection_source.get(), Some(work::Source::Broker(_)))
+            || self
+                .connections
+                .borrow()
+                .as_ref()
+                .is_some_and(|publication| publication.snapshot.coverage == Coverage::Complete)
+    }
+
+    /// Whether Windows keeps the speeds from NetMap until an administrator
+    /// allows the capture.
+    pub fn restricted(&self) -> bool {
+        self.connections
+            .borrow()
             .as_ref()
-            .is_some_and(|key| self.map.places(key).is_none())
-        {
-            inspection.pointed = None;
+            .is_some_and(|publication| publication.snapshot.coverage == Coverage::Restricted)
+    }
+
+    /// What went wrong with the person's last command.
+    pub fn problem(&self) -> Option<String> {
+        if let CaptureRequest::Failed(error) = &*self.capture.borrow() {
+            return Some(error.clone());
         }
-        if inspection
-            .selected
-            .as_ref()
-            .is_some_and(|selected| !self.map.has_any(selected.places()))
-        {
-            inspection.selected = None;
+        if let City::Failed(error) = &*self.city.borrow() {
+            return Some(format!("Getting the city data failed: {error}"));
         }
+        self.settings.borrow().error.clone()
+    }
+
+    pub fn pointed_description(&self) -> Option<String> {
+        self.map.describe(self.pointed.borrow().as_ref()?)
+    }
+
+    fn reconcile_pointed(&self) {
+        self.pointed
+            .borrow_mut()
+            .take_if(|key| !self.map.holds(key));
     }
 
     pub fn hover_map(&self, position: Option<windows_numerics::Vector2>) {
-        let mut inspection = self.inspection.borrow().clone();
-        inspection.pointed = position.and_then(|point| self.map.hit(point));
-        self.set_inspection(inspection);
+        self.set_pointed(position.and_then(|point| self.map.hit(point)));
     }
 
-    pub fn choose_map(&self, position: windows_numerics::Vector2) {
-        let pointed = self.map.hit(position);
-        let chosen = pointed.as_ref().and_then(|key| self.map.places(key));
-        self.exploration_filter.replace(chosen.clone());
-        self.exploration_requested.set(chosen.is_some());
-        self.set_inspection(Inspection {
-            pointed,
-            selected: chosen.map(Selection::Map),
-        });
-        if self.exploration_filter.borrow().is_some() {
-            // A scene still in preparation does not keep these places' rows.
-            self.query_generation.set(self.query_generation.get() + 1);
-            self.prepare_scene();
-        }
-        self.refresh_presentation(false);
-    }
-
-    fn set_inspection(&self, inspection: Inspection) {
-        {
-            let mut current = self.inspection.borrow_mut();
-            if *current == inspection {
-                return;
-            }
-            *current = inspection;
-        }
-        self.refresh_presentation(true);
-    }
-
-    pub fn clear_inspection(&self) {
-        let filtered = self.exploration_filter.take().is_some();
-        self.set_inspection(Inspection::default());
-        if filtered {
-            self.refresh_presentation(false);
-        }
-    }
-
-    pub fn exploration_rows(&self) -> Option<Arc<exploration::Rows>> {
-        self.exploration_rows.borrow().clone()
-    }
-
-    pub(crate) fn exploration_query(&self) -> exploration::Query {
-        self.exploration_query.borrow().clone()
-    }
-
-    pub(crate) fn set_exploration_query(&self, query: exploration::Query) {
-        if *self.exploration_query.borrow() == query {
+    fn set_pointed(&self, pointed: Option<DestinationKey>) {
+        if *self.pointed.borrow() == pointed {
             return;
         }
-        self.exploration_query.replace(query);
-        self.query_generation.set(self.query_generation.get() + 1);
-        self.prepare_scene();
-        self.refresh_presentation(false);
-    }
-
-    pub(crate) fn retire_rows(&self, rows: Arc<exploration::Rows>) {
-        self.work.borrow().retire_rows(rows);
+        self.pointed.replace(pointed);
+        self.refresh_presentation(true);
     }
 
     fn present_model(
@@ -846,121 +711,6 @@ impl Application {
         let (changed, previous) = self.map.set_model(model, at, sampled);
         self.work.borrow().retire_model(previous);
         changed
-    }
-
-    pub fn selected_places(&self) -> Option<Places> {
-        let inspection = self.inspection.borrow();
-        Some(inspection.selected.as_ref()?.places().clone())
-    }
-
-    /// Follows the selected row to its current places. A choice made on the map
-    /// stands while it holds them.
-    pub fn reconcile_row(&self, places: Option<Places>) {
-        let mut inspection = self.inspection.borrow().clone();
-        if let Some(Selection::Map(chosen)) = &inspection.selected
-            && let Some(places) = &places
-            && places.iter().all(|place| chosen.contains(place))
-        {
-            return;
-        }
-        inspection.selected = places.map(Selection::Row);
-        self.set_inspection(inspection);
-    }
-
-    pub fn select_row(&self, places: Option<Places>) {
-        self.set_inspection(Inspection {
-            pointed: None,
-            selected: places.map(Selection::Row),
-        });
-    }
-
-    pub fn exploration_filter(&self) -> Option<Places> {
-        self.exploration_filter.borrow().clone()
-    }
-
-    pub fn take_exploration_request(&self) -> bool {
-        self.exploration_requested.replace(false)
-    }
-
-    pub fn take_source_reset(&self) -> bool {
-        self.source_reset.replace(false)
-    }
-
-    pub(crate) fn exploration_filter_description(&self) -> Option<String> {
-        self.exploration_filter
-            .borrow()
-            .as_ref()
-            .and_then(|places| self.map.places_name(places))
-    }
-
-    pub(crate) fn inspect_process(&self, id: crate::connections::ObservationId) {
-        let target = self
-            .exploration_rows
-            .borrow()
-            .as_ref()
-            .and_then(|rows| rows.process(id));
-        if let Some(target) = target {
-            self.process_action(work::process::Action::Explore, target);
-        }
-    }
-
-    pub(crate) fn process_action(
-        &self,
-        action: work::process::Action,
-        target: work::process::Target,
-    ) {
-        let result = self
-            .work
-            .borrow_mut()
-            .process_action(action, target, self.wake.get());
-        self.process_action.replace(Some(match result {
-            Ok(()) => "Working on the selected process…".into(),
-            Err(error) => format!("Process action failed: {error}"),
-        }));
-        self.refresh_presentation(false);
-    }
-
-    pub(crate) fn exclude_software(&self, path: &str) {
-        let settings = self.preferences();
-        if !matches!(settings.phase, settings::Phase::Ready) {
-            self.process_action.replace(Some(
-                "Wait for the current settings save, then filter this software.".into(),
-            ));
-        } else if !settings::excludes(&settings.committed.excluded, path) {
-            let mut desired = settings.committed;
-            desired.excluded.push(path.to_string());
-            if self.save_preferences(desired).is_some() {
-                self.process_action.take();
-            } else {
-                self.process_action.replace(Some(
-                    "Could not add this software filter. Check Settings for details.".into(),
-                ));
-            }
-        }
-        self.refresh_presentation(false);
-    }
-
-    pub(crate) fn software_at(
-        &self,
-        position: Option<windows_numerics::Vector2>,
-    ) -> Vec<(String, Box<str>)> {
-        let places = position
-            .and_then(|position| self.map.hit(position))
-            .and_then(|key| self.map.places(&key))
-            .or_else(|| {
-                if position.is_none() {
-                    self.selected_places()
-                } else {
-                    None
-                }
-            });
-        let Some(places) = places else {
-            return Vec::new();
-        };
-        self.exploration_rows
-            .borrow()
-            .as_ref()
-            .map_or_else(Vec::new, |rows| rows.software(&places))
     }
 
     pub fn discover_desktop(&self) {
@@ -999,31 +749,20 @@ impl Application {
         self.desktop_result.take()
     }
 
-    pub fn inspect_next(&self, backwards: bool) -> Update {
-        let next = self.map.cycle(&self.inspection.borrow(), backwards);
+    pub fn point_next(&self, backwards: bool) -> Update {
+        let next = self.map.cycle(self.pointed.borrow().as_ref(), backwards);
         let Some(next) = next else {
             return Update {
                 changed: false,
                 capture: crate::map::Capture::Keep,
             };
         };
-        self.set_inspection(Inspection {
-            selected: self.map.places(&next).map(Selection::Map),
-            pointed: Some(next.clone()),
-        });
+        self.set_pointed(Some(next.clone()));
         self.map.reveal(&next)
     }
 
-    pub fn zoom_inspection(&self, steps: f64) -> Update {
-        self.map.zoom_inspection(&self.inspection.borrow(), steps)
-    }
-
-    pub fn desktop_monitors(&self) -> Vec<(String, bool)> {
-        self.monitors.borrow().clone()
-    }
-
-    pub fn screen_saver_status(&self) -> String {
-        self.saver_status.borrow().clone()
+    pub fn zoom_pointed(&self, steps: f64) -> Update {
+        self.map.zoom_pointed(self.pointed.borrow().as_ref(), steps)
     }
 
     pub fn start_capture(&self) {
@@ -1042,27 +781,6 @@ impl Application {
             }
         }
         self.refresh_presentation(false);
-    }
-
-    pub fn screen_saver_action(&self, action: settings::SaverAction) {
-        if self.saver_pending.get() {
-            return;
-        }
-        let result = self
-            .work
-            .borrow_mut()
-            .screen_saver_action(action, self.wake.get());
-        match result {
-            Ok(()) => {
-                self.saver_pending.set(true);
-                self.saver_status
-                    .replace("Opening the requested Windows command…".into());
-            }
-            Err(error) => {
-                self.saver_status.replace(error.to_string());
-            }
-        }
-        self.refresh_settings();
     }
 
     pub fn city_status(&self) -> Option<String> {
@@ -1134,7 +852,6 @@ impl Application {
             Err(error) => City::Failed(error.to_string()),
         });
         self.refresh_presentation(false);
-        self.refresh_settings();
     }
 
     pub fn cancel_city(&self) {
@@ -1146,7 +863,6 @@ impl Application {
             };
             self.city.replace(City::Cancelling { id });
             self.refresh_presentation(false);
-            self.refresh_settings();
         }
     }
 
@@ -1176,7 +892,7 @@ impl Application {
         let point = self.origin.borrow().point(world.as_deref());
         let update = self.map.set_origin(point);
         if update.changed {
-            self.inspection.borrow_mut().pointed = None;
+            self.pointed.take();
         }
         let deadline = self.origin.borrow().deadline();
         self.arm_origin(deadline);
@@ -1217,31 +933,10 @@ impl Application {
         self.origin.borrow_mut().tick(now);
         let redraw = self.reconcile_origin(now);
         self.refresh_presentation(redraw);
-        self.refresh_settings();
     }
 
     pub fn preferences(&self) -> settings::Settings {
         self.settings.borrow().clone()
-    }
-
-    pub fn can_choose_detail(&self, detail: settings::Detail) -> bool {
-        let settings = self.settings.borrow();
-        matches!(settings.phase, settings::Phase::Ready)
-            && !self.work.borrow().retired()
-            && (detail == settings::Detail::Countries
-                || self.city_available()
-                || settings.committed.detail == detail)
-    }
-
-    pub fn choose_detail(&self, detail: settings::Detail) {
-        if !self.can_choose_detail(detail) {
-            return;
-        }
-        let mut desired = self.settings.borrow().committed.clone();
-        if desired.detail != detail {
-            desired.detail = detail;
-            self.save_preferences(desired);
-        }
     }
 
     pub fn take_window_placement(&self) -> Option<Option<placement::Placement>> {
@@ -1270,15 +965,12 @@ impl Application {
         }
     }
 
-    pub fn save_preferences(&self, desired: settings::Preferences) -> Option<u64> {
+    /// Returns whether the choices are on their way to the disk.
+    pub fn save_preferences(&self, desired: settings::Preferences) -> bool {
         let previous = self.settings.borrow().committed.clone();
-        if settings::Draft::from(&desired)
-            .validate(self.city_available(), &previous)
-            .is_err()
-        {
-            return None;
-        }
-        let id = self.settings.borrow_mut().begin_save(desired.clone())?;
+        let Some(id) = self.settings.borrow_mut().begin_save(desired.clone()) else {
+            return false;
+        };
         let result = data_directory().and_then(|directory| {
             self.work.borrow_mut().save_preferences(
                 id,
@@ -1291,44 +983,7 @@ impl Application {
         if let Err(error) = result {
             self.settings.borrow_mut().saved(id, Err(error));
         }
-        self.refresh_settings();
-        Some(id)
-    }
-
-    fn refresh_settings(&self) {
-        if let Some((id, window)) = self.settings_dialog.get() {
-            // SAFETY: The modal dialog registers and retires this borrowed HWND
-            // on the UI thread; identity rejects messages after handle reuse.
-            unsafe {
-                let _ = PostMessageW(
-                    Some(window),
-                    settings::REFRESH,
-                    WPARAM(id as usize),
-                    LPARAM(0),
-                );
-            }
-        }
-    }
-
-    pub fn location_status(&self) -> String {
-        let describe = |name, availability: &Availability| match availability {
-            Availability::Missing => format!("{name} data is not installed."),
-            Availability::Ready { built } => {
-                format!("{name} data: {built}. DB-IP Lite, CC BY 4.0.")
-            }
-            Availability::Failed(error) => format!("{name} data unavailable: {error}"),
-        };
-        self.locations
-            .borrow()
-            .as_ref()
-            .map(|report| {
-                format!(
-                    "{}\r\n{}",
-                    describe("Country", &report.country),
-                    describe("City", &report.city)
-                )
-            })
-            .unwrap_or_else(|| "Loading location data…".into())
+        true
     }
 }
 
@@ -1343,7 +998,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn origin_transitions_clear_hover_and_preserve_place_selection() {
+    fn origin_transitions_clear_the_pointed_place() {
         use crate::{
             connections::*,
             geography::Point,
@@ -1388,12 +1043,9 @@ mod tests {
             0.0,
             1.0,
         );
-        let selected = model.places(&model.destinations[0]);
         for longitude in [20.0, -40.0] {
-            *app.inspection.borrow_mut() = Inspection {
-                pointed: Some(model.destinations[0].landing.key.clone()),
-                selected: Some(Selection::Map(selected.clone())),
-            };
+            app.pointed
+                .replace(Some(model.destinations[0].landing.key.clone()));
             app.origin.borrow_mut().configure(
                 settings::Origin::Manual(Point {
                     latitude: 50.0,
@@ -1402,8 +1054,7 @@ mod tests {
                 Instant::now(),
             );
             assert!(app.reconcile_origin(Instant::now()));
-            assert!(app.inspection.borrow().pointed.is_none());
-            assert_eq!(app.selected_places().as_ref(), Some(&selected));
+            assert!(app.pointed.borrow().is_none());
         }
         app.cancel_work();
     }

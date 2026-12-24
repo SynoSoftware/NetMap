@@ -1,5 +1,9 @@
 # NetMap Settings specification
 
+> **Removed on 2026-12-24.** NetMap is only the map now, so it no longer has this window.
+> This plan stays as the record of the removed design. The
+> [software specification](rust-map.md) owns the current behavior.
+
 Status: implementation in progress, 2026-10-23. The native shell, three lazy
 pages, preference/draft rules and asynchronous recoverable persistence are
 present. Native journey, layout/accessibility and runtime-effect acceptance

@@ -1,5 +1,9 @@
 # Connection exploration prototype
 
+> **Removed on 2026-12-24.** NetMap is only the map now, so it no longer has the table, the process tree or the filters.
+> This plan stays as the record of the removed design. The
+> [software specification](rust-map.md) owns the current behavior.
+
 Question: how should NetMap expose temporary filters, process grouping and
 traffic volume without filling the map with text or repeating process totals?
 

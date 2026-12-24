@@ -3,17 +3,9 @@ use crate::map::Appearance;
 use windows::Win32::{
     Graphics::{
         Direct2D::Common::D2D1_COLOR_F,
-        Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmGetWindowAttribute, DwmSetWindowAttribute},
         Gdi::{COLOR_WINDOW, COLOR_WINDOWTEXT, GetSysColor},
     },
-    UI::{
-        Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
-        Controls::{
-            LVM_GETBKCOLOR, LVM_GETTEXTBKCOLOR, LVM_GETTEXTCOLOR, LVM_SETBKCOLOR,
-            LVM_SETTEXTBKCOLOR, LVM_SETTEXTCOLOR, TVM_GETBKCOLOR, TVM_GETTEXTCOLOR, TVM_SETBKCOLOR,
-            TVM_SETTEXTCOLOR,
-        },
-    },
+    UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW},
 };
 use windows::core::BOOL;
 
@@ -29,52 +21,27 @@ impl Host {
     }
 
     pub(super) fn refresh_native_appearance(&self) {
-        let appearance = self.app.map.appearance();
+        let mut appearance = self.app.map.appearance();
         let colors = appearance.colors();
-        let dark = BOOL::from(appearance.contrast.is_none() && colors.background.r < 0.5);
-        let mut current = BOOL::default();
-        // SAFETY: The live Host window and its controls belong to this UI thread.
-        // DWM copies a BOOL of the supplied size; ListView messages carry colors.
-        unsafe {
-            if DwmGetWindowAttribute(
-                self.window.get(),
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                (&mut current as *mut BOOL).cast(),
-                size_of::<BOOL>() as u32,
-            )
-            .is_err()
-                || current != dark
-            {
-                let _ = DwmSetWindowAttribute(
-                    self.window.get(),
-                    DWMWA_USE_IMMERSIVE_DARK_MODE,
-                    (&dark as *const BOOL).cast(),
-                    size_of::<BOOL>() as u32,
-                );
+        let moving = self.moving();
+        let transparency = self.app.transparency();
+        appearance.translucent =
+            appearance.contrast.is_none() && !self.on_desktop() && !moving && transparency;
+        // This runs for every snapshot, and DWM redraws the frame at each set.
+        let frame = Some((appearance, moving, transparency));
+        if self.frame.replace(frame) != frame {
+            let dark = appearance.contrast.is_none() && colors.background.r < 0.5;
+            acrylic::shape(self.window.get(), dark, !moving);
+            // Without the blur, the map must cover the desktop itself.
+            appearance.translucent &= acrylic::blur(self.window.get(), appearance.translucent);
+            if let Some(card) = self.card.get() {
+                card.set_surface(self.surface());
             }
-            if let Some(table) = self.exploration.get() {
-                let window = table.window();
-                for (get, set, color) in [
-                    (LVM_GETBKCOLOR, LVM_SETBKCOLOR, colors.background),
-                    (LVM_GETTEXTBKCOLOR, LVM_SETTEXTBKCOLOR, colors.background),
-                    (LVM_GETTEXTCOLOR, LVM_SETTEXTCOLOR, colors.ink),
-                ] {
-                    let color = colorref(color);
-                    if SendMessageW(window, get, None, None).0 as u32 != color {
-                        SendMessageW(window, set, None, Some(LPARAM(color as isize)));
-                    }
-                }
-            }
-            if let Some(pane) = self.processes.get() {
-                for (get, set, color) in [
-                    (TVM_GETBKCOLOR, TVM_SETBKCOLOR, colors.background),
-                    (TVM_GETTEXTCOLOR, TVM_SETTEXTCOLOR, colors.ink),
-                ] {
-                    let color = colorref(color);
-                    if SendMessageW(pane.tree_window(), get, None, None).0 as u32 != color {
-                        SendMessageW(pane.tree_window(), set, None, Some(LPARAM(color as isize)));
-                    }
-                }
+            if self.app.map.set_appearance(appearance) {
+                self.apply_map_update(crate::map::Update {
+                    changed: true,
+                    capture: self.app.map.capture(),
+                });
             }
         }
     }
@@ -113,6 +80,7 @@ pub(super) fn refresh(app: &Application) -> bool {
                     )
                 }),
             animations: animations.as_bool(),
+            translucent: app.map.appearance().translucent,
         }
     };
     app.map.set_appearance(appearance)
@@ -127,7 +95,7 @@ fn color(value: u32) -> D2D1_COLOR_F {
     }
 }
 
-fn colorref(value: D2D1_COLOR_F) -> u32 {
+pub(super) fn colorref(value: D2D1_COLOR_F) -> u32 {
     (value.r * 255.0).round() as u32
         | ((value.g * 255.0).round() as u32) << 8
         | ((value.b * 255.0).round() as u32) << 16

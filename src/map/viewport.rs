@@ -53,6 +53,11 @@ impl Viewport {
         }
     }
 
+    /// Puts a place in the middle, as far as the edges of the world allow.
+    pub fn show(&mut self, center: Point, zoom: f32) {
+        self.set_view(zoom, project(center, self.meridian));
+    }
+
     pub fn view_scale(&self) -> f32 {
         self.scale * self.zoom
     }

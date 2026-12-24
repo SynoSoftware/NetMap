@@ -7,36 +7,21 @@ use crate::{
     connections::Rates,
     map::model::{DestinationKey, Model},
 };
-use std::{
-    collections::HashMap,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashMap, sync::Arc};
 
 /// More arcs than this cover the map without telling more.
 const LIMIT: usize = 200;
-const FADE: Duration = Duration::from_millis(1600);
-// Each step redraws every arc and its glow. Sixteen still look smooth.
-const STEPS: u32 = 16;
-// Strength sets colors, and a smaller change shows in none of their levels.
-const LEVEL: f32 = 1.0 / 255.0;
+// Each change redraws the whole kept picture, and a smaller one is not visible.
+const CHANGE: f32 = 0.02;
 
 /// The arcs and tinted countries of the accepted model, shared by every window.
-/// A change in traffic moves their strengths over `FADE`, in steps.
 #[derive(Default)]
 pub(super) struct Activity {
     model: Arc<Model>,
     pub routes: Vec<Route>,
     pub countries: Vec<Country>,
-    /// Counts the changes to what the map draws of them.
-    pub revision: u64,
-    fade: Option<Fade>,
-}
-
-struct Fade {
-    started: Instant,
-    steps: u32,
-    step: u32,
+    /// Counts the changes to which they are and to the arcs' directions.
+    pub arrangement: u64,
 }
 
 pub(super) struct Route {
@@ -44,7 +29,7 @@ pub(super) struct Route {
     /// The model's index of the destination.
     pub destination: usize,
     pub sending: bool,
-    pub strength: Strength,
+    pub strength: f32,
 }
 
 pub(super) struct Country {
@@ -52,52 +37,18 @@ pub(super) struct Country {
     /// The model's index of the group.
     pub group: usize,
     pub active: bool,
-    pub strength: Strength,
-}
-
-pub(super) struct Strength {
-    from: f32,
-    to: f32,
-    pub shown: f32,
-}
-
-impl Strength {
-    fn new(from: Option<f32>, to: f32) -> Self {
-        let from = from.unwrap_or(to);
-        Self {
-            from,
-            to,
-            shown: from,
-        }
-    }
+    pub strength: f32,
 }
 
 impl Activity {
-    pub fn accept(&mut self, model: &Arc<Model>, static_marks: bool, now: Instant) {
-        if !Arc::ptr_eq(&self.model, model) {
-            self.replace(model, now);
+    pub fn accept(&mut self, model: &Arc<Model>) {
+        if Arc::ptr_eq(&self.model, model) {
+            return;
         }
-        self.advance(static_marks, now);
-    }
-
-    /// Whether strengths still move, so the widths they set will change again.
-    pub fn fading(&self) -> bool {
-        self.fade.is_some()
-    }
-
-    /// The time until the strengths take their next step.
-    pub fn next(&self, now: Instant) -> Option<Duration> {
-        let fade = self.fade.as_ref()?;
-        let due = fade.started + FADE * (fade.step + 1) / fade.steps;
-        Some(due.saturating_duration_since(now))
-    }
-
-    fn replace(&mut self, model: &Arc<Model>, now: Instant) {
-        let due = self.next(now);
         let mut previous: HashMap<_, _> = self
             .routes
             .drain(..)
-            .map(|route| (route.key, (route.sending, route.strength.shown)))
+            .map(|route| (route.key, (route.sending, route.strength)))
             .collect();
         let mut arranged = previous.len();
         let mut busiest: Vec<_> = model
@@ -116,8 +67,9 @@ impl Activity {
             .into_iter()
             .map(|(destination, rates, _)| {
                 let key = &model.destinations[destination].landing.key;
-                let sending = rates.is_some_and(|rates| rates.sent > rates.received);
                 let old = previous.remove(key);
+                let before = old.map(|(sending, _)| sending);
+                let sending = sending(rates, before);
                 if old.is_some_and(|(old, _)| old == sending) {
                     arranged -= 1;
                 } else {
@@ -127,7 +79,7 @@ impl Activity {
                     key: key.clone(),
                     destination,
                     sending,
-                    strength: Strength::new(old.map(|(_, shown)| shown), strength(total(rates))),
+                    strength: settled(old.map(|(_, shown)| shown), strength(total(rates))),
                 }
             })
             .collect();
@@ -146,10 +98,7 @@ impl Activity {
                     code: code.clone(),
                     group: index,
                     active: group.active > 0,
-                    strength: Strength::new(
-                        old.map(|old| old.strength.shown),
-                        strength(total(group.rates)),
-                    ),
+                    strength: settled(old.map(|old| old.strength), strength(total(group.rates))),
                 }
             })
             .collect();
@@ -161,65 +110,28 @@ impl Activity {
                 .collect()
         };
         if arranged > 0 || countries(&previous) != countries(&self.countries) {
-            self.revision += 1;
+            self.arrangement += 1;
         }
         self.model = Arc::clone(model);
-
-        let change = self
-            .strengths()
-            .map(|strength| (strength.to - strength.from).abs())
-            .fold(0.0, f32::max);
-        self.fade = if change < LEVEL {
-            // Small changes add up until one of them shows.
-            for strength in self.strengths() {
-                strength.to = strength.from;
-            }
-            None
-        } else {
-            let steps = ((change / LEVEL).ceil() as u32).clamp(1, STEPS);
-            // Frequent samples must not keep postponing the next step.
-            let waited = due.map_or(Duration::ZERO, |due| (FADE / steps).saturating_sub(due));
-            Some(Fade {
-                started: now.checked_sub(waited).unwrap_or(now),
-                steps,
-                step: 0,
-            })
-        };
     }
+}
 
-    fn advance(&mut self, static_marks: bool, now: Instant) {
-        let Some(fade) = &mut self.fade else {
-            return;
-        };
-        let elapsed = now.saturating_duration_since(fade.started);
-        let step = if static_marks || elapsed >= FADE {
-            fade.steps
-        } else {
-            (elapsed.as_nanos() * u128::from(fade.steps) / FADE.as_nanos()) as u32
-        };
-        if step <= fade.step {
-            return;
-        }
-        fade.step = step;
-        let progress = step as f32 / fade.steps as f32;
-        if step >= fade.steps {
-            self.fade = None;
-        }
-        for strength in self.strengths() {
-            strength.shown = strength.from + (strength.to - strength.from) * progress;
-        }
-        self.revision += 1;
-    }
+/// The strength to show: the old one until the difference is visible.
+fn settled(old: Option<f32>, new: f32) -> f32 {
+    old.filter(|old| new > 0.0 && (new - old).abs() < CHANGE)
+        .unwrap_or(new)
+}
 
-    fn strengths(&mut self) -> impl Iterator<Item = &mut Strength> {
-        self.routes
-            .iter_mut()
-            .map(|route| &mut route.strength)
-            .chain(
-                self.countries
-                    .iter_mut()
-                    .map(|country| &mut country.strength),
-            )
+/// Whether an arc takes the color of sent data. Near equal rates would change it
+/// with every sample, so it changes only when the other way is half again as busy.
+fn sending(rates: Option<Rates>, before: Option<bool>) -> bool {
+    let Some(rates) = rates else {
+        return before.unwrap_or(false);
+    };
+    match before {
+        Some(true) => 1.5 * rates.sent >= rates.received,
+        Some(false) => rates.sent > 1.5 * rates.received,
+        None => rates.sent > rates.received,
     }
 }
 
@@ -264,50 +176,28 @@ mod tests {
     }
 
     #[test]
-    fn traffic_moves_the_strength_in_steps_and_only_steps_redraw() {
-        let start = Instant::now();
-        let mut activity = Activity::default();
-        activity.accept(&model(0.0), false, start);
-        assert!(!activity.fading());
-        let revision = activity.revision;
-        activity.accept(&model(100_000.0), false, start);
-        assert_eq!(activity.revision, revision);
-        assert_eq!(activity.next(start), Some(FADE / STEPS));
-        activity.accept(&activity.model.clone(), false, start + FADE / STEPS);
-        assert_eq!(activity.revision, revision + 1);
-        assert!(activity.routes[0].strength.shown > 0.0);
-        activity.accept(&activity.model.clone(), false, start + FADE);
-        assert!(!activity.fading());
-        assert_eq!(
-            activity.routes[0].strength.shown,
-            super::strength(100_000.0)
-        );
-        let revision = activity.revision;
-        activity.accept(&model(100_001.0), false, start + FADE);
-        assert_eq!(activity.revision, revision);
+    fn an_arc_changes_color_only_for_clearly_more_traffic() {
+        let rates = |received, sent| Some(Rates { received, sent });
+        assert!(sending(rates(1.0, 2.0), None));
+        assert!(!sending(rates(10.0, 12.0), Some(false)));
+        assert!(sending(rates(10.0, 16.0), Some(false)));
+        assert!(sending(rates(12.0, 10.0), Some(true)));
+        assert!(!sending(rates(16.0, 10.0), Some(true)));
+        assert!(sending(None, Some(true)));
     }
 
     #[test]
-    fn static_marks_take_new_strengths_at_once() {
-        let start = Instant::now();
+    fn only_a_visible_change_in_traffic_changes_the_strength() {
         let mut activity = Activity::default();
-        activity.accept(&model(0.0), true, start);
-        activity.accept(&model(100_000.0), true, start);
-        assert!(!activity.fading());
-        assert_eq!(
-            activity.routes[0].strength.shown,
-            super::strength(100_000.0)
-        );
-    }
-
-    #[test]
-    fn frequent_samples_do_not_postpone_the_next_step() {
-        let start = Instant::now();
-        let mut activity = Activity::default();
-        activity.accept(&model(0.0), false, start);
-        activity.accept(&model(100_000.0), false, start);
-        let half = FADE / STEPS / 2;
-        activity.accept(&model(200_000.0), false, start + half);
-        assert!(activity.next(start + half).unwrap() <= half);
+        activity.accept(&model(0.0));
+        let arrangement = activity.arrangement;
+        activity.accept(&model(100_000.0));
+        let shown = activity.routes[0].strength;
+        assert_eq!(shown, super::strength(100_000.0));
+        activity.accept(&model(100_001.0));
+        assert_eq!(activity.routes[0].strength, shown);
+        activity.accept(&model(0.0));
+        assert_eq!(activity.routes[0].strength, 0.0);
+        assert_eq!(activity.arrangement, arrangement);
     }
 }

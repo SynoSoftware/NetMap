@@ -10,7 +10,7 @@ use crate::{
     geography::{Point, World},
     geolocation::Location,
     map::{
-        Appearance, Inspection, Palette, Speeds,
+        Appearance, Palette, Speeds,
         model::{Located, Model},
     },
 };
@@ -389,13 +389,11 @@ struct Expected {
     code: String,
     point: Point,
     share: f64,
-    rank: usize,
     count: usize,
     active: usize,
     rates: Rates,
     estimated: bool,
     area: String,
-    marked: bool,
     pointed: bool,
 }
 
@@ -406,8 +404,7 @@ impl Expected {
             .iter()
             .find(|destination| {
                 let destination = &destination.landing;
-                model.groups[destination.group].place.code.as_ref() == self.code
-                    && destination.rank == self.rank
+                model.groups[destination.group].location.code.as_ref() == self.code
                     && (destination.point.longitude - self.point.longitude).abs() < 0.00001
                     && (destination.point.latitude - self.point.latitude).abs() < 0.00001
             })
@@ -518,7 +515,6 @@ impl Fixture {
                             latitude: fields[4].parse().unwrap(),
                         },
                         share: fields[5].parse().unwrap(),
-                        rank: fields[6].parse().unwrap(),
                         count: fields[7].parse().unwrap(),
                         active: fields[8].parse().unwrap(),
                         rates: Rates {
@@ -527,7 +523,6 @@ impl Fixture {
                         },
                         estimated: fields[11].parse().unwrap(),
                         area: fields[12].into(),
-                        marked: fields.get(13).is_some_and(|marked| *marked == "true"),
                         pointed: fields.get(14).is_some_and(|pointed| *pointed == "true"),
                     });
                 }
@@ -606,24 +601,24 @@ impl Scene {
         let preparation_cpu_ms = cpu(true) - before;
         let prepared = Prepared {
             traffic: Arc::from(""),
+            hint: Arc::from(""),
             viewport,
             world: Some(world.clone()),
             model,
             origin: Some(fixture.origin),
             now: Duration::from_secs(60),
             // Source fixtures keep idle marks visible indefinitely. A long static
-            // bright hold reproduces that scene while retaining pulse scheduling.
+            // bright hold reproduces that scene.
             highlight: Some(Highlight {
                 bright: Duration::from_secs(86_400),
                 fade: Duration::ZERO,
             }),
-            inspection: Inspection::default(),
+            pointed: None,
             appearance: Appearance {
                 palette: fixture.palette,
                 ..Default::default()
             },
             speeds: Speeds::default(),
-            navigation_bounds: None,
             rest: None,
             revision: 0,
         };
@@ -634,10 +629,13 @@ impl Scene {
     fn check(&self, prepared: &Prepared, width: u32) {
         let model = &prepared.model;
         assert_eq!(model.unlocated, 0);
-        assert!(model.destinations.iter().all(|destination| {
-            model.groups[destination.landing.group].place.cities == self.cities
-        }));
-        let countries = || model.groups.iter().filter(|group| !group.place.cities);
+        assert!(
+            model
+                .destinations
+                .iter()
+                .all(|destination| { model.groups[destination.landing.group].city == self.cities })
+        );
+        let countries = || model.groups.iter().filter(|group| !group.city);
         assert_eq!(
             countries()
                 .map(|group| group.observations.len())
@@ -692,7 +690,7 @@ impl Scene {
             assert_eq!(group.rates, Some(expected.rates));
         }
         for index in 0..model.groups.len() {
-            if model.groups[index].place.cities != self.cities {
+            if model.groups[index].city != self.cities {
                 continue;
             }
             let share: f64 = model
@@ -801,7 +799,7 @@ impl Run<'_> {
     fn settle(&mut self, renderer: &mut Renderer, draws: &mut Draws) -> Frame {
         let deadline = Instant::now() + Duration::from_secs(20);
         // Both production interpolation clocks use 1.6 seconds. Pending rebuilds
-        // must independently finish; active pulse scheduling remains permitted.
+        // must independently finish.
         let warm = Instant::now()
             + if renderer.outlines.is_none() {
                 Duration::from_millis(1700)
@@ -874,12 +872,6 @@ impl Run<'_> {
             assert!(
                 draws.wall.is_empty(),
                 "Static scene scheduled recurring draws"
-            );
-        }
-        if visible && self.scene.active > 0 {
-            assert!(
-                !draws.wall.is_empty(),
-                "Measured traffic failed to schedule pulse frames"
             );
         }
         let record = format!(
@@ -1013,7 +1005,7 @@ impl Run<'_> {
         output: &mut impl Write,
     ) {
         let device = renderer.device.as_mut().unwrap();
-        if device.mode != "Hardware D3D11" {
+        if graphics_mode(device) != HARDWARE {
             self.gpu_unavailable(phase, "software_renderer", output);
             return;
         }
@@ -1226,7 +1218,7 @@ fn native_matched_map_resources() {
                     );
                     continue;
                 }
-                writeln!(output, "{{\"journey\":\"scene-preparation\",\"scene\":\"{}\",\"target_width\":{width},\"target_height\":{height},\"model_preparation_elapsed_ms\":{preparation_ms},\"model_preparation_thread_cpu_ms\":{preparation_cpu_ms},\"graphics_mode\":\"{}\"}}", scene.name, renderer.as_ref().unwrap().graphics_mode()).unwrap();
+                writeln!(output, "{{\"journey\":\"scene-preparation\",\"scene\":\"{}\",\"target_width\":{width},\"target_height\":{height},\"model_preparation_elapsed_ms\":{preparation_ms},\"model_preparation_thread_cpu_ms\":{preparation_cpu_ms},\"graphics_mode\":\"{}\"}}", scene.name, graphics_mode(renderer.as_ref().unwrap().device.as_ref().unwrap())).unwrap();
                 for cycle in 0..3 {
                     drop(renderer.take());
                     pump();
@@ -1307,28 +1299,13 @@ fn visual_images(directory: &Path) {
         prepared.viewport.center = windows_numerics::Vector2::new(value(10), value(11));
         prepared.viewport.size = windows_numerics::Vector2::new(value(12), value(13));
         prepared.appearance.animations = fields[14].parse().unwrap();
-        if let Some(expected) = scene.expected.iter().find(|expected| expected.marked) {
-            let destination = expected.destination(&prepared.model);
-            prepared.inspection.selected = Some(crate::map::Selection::Map(
-                prepared.model.places(destination),
-            ));
-        }
         if let Some(expected) = scene.expected.iter().find(|expected| expected.pointed) {
-            prepared.inspection.pointed =
-                Some(expected.destination(&prepared.model).landing.key.clone());
+            prepared.pointed = Some(expected.destination(&prepared.model).landing.key.clone());
         }
         for expected in &scene.expected {
             let destination = expected.destination(&prepared.model);
             assert_eq!(
-                prepared
-                    .inspection
-                    .selected
-                    .as_ref()
-                    .is_some_and(|selected| prepared.model.holds(destination, selected.places())),
-                expected.marked
-            );
-            assert_eq!(
-                prepared.inspection.pointed.as_ref() == Some(&destination.landing.key),
+                prepared.pointed.as_ref() == Some(&destination.landing.key),
                 expected.pointed
             );
         }
@@ -1353,7 +1330,7 @@ fn visual_images(directory: &Path) {
         eprintln!("NETMAP_DRIVER_TRIM_RESUME {{\"id\":\"{id}\",\"retained_caches\":true}}");
         run.check(&renderer);
         image(&renderer, &directory.join(format!("native-{id}.bmp")));
-        writeln!(output, "{{\"journey\":\"visual-image\",\"schema\":1,\"id\":\"{id}\",\"file\":\"native-{id}.bmp\",\"width\":{width},\"height\":{height},\"dpi\":{dpi},\"theme\":\"{}\",\"detail\":\"{}\",\"meridian\":{},\"zoom\":{},\"ratio\":{},\"center_x\":{},\"center_y\":{},\"requested_center_x\":{},\"requested_center_y\":{},\"full_turns\":{},\"destinations\":{},\"graphics_mode\":\"{}\",\"native_clock_seconds\":60,\"bright_seconds\":86400,\"fade_seconds\":0,\"scope\":\"Full production renderer including default Speeds; imported source palette/viewport/destinations/highlight; native establishment marks differ from source idle roles; no pixel threshold\"}}", fields[20], fields[21], value(4), value(5), value(6), value(10), value(11), value(15), value(16), fields[17], run.prepared.model.destinations.len(), renderer.graphics_mode()).unwrap();
+        writeln!(output, "{{\"journey\":\"visual-image\",\"schema\":1,\"id\":\"{id}\",\"file\":\"native-{id}.bmp\",\"width\":{width},\"height\":{height},\"dpi\":{dpi},\"theme\":\"{}\",\"detail\":\"{}\",\"meridian\":{},\"zoom\":{},\"ratio\":{},\"center_x\":{},\"center_y\":{},\"requested_center_x\":{},\"requested_center_y\":{},\"full_turns\":{},\"destinations\":{},\"graphics_mode\":\"{}\",\"native_clock_seconds\":60,\"bright_seconds\":86400,\"fade_seconds\":0,\"scope\":\"Full production renderer including default Speeds; imported source palette/viewport/destinations/highlight; native establishment marks differ from source idle roles; no pixel threshold\"}}", fields[20], fields[21], value(4), value(5), value(6), value(10), value(11), value(15), value(16), fields[17], run.prepared.model.destinations.len(), graphics_mode(renderer.device.as_ref().unwrap())).unwrap();
         output.flush().unwrap();
     }
     fs::write(directory.join("complete.txt"), "0\n").unwrap();
@@ -1432,7 +1409,6 @@ impl Arm<'_> {
                 assert!(prepared.model.groups.is_empty());
                 assert!(prepared.model.destinations.is_empty());
                 assert!(prepared.speeds == Speeds::default());
-                assert!(prepared.navigation_bounds.is_none());
             }
             Self::Treatment(treatment) => {
                 let (run, renderer, _) = treatment.as_ref();
@@ -1444,10 +1420,32 @@ impl Arm<'_> {
     fn graphics_mode(&self) -> Option<&'static str> {
         match self {
             Self::Control => None,
-            Self::Presentation(device) => Some(device.mode),
-            Self::Text(text) => Some(text.0.mode),
-            Self::Treatment(treatment) => Some(treatment.1.graphics_mode()),
+            Self::Presentation(device) => Some(graphics_mode(device)),
+            Self::Text(text) => Some(graphics_mode(&text.0)),
+            Self::Treatment(treatment) => treatment.1.device.as_ref().map(graphics_mode),
         }
+    }
+}
+
+const HARDWARE: &str = "Hardware D3D11";
+
+fn graphics_mode(device: &device::Device) -> &'static str {
+    // SAFETY: These calls only read which adapter the live device uses.
+    let adapter = unsafe {
+        device
+            .context
+            .GetDevice()
+            .and_then(|device| device.cast::<ID2D1Device2>())
+            .and_then(|device| device.GetDxgiDevice())
+            .and_then(|device| device.GetAdapter())
+            .and_then(|adapter| adapter.GetDesc())
+            .unwrap()
+    };
+    // Microsoft's software adapter, WARP.
+    if (adapter.VendorId, adapter.DeviceId) == (0x1414, 0x8c) {
+        "Software D3D11 (WARP)"
+    } else {
+        HARDWARE
     }
 }
 
@@ -1499,7 +1497,7 @@ fn cold_contribution(directory: &Path, fixture: &Fixture, dpi: u32, arm: &str) {
                     let map = crate::map::Map::default();
                     map.resize(3840, 2160, dpi);
                     map.set_appearance(appearance);
-                    map.prepared(Inspection::default())
+                    map.prepared(None)
                 };
                 let mut text = speeds::Speeds::new(&device).unwrap();
                 text.prepare(&prepared).unwrap();
@@ -1582,7 +1580,7 @@ fn cold_contribution(directory: &Path, fixture: &Fixture, dpi: u32, arm: &str) {
                 "60",
                 "86400",
                 "0",
-                "60 seconds plus preparation age; native directional pulses; accepted fixture hold, not default product steady state",
+                "60 seconds plus preparation age; accepted fixture hold, not default product steady state",
                 "Fresh whole process; imported facts and host common; world/model/renderer only in treatment; no forced GC, navigation, queries or readbacks",
             ),
         };

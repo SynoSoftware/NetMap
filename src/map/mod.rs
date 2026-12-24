@@ -5,10 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    Win32::{
-        Foundation::HWND,
-        Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F},
-    },
+    Win32::{Foundation::HWND, Graphics::Direct2D::Common::D2D1_COLOR_F},
     core::Result,
 };
 
@@ -34,17 +31,8 @@ pub(crate) struct Presentations {
     pub returned: Cell<Option<Instant>>,
     pub attempts: Cell<u64>,
     pub latest: Cell<Option<PresentedFrame>>,
-    pub pulses: RefCell<Vec<PresentedPulse>>,
     pub capture: RefCell<Option<std::path::PathBuf>>,
     pub captured: Cell<Option<PresentedFrame>>,
-}
-
-#[cfg(test)]
-#[derive(Clone)]
-pub(crate) struct PresentedPulse {
-    pub key: model::DestinationKey,
-    pub sending: bool,
-    pub position: Vector2,
 }
 
 #[cfg(test)]
@@ -89,7 +77,7 @@ struct State {
     appearance: Appearance,
     speeds: Speeds,
     traffic: Arc<str>,
-    navigation_bounds: Option<D2D_RECT_F>,
+    hint: Arc<str>,
     revision: u64,
 }
 
@@ -103,13 +91,6 @@ impl State {
         REST.checked_sub(self.moved?.elapsed())
             .filter(|left| !left.is_zero())
     }
-
-    fn selects(&self, inspection: &Inspection, destination: &model::Destination) -> bool {
-        inspection
-            .selected
-            .as_ref()
-            .is_some_and(|selected| self.model.holds(destination, selected.places()))
-    }
 }
 
 pub struct Prepared {
@@ -121,11 +102,13 @@ pub struct Prepared {
     pub origin: Option<Point>,
     pub now: Duration,
     pub highlight: Option<Highlight>,
-    pub inspection: Inspection,
+    /// The place that the pointer or the keys chose.
+    pub pointed: Option<model::DestinationKey>,
     pub appearance: Appearance,
     pub speeds: Speeds,
     pub traffic: Arc<str>,
-    pub navigation_bounds: Option<D2D_RECT_F>,
+    /// What the mouse and the keys do now; empty for nothing to say.
+    pub hint: Arc<str>,
     revision: u64,
 }
 
@@ -134,47 +117,33 @@ pub struct Update {
     pub capture: Capture,
 }
 
+/// The part of the world that the map shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    pub center: Point,
+    pub zoom: f32,
+}
+
 pub enum Frame {
     Idle,
     Again,
     After(Duration),
 }
 
+/// The corner of the map's right side that shows the speeds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpeedCorner {
-    TopLeft,
-    TopRight,
-    BottomLeft,
+    Top,
     #[default]
-    BottomRight,
+    Bottom,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub struct Speeds {
     pub corner: SpeedCorner,
     pub rates: Option<Rates>,
-}
-
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct Inspection {
-    pub pointed: Option<model::DestinationKey>,
-    pub selected: Option<Selection>,
-}
-
-#[derive(Clone, PartialEq, Eq)]
-pub enum Selection {
-    /// Chosen on the map, where its arcs stand out.
-    Map(model::Places),
-    /// The places of the selected table row; the map fades every other place.
-    Row(model::Places),
-}
-
-impl Selection {
-    pub fn places(&self) -> &model::Places {
-        match self {
-            Self::Map(places) | Self::Row(places) => places,
-        }
-    }
+    /// Without rates, whether they are still to come.
+    pub expected: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -182,6 +151,8 @@ pub struct Appearance {
     pub palette: Palette,
     pub contrast: Option<(D2D1_COLOR_F, D2D1_COLOR_F)>,
     pub animations: bool,
+    /// Whether the window behind the map shows a blur of what lies under it.
+    pub translucent: bool,
 }
 
 impl Default for Appearance {
@@ -190,6 +161,7 @@ impl Default for Appearance {
             palette: Palette::default(),
             contrast: None,
             animations: true,
+            translucent: false,
         }
     }
 }
@@ -205,6 +177,7 @@ impl Appearance {
                 download: ink,
                 upload: ink,
             },
+            None if self.translucent => self.palette.translucent(),
             None => self.palette,
         }
     }
@@ -251,15 +224,56 @@ impl Map {
         Ok(observations)
     }
 
-    pub fn set_navigation_bounds(&self, bounds: Option<D2D_RECT_F>) {
+    pub fn set_hint(&self, hint: &str) -> bool {
         let mut state = self.state.borrow_mut();
-        if state.navigation_bounds != bounds {
-            state.navigation_bounds = bounds;
+        if *state.hint == *hint {
+            return false;
+        }
+        state.hint = hint.into();
+        state.revision += 1;
+        true
+    }
+
+    /// What the map shows; nothing while that is the whole world.
+    pub fn view(&self) -> Option<View> {
+        let view = self.state.borrow().viewport;
+        (!view.fitted()).then(|| View {
+            center: view.geographic_center(),
+            zoom: view.zoom,
+        })
+    }
+
+    pub fn show(&self, view: View) -> Update {
+        let mut state = self.state.borrow_mut();
+        let State {
+            navigation,
+            viewport,
+            ..
+        } = &mut *state;
+        let capture = navigation.input(viewport, Input::Cancel);
+        viewport.show(view.center, view.zoom);
+        state.shown = state.viewport.axis_scale();
+        state.revision += 1;
+        Update {
+            changed: true,
+            capture,
+        }
+    }
+
+    pub fn set_corner(&self, corner: SpeedCorner) {
+        let mut state = self.state.borrow_mut();
+        if state.speeds.corner != corner {
+            state.speeds.corner = corner;
             state.revision += 1;
         }
     }
-    pub fn set_speeds(&self, speeds: Speeds) -> bool {
+    pub fn set_rates(&self, rates: Option<Rates>, expected: bool) -> bool {
         let mut state = self.state.borrow_mut();
+        let speeds = Speeds {
+            corner: state.speeds.corner,
+            rates,
+            expected,
+        };
         if state.speeds == speeds {
             return false;
         }
@@ -299,12 +313,9 @@ impl Map {
             .map(|_| ())
     }
 
-    pub fn graphics_mode(&self) -> Option<&'static str> {
-        self.renderer
-            .borrow()
-            .as_ref()
-            .filter(|_| self.target.get().is_some())
-            .map(|renderer| renderer.graphics_mode())
+    #[cfg(test)]
+    pub fn attached(&self) -> bool {
+        self.target.get().is_some() && self.renderer.borrow().is_some()
     }
 
     pub fn detach(&self) {
@@ -332,12 +343,11 @@ impl Map {
     }
 
     pub fn paint_surface(&self, target: HWND, width: u32, height: u32, dpi: u32) -> Result<Frame> {
-        let mut prepared = self.prepared(Inspection::default());
+        let mut prepared = self.prepared(None);
         prepared.viewport.resize(
             f64::from(width) * 96.0 / f64::from(dpi.max(1)),
             f64::from(height) * 96.0 / f64::from(dpi.max(1)),
         );
-        prepared.navigation_bounds = None;
         if !self.surfaces.borrow().contains(&(target.0 as isize)) {
             return Ok(Frame::Idle);
         }
@@ -445,27 +455,9 @@ impl Map {
         )
     }
 
-    pub fn places(&self, key: &model::DestinationKey) -> Option<model::Places> {
-        let state = self.state.borrow();
-        let destination = state
-            .model
-            .destinations
-            .iter()
-            .find(|destination| destination.landing.key == *key)?;
-        Some(state.model.places(destination))
-    }
-
-    pub fn has_any(&self, places: &[model::Place]) -> bool {
-        self.state
-            .borrow()
-            .model
-            .groups
-            .iter()
-            .any(|group| places.contains(&group.place))
-    }
-
-    pub(crate) fn places_name(&self, places: &[model::Place]) -> Option<String> {
-        self.state.borrow().model.name(places)
+    /// Whether the map still shows a place.
+    pub fn holds(&self, key: &model::DestinationKey) -> bool {
+        self.state.borrow().model.destination(key).is_some()
     }
 
     /// The scale that places are merged for, in DIPs per degree of longitude
@@ -486,24 +478,26 @@ impl Map {
         true
     }
 
-    pub fn describe(&self, inspection: &Inspection) -> Option<String> {
+    pub fn describe(&self, key: &model::DestinationKey) -> Option<String> {
         let state = self.state.borrow();
-        let destination = state
-            .model
-            .destinations
-            .iter()
-            .find(|destination| inspection.pointed.as_ref() == Some(&destination.landing.key))
-            .or_else(|| {
-                state
-                    .model
-                    .destinations
-                    .iter()
-                    .find(|destination| state.selects(inspection, destination))
-            })?;
-        Some(state.model.describe(destination))
+        Some(state.model.describe(state.model.destination(key)?))
     }
 
-    pub fn cycle(&self, inspection: &Inspection, backwards: bool) -> Option<model::DestinationKey> {
+    /// The facts of a place, and where it is in the window in DIPs.
+    pub fn pointed(&self, key: &model::DestinationKey) -> Option<(model::Facts, Vector2)> {
+        let state = self.state.borrow();
+        let destination = state.model.destination(key)?;
+        Some((
+            state.model.facts(destination),
+            state.viewport.screen(destination.landing.point),
+        ))
+    }
+
+    pub fn cycle(
+        &self,
+        pointed: Option<&model::DestinationKey>,
+        backwards: bool,
+    ) -> Option<model::DestinationKey> {
         let state = self.state.borrow();
         if state.viewport.scale <= 0.0 {
             return None;
@@ -529,12 +523,7 @@ impl Map {
         }
         let current = destinations
             .iter()
-            .position(|destination| inspection.pointed.as_ref() == Some(&destination.landing.key))
-            .or_else(|| {
-                destinations
-                    .iter()
-                    .position(|destination| state.selects(inspection, destination))
-            });
+            .position(|destination| pointed == Some(&destination.landing.key));
         let index = match current {
             Some(index) if backwards => (index + destinations.len() - 1) % destinations.len(),
             Some(index) => (index + 1) % destinations.len(),
@@ -547,12 +536,8 @@ impl Map {
     pub fn reveal(&self, key: &model::DestinationKey) -> Update {
         let point = {
             let state = self.state.borrow();
-            state
-                .model
-                .destinations
-                .iter()
-                .find(|destination| destination.landing.key == *key)
-                .map(|destination| destination.landing.point)
+            let destination = state.model.destination(key);
+            destination.map(|destination| destination.landing.point)
         };
         point.map_or(
             Update {
@@ -563,29 +548,14 @@ impl Map {
         )
     }
 
-    pub fn zoom_inspection(&self, inspection: &Inspection, steps: f64) -> Update {
-        let key = inspection.pointed.clone().or_else(|| {
-            let state = self.state.borrow();
-            state
-                .model
-                .destinations
-                .iter()
-                .find(|destination| state.selects(inspection, destination))
-                .map(|destination| destination.landing.key.clone())
-        });
-        if let Some(key) = &key {
+    pub fn zoom_pointed(&self, pointed: Option<&model::DestinationKey>, steps: f64) -> Update {
+        if let Some(key) = pointed {
             self.reveal(key);
         }
         let anchor = {
             let state = self.state.borrow();
-            key.as_ref()
-                .and_then(|key| {
-                    state
-                        .model
-                        .destinations
-                        .iter()
-                        .find(|destination| destination.landing.key == *key)
-                })
+            pointed
+                .and_then(|key| state.model.destination(key))
                 .map_or(state.viewport.offset, |destination| {
                     state.viewport.screen(destination.landing.point)
                 })
@@ -653,9 +623,9 @@ impl Map {
         width: u32,
         height: u32,
         dpi: u32,
-        inspection: Inspection,
+        pointed: Option<model::DestinationKey>,
     ) -> Result<Frame> {
-        let prepared = self.prepared(inspection);
+        let prepared = self.prepared(pointed);
         let target = self.target.get();
         let Some(target) = target else {
             return Ok(Frame::Idle);
@@ -690,7 +660,7 @@ impl Map {
         result.map(Some)
     }
 
-    fn prepared(&self, inspection: Inspection) -> Prepared {
+    fn prepared(&self, pointed: Option<model::DestinationKey>) -> Prepared {
         let state = self.state.borrow();
         Prepared {
             viewport: state.viewport,
@@ -702,11 +672,11 @@ impl Map {
                 at.saturating_add(sampled.elapsed())
             }),
             highlight: state.highlight,
-            inspection,
+            pointed,
             appearance: state.appearance,
             speeds: state.speeds,
             traffic: Arc::clone(&state.traffic),
-            navigation_bounds: state.navigation_bounds,
+            hint: Arc::clone(&state.hint),
             revision: state.revision,
         }
     }

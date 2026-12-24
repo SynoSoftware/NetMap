@@ -2,8 +2,11 @@
 // This Source Code Form is subject to the Mozilla Public License, v. 2.0.
 // If a copy was not distributed with this file, obtain one at https://mozilla.org/MPL/2.0/.
 
-use super::device::Device;
-use crate::map::{Appearance, Selection, viewport::Viewport};
+use super::{device::Device, routes::Shown};
+use crate::{
+    geography::Point,
+    map::{Appearance, viewport::Viewport},
+};
 use windows::{Win32::Graphics::Direct2D::ID2D1Bitmap1, core::Result};
 use windows_numerics::Vector2;
 
@@ -32,10 +35,12 @@ pub(super) struct Drawn {
 #[derive(PartialEq)]
 pub(super) struct Facts {
     pub appearance: Appearance,
-    pub activity: u64,
-    pub selected: Option<Selection>,
+    pub origin: Option<Point>,
+    /// The activity's arrangement, which gives the two lists below their meaning.
+    pub arrangement: u64,
+    /// How much of the download color each country's land takes.
     pub countries: Vec<f32>,
-    pub routes: Vec<f32>,
+    pub arcs: Vec<Option<Shown>>,
 }
 
 impl Picture {

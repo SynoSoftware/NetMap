@@ -1,11 +1,63 @@
 use super::*;
-use crate::map::Input;
+use crate::map::{Input, SpeedCorner};
+use windows::Win32::{
+    Foundation::POINT,
+    UI::Shell::{NIN_SELECT, NINF_KEY},
+};
+
+const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 
 impl Host {
     pub(super) fn background_enabled(&self) -> bool {
         self.app.preferences().committed.desktop
     }
+
+    pub(super) fn preferences_loaded(&self) -> bool {
+        !matches!(
+            self.app.preferences().phase,
+            crate::app::settings::Phase::Loading
+        )
+    }
+
+    /// Closes the window. The map returns to the desktop when that is on.
+    pub(super) fn close_map(&self) {
+        self.app.hover_map(None);
+        self.end_moving();
+        if self.background_enabled() {
+            self.use_desktop();
+            return;
+        }
+        if self.tray.get().is_none() {
+            // Nothing could open a hidden window again, so this ends NetMap.
+            // SAFETY: Posts only to our own window.
+            unsafe {
+                let _ = PostMessageW(Some(self.window.get()), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            return;
+        }
+        self.save_window_placement();
+        if let Err(error) = self.restore_fullscreen() {
+            self.hosting_error(error.to_string());
+        }
+        // SAFETY: Hides only our own window. Its icon opens it again.
+        unsafe {
+            let _ = ShowWindow(self.window.get(), SW_HIDE);
+        }
+        self.refresh_activity();
+    }
+
+    /// Shows the icon that opens the map and its menu.
+    pub(super) fn show_tray(&self) -> Result<()> {
+        let _ = self
+            .tray
+            .set(tray::Tray::new(self.window.get(), TRAY_MESSAGE)?);
+        Ok(())
+    }
+
     pub(super) fn apply_hosting_preferences(&self) {
+        if !self.preferences_loaded() {
+            return;
+        }
         let preferences = self.app.preferences().committed;
         let choice = (preferences.desktop, preferences.monitor);
         if self.hosting_preferences.borrow().as_ref() == Some(&choice) {
@@ -13,11 +65,11 @@ impl Host {
         }
         let previous = self.hosting_preferences.replace(Some(choice.clone()));
         if choice.0 {
-            if previous.is_none_or(|old| !old.0) || self.on_desktop() {
+            if previous.is_none_or(|old| !old.0) || self.behind_icons() {
                 self.leave_desktop();
                 self.use_desktop();
             }
-        } else if self.on_desktop() || self.background_requested.get() {
+        } else if self.behind_icons() {
             self.open_map();
         }
     }
@@ -26,12 +78,44 @@ impl Host {
         self.desktop_attachment.borrow().is_some()
     }
 
+    /// Whether the map is on the desktop now or on its way there, also while
+    /// the person moves it. The saved choice says only where it goes when the
+    /// window closes.
+    fn behind_icons(&self) -> bool {
+        self.on_desktop() || self.background_requested.get() || self.moving()
+    }
+
     pub(super) fn hosting_command(&self, id: u16) -> bool {
         match id {
             ids::IDM_OPEN_MAP => self.open_map(),
+            ids::IDM_CLOSE_MAP => self.close_map(),
+            ids::IDM_MOVE_MAP => self.move_map(),
+            ids::IDM_MOVE_KEY => self.change_key(),
+            // NetMap has no way to end the capture except to end itself.
+            ids::IDM_CAPTURE if self.app.capturing() => {}
+            ids::IDM_CAPTURE => self.app.start_capture(),
+            ids::IDM_GET_CITY => self.app.download_city(),
+            ids::IDM_CANCEL_CITY => self.app.cancel_city(),
+            ids::IDM_DISPLAY_FIRST..=ids::IDM_DISPLAY_LAST => {
+                let index = usize::from(id - ids::IDM_DISPLAY_FIRST);
+                let Some(display) = self.displays.borrow().get(index).cloned() else {
+                    return true;
+                };
+                let mut desired = self.app.preferences().committed;
+                // An empty name follows the primary display when that changes.
+                desired.monitor = if display.primary {
+                    String::new()
+                } else {
+                    display.device
+                };
+                self.app.save_preferences(desired);
+            }
+            ids::IDM_DESKTOP if !self.behind_icons() && self.background_enabled() => {
+                self.close_map();
+            }
             ids::IDM_DESKTOP => {
                 let mut desired = self.app.preferences().committed;
-                desired.desktop = !desired.desktop;
+                desired.desktop = !self.behind_icons();
                 self.app.save_preferences(desired);
             }
             _ => return false,
@@ -40,32 +124,20 @@ impl Host {
     }
 
     pub(super) fn use_desktop(&self) {
-        if let Err(error) = self.restore_fullscreen() {
+        if self.on_desktop() || self.background_requested.get() {
+            return;
+        }
+        // Without its icon, a map on the desktop could not be opened or ended.
+        if self.tray.get().is_none()
+            && let Err(error) = self.show_tray()
+        {
+            self.open_map();
             self.hosting_error(error.to_string());
             return;
         }
-        self.cancel_split();
-        if self.on_desktop() {
-            return;
-        }
-        let window = self.window.get();
-        if self.tray.get().is_none() {
-            // SAFETY: The stock icon is borrowed for the Host lifetime.
-            let result = unsafe { LoadIconW(None, IDI_APPLICATION) }
-                .and_then(|icon| tray::Tray::new(window, TRAY_MESSAGE, icon));
-            match result {
-                Ok(tray) => {
-                    let _ = self.tray.set(tray);
-                }
-                Err(error) => {
-                    self.hosting_error(error.to_string());
-                    return;
-                }
-            }
-        }
+        self.app.hover_map(None);
         self.save_window_placement();
         self.background_requested.set(true);
-        self.app.hover_map(None);
         self.apply_map_update(self.app.map.input(Input::Cancel));
         self.app.discover_desktop();
     }
@@ -80,25 +152,35 @@ impl Host {
         }
         let result = result.and_then(|(attachment, monitors)| {
             let choice = self.app.preferences().committed.monitor;
-            let monitor = monitors
-                .iter()
-                .find(|monitor| monitor.device == choice)
-                .or_else(|| monitors.iter().find(|monitor| monitor.primary))
-                .or_else(|| monitors.first())
+            let monitor = desktop::chosen(&monitors, &choice)
                 .ok_or_else(|| "No connected display is available".to_string())?;
             self.ensure_map().map_err(|error| error.to_string())?;
             let attached = desktop::attach(self.map_window.get(), &attachment, monitor)
                 .map_err(|error| error.to_string())?;
             self.desktop_monitor.replace(Some(monitor.clone()));
             self.desktop_attachment.replace(Some(attached));
-            self.app.map.set_navigation_bounds(None);
-            self.layout_desktop().map_err(|error| error.to_string())?;
-            // SAFETY: Keep normal placement and controls hidden while the same
-            // map HWND is displayed under Explorer. No focus change is made.
+            self.app.set_background(true);
+            // SAFETY: The timer belongs to our live window.
             unsafe {
+                SetTimer(Some(self.window.get()), SIGHT_TIMER, 1000, None);
+            }
+            // Notifications and this icon's menu use the bottom of the screen.
+            self.app.map.set_corner(SpeedCorner::Top);
+            self.layout_desktop().map_err(|error| error.to_string())?;
+            self.show_saved_view();
+            // SAFETY: Keep normal placement and controls hidden while the same
+            // map HWND is displayed under Explorer. After a move the person
+            // returns to the desktop, and not to the window that was used last.
+            unsafe {
+                if self.moving() && !activity::foreign_foreground() {
+                    let _ = SetForegroundWindow(GetShellWindow());
+                }
                 let _ = ShowWindow(self.window.get(), SW_HIDE);
             }
-            self.notice.take();
+            // A moved map stayed in front until it was on the desktop again.
+            self.restore_fullscreen()
+                .map_err(|error| error.to_string())?;
+            self.refresh_native_appearance();
             self.refresh_activity();
             Ok(())
         });
@@ -134,24 +216,31 @@ impl Host {
             self.hosting_error(error.to_string());
         }
         self.desktop_monitor.take();
+        self.app.set_background(false);
+        self.in_sight.set(1.0);
+        // SAFETY: Ends only our own window's timer.
+        unsafe {
+            let _ = KillTimer(Some(self.window.get()), SIGHT_TIMER);
+        }
     }
 
     pub(super) fn open_map(&self) {
         self.leave_desktop();
-        if let Err(error) = self.ensure_map().and_then(|_| self.layout(true)) {
+        self.end_moving();
+        self.app.map.set_corner(SpeedCorner::Bottom);
+        if let Err(error) = self
+            .restore_fullscreen()
+            .and_then(|_| self.ensure_map())
+            .and_then(|_| self.layout())
+        {
             self.fail(error);
             return;
         }
+        self.show_saved_view();
+        self.refresh_native_appearance();
         // SAFETY: Open map is an explicit user command to activate our window.
         unsafe {
-            let _ = ShowWindow(
-                self.window.get(),
-                if self.restore_maximized.get() {
-                    SW_SHOWMAXIMIZED
-                } else {
-                    SW_SHOWNORMAL
-                },
-            );
+            let _ = ShowWindow(self.window.get(), SW_SHOWNORMAL);
             let _ = SetForegroundWindow(self.window.get());
         }
         self.refresh_activity();
@@ -172,64 +261,136 @@ impl Host {
         }
     }
 
-    pub(super) fn tray_message(&self, lparam: LPARAM) {
-        let event = (lparam.0 & 0xffff) as u32;
-        if event == 0x400 || event == 0x401 || event == WM_LBUTTONDBLCLK {
-            self.open_map();
-        } else if event == WM_CONTEXTMENU {
-            let command = self.tray.get().and_then(|tray| {
-                tray.popup(
-                    tray::Commands {
-                        open: ids::IDM_OPEN_MAP,
-                        desktop: ids::IDM_DESKTOP,
-                        exit: ids::IDM_EXIT,
-                    },
-                    self.background_enabled(),
-                )
-                .ok()
-                .flatten()
-            });
-            if let Some(command) = command {
-                // SAFETY: Queue the selected command after native menu tracking
-                // ends; normal dispatch rechecks the current hosting state.
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(self.window.get()),
-                        WM_COMMAND,
-                        WPARAM(command as usize),
-                        LPARAM(0),
-                    );
-                }
+    /// Version 4 of the icon's messages puts the event in the low word of
+    /// `lparam` and the icon's screen point in `wparam`.
+    pub(super) fn tray_message(&self, wparam: WPARAM, lparam: LPARAM) {
+        match (lparam.0 & 0xffff) as u32 {
+            // A map on the desktop stays there: only Open map takes it away.
+            NIN_SELECT | NIN_KEYSELECT if !self.behind_icons() => self.open_map(),
+            NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU => {
+                self.open_menu(point(wparam.0 as isize), false);
             }
+            _ => {}
         }
     }
 
-    pub(super) fn update_hosting_menu(&self, menu: HMENU) {
-        // SAFETY: Only our existing native command state changes.
-        unsafe {
-            let _ = CheckMenuItem(
-                menu,
-                ids::IDM_DESKTOP as u32,
-                (MF_BYCOMMAND
-                    | if self.background_enabled() {
-                        MF_CHECKED
+    /// Opens NetMap's menu at a screen point: from the opened map, or from the
+    /// notification area.
+    pub(super) fn open_menu(&self, at: POINT, on_map: bool) {
+        self.app.hover_map(None);
+        self.refresh_card();
+        let command = |id, label: &str, checked| menu::Item::Command {
+            id,
+            label: label.into(),
+            shortcut: String::new(),
+            checked,
+        };
+        let mut items = vec![
+            if on_map {
+                menu::Item::Command {
+                    id: ids::IDM_CLOSE_MAP,
+                    label: if self.moving() {
+                        "Back to desktop".into()
                     } else {
-                        MF_UNCHECKED
+                        "Close map".into()
+                    },
+                    shortcut: "Esc".into(),
+                    checked: false,
+                }
+            } else {
+                command(ids::IDM_OPEN_MAP, "Open map", false)
+            },
+            command(ids::IDM_DESKTOP, "Desktop background", self.behind_icons()),
+        ];
+        if self.on_desktop() {
+            items.push(menu::Item::Command {
+                id: ids::IDM_MOVE_MAP,
+                label: "Move map".into(),
+                shortcut: self.app.preferences().committed.move_key.to_string(),
+                checked: false,
+            });
+        }
+        if self.on_desktop() || self.moving() {
+            items.push(command(ids::IDM_MOVE_KEY, "Change move key", false));
+        }
+        let displays = desktop::monitors().unwrap_or_default();
+        if displays.len() > 1 {
+            let choice = self.app.preferences().committed.monitor;
+            let used = desktop::chosen(&displays, &choice).map(|used| used.device.clone());
+            items.push(menu::Item::Submenu {
+                label: "Display",
+                items: (ids::IDM_DISPLAY_FIRST..=ids::IDM_DISPLAY_LAST)
+                    .zip(&displays)
+                    .enumerate()
+                    .map(|(index, (id, display))| {
+                        let checked = used.as_ref() == Some(&display.device);
+                        command(id, &display.label(index + 1), checked)
                     })
-                .0,
-            );
+                    .collect(),
+            });
+        }
+        self.displays.replace(displays);
+        items.push(command(
+            ids::IDM_CAPTURE,
+            "Whole-PC capture",
+            self.app.capturing(),
+        ));
+        // Without this data, the map shows countries in place of cities.
+        if self.app.can_cancel_city() {
+            items.push(command(ids::IDM_CANCEL_CITY, "Cancel city download", false));
+        } else if self.app.can_download_city() && !self.app.city_available() {
+            items.push(command(ids::IDM_GET_CITY, "Get city data", false));
+        }
+        items.extend([menu::Item::Separator, command(ids::IDM_EXIT, "Exit", false)]);
+        if let Err(error) = menu::open(
+            self.window.get(),
+            Rc::clone(&self.accessibility),
+            self.surface(),
+            items,
+            at,
+        ) {
+            self.hosting_error(error.to_string());
         }
     }
 
-    fn hosting_error(&self, message: String) {
+    /// The surface of the menu and the hover card. Both blur what lies behind
+    /// them, also while the map itself is on the desktop.
+    pub(super) fn surface(&self) -> acrylic::Surface {
+        let mut appearance = self.app.map.appearance();
+        appearance.translucent = self.app.transparency();
+        acrylic::Surface::new(appearance)
+    }
+
+    /// Starts the whole-PC capture, for which Windows shows its administrator
+    /// prompt. A capture that already runs needs no prompt, and a refusal is
+    /// final until the person chooses the command in the menu.
+    pub(super) fn ask_for_speeds(&self) {
+        // The elevated collector also reports gaps as restricted coverage.
+        if self.may_ask.get() && self.app.restricted() && !self.app.capturing() {
+            self.may_ask.set(false);
+            self.app.start_capture();
+        }
+    }
+
+    /// Tells the person once about each command that failed.
+    pub(super) fn report_problem(&self) {
+        let problem = self.app.problem();
+        if *self.reported.borrow() == problem {
+            return;
+        }
+        if let (Some(problem), Some(tray)) = (&problem, self.tray.get()) {
+            let _ = tray.error(problem);
+        }
+        self.reported.replace(problem);
+    }
+
+    pub(super) fn hosting_error(&self, message: String) {
         if let Some(tray) = self.tray.get() {
             let _ = tray.error(&message);
         }
-        self.notice.replace(Some(message));
-        self.refresh_status();
     }
 
-    fn ensure_map(&self) -> Result<()> {
+    pub(super) fn ensure_map(&self) -> Result<()> {
         if !self.map_window.get().is_invalid() {
             return Ok(());
         }
@@ -253,14 +414,16 @@ impl Host {
             )?;
             self.map_window.set(map);
             self.accessibility.attach(map)?;
-            let tooltip = self.tooltip.replace(HWND::default());
-            if !tooltip.is_invalid() {
-                let _ = DestroyWindow(tooltip);
-            }
-            self.create_tooltip(instance, self.window.get(), map)?;
             self.app.map.attach(map)?;
-            self.update_font()?;
         }
         Ok(())
+    }
+}
+
+/// The screen point that a mouse or menu message packs into one value.
+pub(super) fn point(packed: isize) -> POINT {
+    POINT {
+        x: i32::from(packed as i16),
+        y: i32::from((packed >> 16) as i16),
     }
 }

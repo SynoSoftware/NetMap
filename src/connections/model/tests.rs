@@ -1109,3 +1109,32 @@ fn contradictory_closes_do_not_overwrite_an_explicit_end() {
     assert!(snapshot.observations[0].rates.is_none());
     assert_eq!(snapshot.ambiguous_events, 1);
 }
+
+#[test]
+fn joined_samples_keep_all_bytes_and_show_their_average_rate() {
+    let mut model = Model::new(time(0));
+    open(&mut model, 1);
+    publish(&mut model, 2);
+    transfer(&mut model, Protocol::Tcp, 3, 100, 20);
+    let first = publish(&mut model, 4);
+    transfer(&mut model, Protocol::Tcp, 5, 300, 0);
+    let mut joined = publish(&mut model, 6);
+    joined.extend_back(&first);
+    assert_eq!(joined.interval.begin, time(2));
+    assert_eq!(
+        joined.bytes,
+        Bytes {
+            received: 400,
+            sent: 20
+        }
+    );
+    assert_eq!(joined.observations[0].bytes, joined.bytes);
+    assert_eq!(joined.observations[0].rates, joined.bytes.rates(time(4)));
+    assert_eq!(joined.counts.transferring, 1);
+
+    publish(&mut model, 8);
+    let mut apart = publish(&mut model, 10);
+    apart.extend_back(&first);
+    assert_eq!(apart.interval.begin, time(8));
+    assert_eq!(apart.bytes, Bytes::default());
+}

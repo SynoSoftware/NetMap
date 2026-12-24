@@ -9,10 +9,9 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::{
-                    D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    D2D1_COLOR_F, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
-                    D2D1_FIGURE_END_OPEN, D2D1_FILL_MODE_ALTERNATE, D2D1_GRADIENT_STOP,
-                    D2D1_PIXEL_FORMAT,
+                    D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+                    D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
+                    D2D1_FILL_MODE_ALTERNATE, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
                 },
                 D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_TARGET,
                 D2D1_BITMAP_PROPERTIES1, D2D1_BUFFER_PRECISION_8BPC_UNORM,
@@ -20,10 +19,11 @@ use windows::{
                 D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_EXTEND_MODE_CLAMP,
                 D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR,
                 D2D1_LINE_JOIN_ROUND, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
-                D2D1_STROKE_STYLE_PROPERTIES1, D2D1CreateFactory, ID2D1Bitmap1,
-                ID2D1DeviceContext3, ID2D1Factory1, ID2D1GeometryRealization,
-                ID2D1GradientStopCollection1, ID2D1Image, ID2D1PathGeometry1,
-                ID2D1RadialGradientBrush, ID2D1SolidColorBrush, ID2D1StrokeStyle1,
+                D2D1_STROKE_STYLE_PROPERTIES1, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                D2D1CreateFactory, ID2D1Bitmap1, ID2D1DeviceContext3, ID2D1Factory1,
+                ID2D1GeometryRealization, ID2D1GradientStopCollection1, ID2D1Image,
+                ID2D1PathGeometry1, ID2D1RadialGradientBrush, ID2D1SolidColorBrush,
+                ID2D1StrokeStyle1,
             },
             Direct3D::{
                 D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -33,12 +33,16 @@ use windows::{
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
                 ID3D11Device, ID3D11DeviceContext,
             },
+            DirectComposition::{
+                DCompositionCreateDevice, IDCompositionDevice, IDCompositionTarget,
+            },
             Dxgi::{
-                Common::{DXGI_ALPHA_MODE_IGNORE, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
-                DXGI_MWA_NO_ALT_ENTER, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
-                DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIDevice3, IDXGIFactory2,
-                IDXGIOutput, IDXGISurface, IDXGISwapChain1,
+                Common::{
+                    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC,
+                },
+                DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG,
+                DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
+                IDXGIDevice3, IDXGIFactory2, IDXGIOutput, IDXGISurface, IDXGISwapChain1,
             },
         },
     },
@@ -50,12 +54,12 @@ pub struct Device {
     pub contrast: bool,
     pub context: ID2D1DeviceContext3,
     pub factory: ID2D1Factory1,
-    pub mode: &'static str,
     pub land: ID2D1SolidColorBrush,
     pub edge: ID2D1SolidColorBrush,
     rounded: ID2D1StrokeStyle1,
     d3d: ID3D11Device,
     swap_factory: IDXGIFactory2,
+    composition: IDCompositionDevice,
     immediate: ID3D11DeviceContext,
     targets: HashMap<isize, Target>,
     target: isize,
@@ -69,6 +73,8 @@ pub struct Device {
 struct Target {
     bitmap: Option<ID2D1Bitmap1>,
     swap_chain: IDXGISwapChain1,
+    /// Shows the swap chain in its window for as long as it lives.
+    _shown: IDCompositionTarget,
     size: (u32, u32, u32),
 }
 
@@ -79,7 +85,6 @@ impl Device {
         unsafe {
             let mut device = None;
             let mut immediate = None;
-            let mut mode = "Hardware D3D11";
             let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
             if D3D11CreateDevice(
                 None,
@@ -94,7 +99,6 @@ impl Device {
             )
             .is_err()
             {
-                mode = "Software D3D11 (WARP)";
                 D3D11CreateDevice(
                     None,
                     D3D_DRIVER_TYPE_WARP,
@@ -115,7 +119,11 @@ impl Device {
                 .CreateDevice(&dxgi)?
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?
                 .cast()?;
+            // The window's pixels can be transparent, and only grayscale text
+            // has an edge that fits every color behind it.
+            context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let swap_factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+            let composition = DCompositionCreateDevice(&dxgi)?;
             let palette = crate::map::Palette::default();
             let land = context.CreateSolidColorBrush(&palette.land, None)?;
             let edge = context.CreateSolidColorBrush(&palette.edge, None)?;
@@ -130,12 +138,12 @@ impl Device {
                 contrast: false,
                 context,
                 factory,
-                mode,
                 land,
                 edge,
                 rounded,
                 d3d: device,
                 swap_factory,
+                composition,
                 immediate: immediate.unwrap(),
                 targets: HashMap::new(),
                 target: 0,
@@ -153,13 +161,11 @@ impl Device {
         if self.targets.contains_key(&key) {
             return Ok(());
         }
+        // Only a swap chain that DirectComposition shows can be transparent.
         // SAFETY: All targets use this UI thread's device and live native windows.
-        let swap_chain = unsafe {
-            self.swap_factory
-                .MakeWindowAssociation(window, DXGI_MWA_NO_ALT_ENTER)?;
-            self.swap_factory.CreateSwapChainForHwnd(
+        let (swap_chain, shown) = unsafe {
+            let swap_chain = self.swap_factory.CreateSwapChainForComposition(
                 &self.d3d,
-                window,
                 &DXGI_SWAP_CHAIN_DESC1 {
                     Width: 1,
                     Height: 1,
@@ -171,18 +177,24 @@ impl Device {
                     BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                     BufferCount: 2,
                     Scaling: DXGI_SCALING_STRETCH,
-                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
-                    AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                     ..Default::default()
                 },
-                None,
                 None::<&IDXGIOutput>,
-            )?
+            )?;
+            let visual = self.composition.CreateVisual()?;
+            visual.SetContent(&swap_chain)?;
+            let shown = self.composition.CreateTargetForHwnd(window, false)?;
+            shown.SetRoot(&visual)?;
+            self.composition.Commit()?;
+            (swap_chain, shown)
         };
         self.targets.insert(
             key,
             Target {
                 swap_chain,
+                _shown: shown,
                 bitmap: None,
                 size: (1, 1, 0),
             },
@@ -200,8 +212,10 @@ impl Device {
         let count = self.targets.len();
         self.targets.retain(|&key, _| keep(HWND(key as _)));
         if self.targets.len() != count {
-            // SAFETY: Flush submits destruction without waiting for GPU completion.
+            // SAFETY: Commit retires the released windows' visuals, and Flush
+            // submits destruction. Neither waits for the GPU.
             unsafe {
+                let _ = self.composition.Commit();
                 self.immediate.ClearState();
                 self.immediate.Flush();
             }
@@ -233,7 +247,7 @@ impl Device {
                     Some(&D2D1_BITMAP_PROPERTIES1 {
                         pixelFormat: D2D1_PIXEL_FORMAT {
                             format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                         },
                         dpiX: dpi as f32,
                         dpiY: dpi as f32,

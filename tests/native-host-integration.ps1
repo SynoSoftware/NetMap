@@ -8,14 +8,12 @@ param(
     [ValidateRange(20, 180)][int] $TimeoutSeconds = 60,
     [ValidateNotNullOrEmpty()]
     [ValidateSet(
-        'host::native_exploration::native_accepted_observations_preserve_group_and_row_identity',
         'host::native_foreground::native_host_pauses_presentations_for_actual_saver',
         'map::renderer::tests::native_active_and_idle_marks_draw_and_static_modes_stop_animation',
         'host::native_lifetime::native_worker_replies_survive_target_gap_and_replacement',
         'host::native_lifetime::native_local_locations_and_origin_survive_target_gap_and_replacement'
     )]
     [string[]] $Tests = @(
-        'host::native_exploration::native_accepted_observations_preserve_group_and_row_identity',
         'host::native_foreground::native_host_pauses_presentations_for_actual_saver',
         'map::renderer::tests::native_active_and_idle_marks_draw_and_static_modes_stop_animation',
         'host::native_lifetime::native_worker_replies_survive_target_gap_and_replacement'
@@ -79,7 +77,7 @@ $results = [ordered]@{
     Application = $Application
     ApplicationSHA256 = (Get-FileHash -LiteralPath $Application -Algorithm SHA256).Hash
     IsAdministrator = $isAdministrator
-    Scope = 'Selected ordinary-token owned native fixtures; controlled facts/replies, actual /s foreground, Present attempts, Settings modal delivery, target replacement and native renderer checks; optional real local MMDB/origin/Scene completion. Each recorded test defines its actual coverage. No public discovery, HTTPS city download/install, UAC, screen saver selection, physical input, sleep/sign-in or full resource acceptance.'
+    Scope = 'Selected ordinary-token owned native fixtures; controlled facts/replies, actual /s foreground, Present attempts, target replacement and native renderer checks; optional real local MMDB/origin/Scene completion. Each recorded test defines its actual coverage. No public discovery, HTTPS city download/install, UAC, screen saver selection, physical input, sleep/sign-in or full resource acceptance.'
     Checks = @()
     Passed = $false
 }
@@ -122,7 +120,7 @@ try {
             $cases = @(Get-Content -LiteralPath $stdout | ForEach-Object {
                 if ($_ -match 'NETMAP_FOREGROUND_CASE (\{.+\})') { $Matches[1] | ConvertFrom-Json }
             })
-            if ($cases.Count -ne 2) { throw 'Foreground check did not record both normal and Settings-modal cases.' }
+            if ($cases.Count -ne 1) { throw 'Foreground check did not record its case.' }
             $check.Cases = $cases
         }
         if ($tests[$index] -eq 'host::native_lifetime::native_worker_replies_survive_target_gap_and_replacement') {
@@ -145,7 +143,7 @@ try {
                 $case.origin_requests -ne 2 -or $case.stale_origin_replies -ne 2 -or
                 $case.accepted_scenes -lt 1 -or $case.scene -le 0 -or
                 $case.endpoint -eq 0 -or $case.old_map -eq 0 -or $case.replacement_map -eq 0 -or
-                $case.rows -ne 5 -or $case.present_attempts -lt 1 -or $case.age_ms -lt 300000) {
+                $case.present_attempts -lt 1 -or $case.age_ms -lt 300000) {
                 throw 'Local-location result record did not establish its required version/origin/Scene/native presentation contract.'
             }
             $check.Cases = $cases

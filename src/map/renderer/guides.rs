@@ -183,12 +183,9 @@ fn sphere(point: Point) -> Vector3 {
 
 /// The way of one arc in map coordinates.
 pub(super) struct Guide {
-    pub circle: GreatCircle,
     pub path: ID2D1PathGeometry1,
     pub lines: Vec<Vec<Vector2>>,
     pub reach: Extent,
-    /// Its length in map degrees.
-    pub degrees: f32,
     /// The scale its lines are exact at, in DIPs a degree.
     pub scale: f32,
     pub start: Vector2,
@@ -206,12 +203,6 @@ impl Guide {
         Ok(Self {
             path: device.path(lines.iter().map(Vec::as_slice), false)?,
             reach: circle.bounds(sampled),
-            degrees: lines
-                .iter()
-                .flat_map(|line| line.windows(2))
-                .map(|ends| (ends[1] - ends[0]).length_squared().sqrt())
-                .sum(),
-            circle,
             lines,
             scale,
             start: project(origin, meridian),

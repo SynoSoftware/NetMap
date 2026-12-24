@@ -65,8 +65,8 @@ one pending UI preparation, rather than reproducing a binding framework in Rust.
 | `CanvasCachedGeometry` | `ID2D1GeometryRealization` filled/stroked realizations through `ID2D1DeviceContext1` or later, with the same scale-aware tolerance and lifetime. |
 | `CanvasCommandList`, Crop and GaussianBlur | Direct2D command lists and native effects, preserving the shared glow cache and its invalidation inputs. |
 | Arc compositing layer | Native Direct2D layer with group opacity and radial opacity brush, so the source's 80% cap and origin mask apply after the arcs are combined. |
-| Marker sprite batch | `ID2D1SpriteBatch` through `ID2D1DeviceContext3` or later; reuse dot bitmaps and restore drawing state after the batch. |
-| `DispatcherQueueTimer` / `Invalidate` | UI-thread invalidation and one shared timer while interpolation, the specified establishment fade/traffic pulse or pending rebuild work needs frames. Coalesce invalidations; retain direct redraw on navigation. |
+| Marker sprite batch | `ID2D1SpriteBatch` through `ID2D1DeviceContext3` or later; reuse light bitmaps and restore drawing state after the batch. |
+| `DispatcherQueueTimer` / `Invalidate` | UI-thread invalidation and one shared timer while the specified establishment fade or pending rebuild work needs frames. Coalesce invalidations; retain direct redraw on navigation. |
 | XAML text, theme brushes, Fit button and flyout | DirectWrite map text, the source palette roles, a focusable native Fit command and native popup/menu commands. Port the visual placement and semantics without requiring WinUI. |
 | XAML pointer/focus/automation | Native pointer capture, focus, tooltip and UI Automation exposure of the map, its help/selection, and actionable controls. Drawing similar pixels alone does not retain keyboard/accessibility behavior. |
 
@@ -91,7 +91,9 @@ These parts of TinyTorrent2 are left out on purpose:
 
 - Its render worker and Win2D game loop. NetMap draws on the UI thread, and the
   kept picture makes a moving frame cheap.
-- Its endless dot stream. NetMap launches dots only for bytes it measured.
+- Its moving dots and its gradual change of strengths. NetMap is a desktop
+  background, so a route's color shows the direction and the map changes once with
+  each sample.
 - Its connected and known peers. NetMap shows new idle connections through the
   establishment highlight.
 - Its incremental model updates. NetMap's worker arranges each snapshot whole.
@@ -115,18 +117,18 @@ lifetime and invalidation behavior.
 | Kept picture | Draw the land and the arcs into two bitmaps that reach an eighth of the window beyond each edge. Reuse them while their content is unchanged; a pan moves them. |
 | Shared rebuild allowance | Preserve the 6 ms per-frame preparation allowance for detail changes, realizations and route brushes. This is an allowance checked between operations, not a hard whole-frame deadline. A map's first land is exempt, so no country appears late. |
 | Rest | Trace new outline and arc detail, record a moved glow and merge places only after the view has rested for 250 ms. |
-| Progressive rebuild priority | Prioritize land, then routes. Draw valid older resources while replacements wait. Replace stale strokes on frames that keep the picture, then draw it again once. |
+| Progressive rebuild priority | Prioritize land, then selected routes, then the others. Draw valid older resources while replacements wait. Replace stale strokes on frames that keep the picture, then draw it again once. |
 | Scale-aware strokes | Widen after both axis scales, retain the scale with the realization and compensate its drawing transform. Preserve 5% route and 10% border scale tolerances. |
 | Border ink stability | Preserve the half-DIP/one-physical-pixel minimum and inverse-opacity compensation while a cached stroke has an older scale. |
 | Bounded fill cache | Preserve the three-view clipping window and half-view movement threshold, longitude-turn reuse, Sutherland-Hodgman cropping and alternate fill for holes. |
 | Fill correctness during fast pan | Retain whole geometry where the country fits or spans two turns. Replace a clipped fill that no longer covers the visible country even when the allowance has expired. |
 | Per-route paint | Reuse core/halo radial gradients and geometry realizations. Adjust brush transforms and opacity; rebuild only for the source's actual colour, scale or width changes. |
 | Width quantization | Preserve quarter-DIP core-width and half-DIP halo-width steps to avoid rebuilding every interpolated width. |
-| Cached shared glow | Retain the command list and cropped blur output while view, size, palette, arrangement and its activity inputs are unchanged. Invalidate after deferred geometry replacement. A moving view carries the glow along. |
-| Stepped activity | Move strengths and establishment fades in shared steps, so the picture is drawn once a step instead of every frame. |
+| Cached shared glow | Retain the command list and cropped blur output while view, size, palette, arrangement and its activity inputs are unchanged. Invalidate after deferred geometry replacement. A moving view carries the glow of the same arcs along, also when arcs enter the view or change strength, and its halo strokes wait for the rest. |
+| Stepped activity | Change strengths and establishment fades together with each sample, so the picture is drawn once. A change of strength too small to see keeps the picture. A step that changes only hidden arcs or idle countries keeps the picture. |
 | Departed arcs | Keep the guide and brush of the last 200 arcs that left the map, for their return. |
-| Batched markers | Reuse white light and dot bitmaps and tint them in a sprite batch. Do not issue a new bitmap allocation for each destination. |
-| Event-driven frames | Redraw on accepted changes, navigation, inspection, appearance, pending rebuilds, active interpolation, establishment fades or measured traffic pulses. Ask for every frame only while a dot moves in view; stop when those visible effects settle. Static holds use the next deadline wake, not a permanent animation loop or a timer per connection. |
+| Batched markers | Reuse white light bitmaps and tint them in a sprite batch. Do not issue a new bitmap allocation for each destination. |
+| Event-driven frames | Redraw on accepted changes, navigation, inspection, appearance, pending rebuilds or establishment fades. Stop when those visible effects settle. Static holds use the next deadline wake, not a permanent animation loop or a timer per connection. |
 | Explicit resource lifetime | Release device resources on device loss/shutdown; release unused native resources when presentation stops. Keep plain map state independent of COM/GPU lifetime. |
 
 ## Technical references

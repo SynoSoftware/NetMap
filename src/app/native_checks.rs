@@ -65,12 +65,6 @@ pub(crate) fn scene_current(app: &Application) -> bool {
     app.presented_scene.get() == Some(app.scene_generation.get())
 }
 
-/// Exercise query preparation on the real scene worker without opening datasets.
-pub(crate) fn enable_scene_preparation(app: &Application) {
-    app.locations
-        .replace(Some(crate::geolocation::Geolocation::default().report()));
-}
-
 pub(crate) fn location_report(app: &Application) -> Option<crate::geolocation::Report> {
     app.locations.borrow().clone()
 }
@@ -237,7 +231,6 @@ pub(crate) fn facts(
     observations: Vec<Observation>,
     at: u64,
     source: u64,
-    previous: Option<&exploration::Rows>,
 ) -> Arc<Snapshot> {
     let processes: Arc<HashMap<_, _>> = Arc::new(
         observations
@@ -288,13 +281,8 @@ pub(crate) fn facts(
         rates: None,
         ambiguous_events: 0,
     });
-    let rows = Arc::new(exploration::Rows::prepare_pending(
-        &snapshot, &processes, previous,
-    ));
     app.accept_reply(
         work::Reply::Connections(Ok(work::ConnectionUpdate {
-            excluded: Arc::default(),
-            usage: work::resources::Usage::default(),
             publication: Publication {
                 snapshot: Arc::clone(&snapshot),
                 sampled: Instant::now(),
@@ -303,7 +291,6 @@ pub(crate) fn facts(
                 ),
                 processes,
             },
-            rows,
             source: work::Source::Local(source),
         })),
         Instant::now(),
@@ -383,39 +370,15 @@ pub(crate) fn prepared_located_scene(
         viewport.meridian,
         viewport.scale,
     );
-    let (processes, sampled) = {
-        let publication = app.connections.borrow();
-        let publication = publication.as_ref().unwrap();
-        (Arc::clone(&publication.processes), publication.sampled)
-    };
-    model.traffic = Some(crate::map::model::TrafficSample {
-        source: app.connection_generation.get(),
-        window: snapshot.interval,
-        sampled,
-    });
+    let sampled = app.connections.borrow().as_ref().unwrap().sampled;
+    model.sampled = snapshot.interval.end;
     let model = Arc::new(model);
-    let locations = snapshot
-        .observations
-        .iter()
-        .filter_map(|observation| {
-            locations
-                .get(&observation.id)
-                .map(|location| (observation.tuple.remote.address(), Some(location.clone())))
-        })
-        .collect();
-    let rows = Arc::new(exploration::Rows::prepare(
-        snapshot,
-        Some(&model),
-        &processes,
-        Some(&locations),
-    ));
     let id = app.scene_generation.get() + 1;
     app.scene_generation.set(id);
     let reply = work::Reply::Scene {
         traffic: Arc::from(""),
         id,
         model: Arc::clone(&model),
-        rows,
         at: snapshot.interval.end,
         sampled,
     };

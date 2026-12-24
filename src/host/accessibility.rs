@@ -86,6 +86,22 @@ impl Accessibility {
         Ok(())
     }
 
+    /// Tells screen readers that a window of ours is one row of a menu.
+    pub fn menu_item(&self, row: HWND) -> Result<()> {
+        // SAFETY: The caller supplies its live window, and `detach` clears the
+        // annotations before that window is destroyed.
+        unsafe {
+            for (property, value) in [
+                (PROPID_ACC_ROLE, VARIANT::from(ROLE_SYSTEM_MENUITEM as i32)),
+                (IsKeyboardFocusable_Property_GUID, VARIANT::from(true)),
+            ] {
+                self.properties
+                    .SetHwndProp(row, OBJID_CLIENT.0 as u32, 0, property, &value)?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn describe(&self, window: HWND, help: &HSTRING) -> Result<()> {
         // SAFETY: Annotation copies owned text. No model borrow spans these
         // calls or the notification, which can cause accessibility queries.

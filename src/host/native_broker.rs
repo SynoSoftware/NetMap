@@ -15,12 +15,8 @@ use windows::{
     Win32::{
         Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
         System::Threading::{OpenEventW, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject},
-        UI::Controls::{
-            LVIF_STATE, LVIF_TEXT, LVIS_FOCUSED, LVIS_SELECTED, LVITEMW, LVM_GETITEMW,
-            LVM_SETITEMSTATE,
-        },
     },
-    core::{GUID, PWSTR},
+    core::GUID,
 };
 
 const TIMER: usize = 0x4e42;
@@ -55,7 +51,7 @@ pub(super) fn requested() -> bool {
 
 #[test]
 #[ignore = "Requires the reviewed ordinary-token broker wrapper and its owned elevated production collectors"]
-fn native_elevated_broker_sources_and_viewer_rows() -> Result<()> {
+fn native_elevated_broker_sources_reach_the_viewer() -> Result<()> {
     struct Scope;
     impl Drop for Scope {
         fn drop(&mut self) {
@@ -120,13 +116,6 @@ fn journey(host: &Host) -> Result<()> {
         let _ = ShowWindow(host.window.get(), SW_SHOWNA);
         let _ = ShowWindow(host.window.get(), SW_SHOWNA);
     }
-    let mut query = host.app.exploration_query();
-    query.grouping = crate::app::exploration::Grouping::Connections;
-    host.app.set_exploration_query(query);
-    require(
-        host.exploration_command(ids::IDM_TABLE_ONLY, 0),
-        "Table command unavailable",
-    )?;
     host.app
         .native_broker_resume()
         .map_err(|e| failure(&e.to_string()))?;
@@ -156,94 +145,33 @@ fn journey(host: &Host) -> Result<()> {
                     && row.life == Life::Tcp(TcpState::Established)
                     && row.bytes.received > 0
                     && row.bytes.sent > 0
+                    && row.total_bytes.received >= row.bytes.received
+                    && row.total_bytes.sent >= row.bytes.sent
                     && row
                         .rates
                         .is_some_and(|rates| rates.received > 0.0 && rates.sent > 0.0)
             }) else {
                 return Ok(false);
             };
-            host.refresh_exploration();
-            let table = table(host)?;
-            let index = table
-                .position(row.id)
-                .ok_or_else(|| failure("Accepted observation missing from sorted table"))?;
-            let cells = (0..14)
-                .map(|column| text(table.window(), index, column))
-                .collect::<Result<Vec<_>>>()?;
             require(
-                cells[1] == std::process::id().to_string() && cells[2] == "TCP",
-                "Native PID/protocol mismatch",
-            )?;
-            require(
-                cells[3] == format!("{}:{}", local.address(), local.port())
-                    && cells[4] == format!("{}:{}", remote.address(), remote.port()),
-                "Native endpoints mismatch",
-            )?;
-            require(
-                cells[6].contains("loopback"),
-                "Native loopback reason unavailable",
-            )?;
-            let rates = row.rates.unwrap();
-            require(
-                cells[8] == crate::units::rate(rates.received)
-                    && cells[9] == crate::units::rate(rates.sent),
-                "Native measured rates differ from accepted broker facts",
-            )?;
-            let name = publication
-                .processes
-                .get(&row.tuple.process.unwrap())
-                .and_then(|process| process.name.as_deref())
-                .ok_or_else(|| failure("Broker process instance name unavailable"))?;
-            require(
-                cells[0] == name && !cells[0].is_empty(),
-                "Native process name differs from accepted process instance",
-            )?;
-            require(
-                cells[5] == "Open",
-                "Native state differs from accepted established TCP connection",
-            )?;
-            require(
-                cells[10] == crate::units::bytes(row.total_bytes.received)
-                    && cells[11] == crate::units::bytes(row.total_bytes.sent)
-                    && cells[12] == crate::units::bytes(row.process_bytes.received)
-                    && cells[13] == crate::units::bytes(row.process_bytes.sent),
-                "Native cumulative totals differ from accepted broker facts",
-            )?;
-            let item = LVITEMW {
-                mask: LVIF_STATE,
-                state: windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(
-                    LVIS_SELECTED.0 | LVIS_FOCUSED.0,
-                ),
-                stateMask: windows::Win32::UI::Controls::LIST_VIEW_ITEM_STATE_FLAGS(
-                    LVIS_SELECTED.0 | LVIS_FOCUSED.0,
-                ),
-                ..Default::default()
-            };
-            // SAFETY: Same-process synchronous ListView notification; item lives
-            // through the call and actual Host WM_NOTIFY owns selected identity.
-            unsafe {
-                SendMessageW(
-                    table.window(),
-                    LVM_SETITEMSTATE,
-                    Some(WPARAM(index)),
-                    Some(LPARAM(&item as *const _ as isize)),
-                );
-            }
-            require(
-                table.selected() == Some(row.id),
-                "Native selection did not retain exact accepted ID",
+                publication
+                    .processes
+                    .get(&row.tuple.process.unwrap())
+                    .and_then(|process| process.name.as_deref())
+                    .is_some_and(|name| !name.is_empty()),
+                "Broker process instance name unavailable",
             )?;
             println!(
-                "NETMAP_BROKER_CASE {{\"phase\":\"measured\",\"epoch\":\"{epoch:?}\",\"id\":{},\"pid\":{},\"rx\":{},\"tx\":{},\"rates\":true,\"native_cells\":14}}",
+                "NETMAP_BROKER_CASE {{\"phase\":\"measured\",\"epoch\":\"{epoch:?}\",\"id\":{},\"pid\":{},\"rx\":{},\"tx\":{},\"rates\":true}}",
                 row.id.0,
                 std::process::id(),
                 row.bytes.received,
                 row.bytes.sent
             );
-            first = Some((epoch, row.id));
+            first = Some(epoch);
             Ok(true)
         },
-        "Measured broker loopback facts did not reach the ordinary native table",
+        "Measured broker loopback facts did not reach the ordinary viewer",
     )?;
     wait(
         host,
@@ -251,20 +179,13 @@ fn journey(host: &Host) -> Result<()> {
         || Ok(pause.ready()),
         "Wrapper did not request subscription retirement",
     )?;
-    let (epoch1, selected) = first.unwrap();
+    let epoch1 = first.unwrap();
     host.app.native_broker_pause();
-    require(
-        table(host)?.selected() == Some(selected),
-        "Pausing subscription changed retained exact selection",
-    )?;
     let traffic_result = traffic
         .try_recv()
         .map_err(|_| failure("Registered loopback worker did not finish during Work retirement"))?;
     traffic_result.map_err(|e| failure(&e))?;
-    println!(
-        "NETMAP_BROKER_CASE {{\"phase\":\"paused\",\"epoch\":\"{epoch1:?}\",\"selected\":{}}}",
-        selected.0
-    );
+    println!("NETMAP_BROKER_CASE {{\"phase\":\"paused\",\"epoch\":\"{epoch1:?}\"}}");
     wait(
         host,
         45,
@@ -285,14 +206,7 @@ fn journey(host: &Host) -> Result<()> {
             if epoch == epoch1 {
                 return Ok(false);
             }
-            host.refresh_exploration();
-            require(
-                table(host)?.selected().is_none(),
-                "A new authenticated source retained an old observation selection",
-            )?;
             // A new collector can publish before lifecycle rundown completes.
-            // Keep checking the cleared selection, but require complete coverage
-            // within the existing bound rather than on its first publication.
             if publication.snapshot.coverage != Coverage::Complete {
                 return Ok(false);
             }
@@ -311,9 +225,7 @@ fn journey(host: &Host) -> Result<()> {
                     "NETMAP_BROKER_SEQUENCE {{\"epoch\":\"{epoch:?}\",\"first\":{first},\"last\":{last},\"count\":{count}}}"
                 );
             }
-            println!(
-                "NETMAP_BROKER_CASE {{\"phase\":\"reconnected\",\"epoch\":\"{epoch:?}\",\"selection_cleared\":true}}"
-            );
+            println!("NETMAP_BROKER_CASE {{\"phase\":\"reconnected\",\"epoch\":\"{epoch:?}\"}}");
             Ok(true)
         },
         "Same Application did not accept complete replacement broker coverage",
@@ -380,41 +292,6 @@ fn traffic(host: &Host) -> Result<Traffic> {
         remote,
         finished: result,
     })
-}
-
-fn table(host: &Host) -> Result<&crate::app::exploration::Exploration> {
-    host.exploration
-        .get()
-        .ok_or_else(|| failure("Native broker table missing"))
-}
-
-fn text(window: HWND, row: usize, column: usize) -> Result<String> {
-    let mut buffer = [0u16; 512];
-    let mut item = LVITEMW {
-        mask: LVIF_TEXT,
-        iItem: row as i32,
-        iSubItem: column as i32,
-        pszText: PWSTR(buffer.as_mut_ptr()),
-        cchTextMax: buffer.len() as i32,
-        ..Default::default()
-    };
-    // SAFETY: Same-process live item/text storage through the actual native
-    // owner-data GETDISPINFO callback, without cross-process pointer payloads.
-    let found = unsafe {
-        SendMessageW(
-            window,
-            LVM_GETITEMW,
-            None,
-            Some(LPARAM(&mut item as *mut _ as isize)),
-        )
-    }
-    .0;
-    require(found != 0, "Native broker row unavailable")?;
-    let length = buffer
-        .iter()
-        .position(|&unit| unit == 0)
-        .ok_or_else(|| failure("Native broker cell truncated"))?;
-    Ok(String::from_utf16_lossy(&buffer[..length]))
 }
 
 fn wait(

@@ -3,6 +3,7 @@ use std::{
     io,
     marker::PhantomData,
     net::IpAddr,
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -14,10 +15,10 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{HANDLE, HWND, LPARAM, LRESULT, WAIT_OBJECT_0, WPARAM},
         System::{
             LibraryLoader::GetModuleHandleW,
-            Threading::{GetCurrentProcess, TerminateProcess},
+            Threading::{GetCurrentProcess, TerminateProcess, WaitForSingleObject},
         },
         UI::WindowsAndMessaging::*,
     },
@@ -43,8 +44,6 @@ mod appearance;
 pub(crate) use appearance::Palettes;
 mod broker;
 mod connections;
-mod filter;
-mod hosting;
 pub(crate) use connections::Source;
 pub(crate) mod http;
 #[cfg(test)]
@@ -54,12 +53,8 @@ pub(crate) mod native_dataset;
 #[cfg(test)]
 pub(crate) mod native_desktop;
 #[cfg(test)]
-pub(crate) mod native_preferences;
-#[cfg(test)]
 pub(crate) mod native_shutdown;
 mod network;
-pub(crate) mod process;
-pub(crate) mod resources;
 mod retirement;
 pub(crate) mod scene;
 #[cfg(test)]
@@ -70,13 +65,7 @@ const REPLY_MESSAGE: u32 = WM_APP + 1;
 pub(super) const ORIGIN_TIMER: usize = 1;
 #[derive(Debug)]
 pub enum Reply {
-    HostingInfo {
-        monitors: Vec<(String, bool)>,
-        saver: String,
-    },
-    SaverAction(std::result::Result<(), String>),
     CaptureCommand(std::result::Result<(), String>),
-    ProcessAction(std::result::Result<String, String>),
     Desktop {
         id: u64,
         result: std::result::Result<
@@ -92,7 +81,6 @@ pub enum Reply {
     Scene {
         id: u64,
         model: Arc<crate::map::model::Model>,
-        rows: Arc<super::exploration::Rows>,
         traffic: Arc<str>,
         at: Duration,
         sampled: Instant,
@@ -137,10 +125,8 @@ pub struct Work {
     origin: Option<OriginWork>,
     network_changed: Arc<AtomicBool>,
     connections: Option<mpsc::SyncSender<ConnectionCommand>>,
+    background: Arc<AtomicBool>,
     pending_highlight: Option<Highlight>,
-    excluded: Arc<[String]>,
-    pending_excluded: bool,
-    pending_rows: Option<(Source, Arc<super::exploration::Rows>)>,
     latest_connections: Arc<Mutex<Option<std::result::Result<ConnectionUpdate, String>>>>,
     endpoint: Cell<HWND>,
     scene: Option<mpsc::SyncSender<scene::Request>>,
@@ -152,44 +138,11 @@ pub struct Work {
 #[derive(Debug)]
 pub(crate) struct ConnectionUpdate {
     pub publication: Publication,
-    pub rows: Arc<super::exploration::Rows>,
     pub source: Source,
-    pub excluded: Arc<[String]>,
-    pub usage: resources::Usage,
-}
-
-impl ConnectionUpdate {
-    fn prepare(
-        publication: Publication,
-        source: Source,
-        previous: Option<&super::exploration::Rows>,
-        excluded: Arc<[String]>,
-        usage: resources::Usage,
-    ) -> Self {
-        let visible = filter::visible(&publication.snapshot, &publication.processes, &excluded);
-        let query = previous
-            .map(|rows| rows.query().clone())
-            .unwrap_or_default();
-        let rows = Arc::new(super::exploration::Rows::prepare_pending_filtered(
-            &visible,
-            &publication.processes,
-            previous,
-            &query,
-        ));
-        Self {
-            publication,
-            rows,
-            source,
-            excluded,
-            usage,
-        }
-    }
 }
 
 enum ConnectionCommand {
-    Rows(Source, Arc<super::exploration::Rows>),
     Configure(Highlight),
-    Exclude(Arc<[String]>),
     Failed(u64, String),
 }
 
@@ -207,28 +160,40 @@ impl Work {
     pub fn start_capture(&mut self, endpoint: HWND, owner: HWND) -> io::Result<()> {
         let reporter = self.reporter(endpoint);
         let owner = owner.0 as usize;
+        let cancelled = Arc::clone(&self.cancelled);
         self.spawn("NetMap capture command", move || {
-            let result = std::env::current_exe()
+            let launched = std::env::current_exe()
                 .and_then(|path| shell_launch(&path.to_string_lossy(), "--collector", "runas", Some(HWND(owner as *mut _))))
                 .map_err(|error| if error.raw_os_error() == Some(1223) {
-                    "Administrator permission was cancelled. Choose Enable whole-PC capture to try again.".into()
+                    "Administrator permission was cancelled. Choose Whole-PC capture in the menu to try again.".into()
                 } else { format!("Could not enable whole-PC capture: {error}") });
-            reporter.send(Reply::CaptureCommand(result));
-        })
-    }
-
-    pub fn process_action(
-        &mut self,
-        action: process::Action,
-        target: process::Target,
-        endpoint: HWND,
-    ) -> io::Result<()> {
-        let reporter = self.reporter(endpoint);
-        let cancelled = Arc::clone(&self.cancelled);
-        self.spawn("NetMap process action", move || {
-            reporter.send(Reply::ProcessAction(
-                process::run(action, target, &cancelled).map_err(|error| error.to_string()),
-            ));
+            let collector = match launched {
+                Ok(collector) => collector,
+                Err(error) => {
+                    reporter.send(Reply::CaptureCommand(Err(error)));
+                    return;
+                }
+            };
+            reporter.send(Reply::CaptureCommand(Ok(())));
+            let Some(collector) = collector else {
+                return;
+            };
+            // A collector that fails ends itself, and so does one that no
+            // NetMap reaches for ten seconds.
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while Instant::now() < deadline && !cancelled.load(Ordering::Acquire) {
+                // SAFETY: This query never waits, and the handle is still owned.
+                if unsafe { WaitForSingleObject(HANDLE(collector.as_raw_handle()), 0) }
+                    == WAIT_OBJECT_0
+                {
+                    reporter.send(Reply::CaptureCommand(Err(
+                        "Whole-PC capture stopped. Choose Whole-PC capture in the menu to try again."
+                            .into(),
+                    )));
+                    return;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
         })
     }
 
@@ -296,40 +261,6 @@ impl Work {
         result
     }
 
-    pub fn screen_saver_action(
-        &mut self,
-        action: super::settings::SaverAction,
-        endpoint: HWND,
-    ) -> io::Result<()> {
-        let reporter = self.reporter(endpoint);
-        self.spawn("NetMap screen saver command", move || {
-            let result = (|| -> io::Result<()> {
-                let executable = std::env::current_exe()?;
-                let saver = executable.with_file_name("netmap.scr");
-                let (program, parameters) = match action {
-                    super::settings::SaverAction::Preview => {
-                        std::fs::metadata(&saver)?;
-                        (saver.to_string_lossy().into_owned(), "/s".to_string())
-                    }
-                    super::settings::SaverAction::Install => {
-                        std::fs::metadata(&saver)?;
-                        (
-                            "rundll32.exe".to_string(),
-                            format!("desk.cpl,InstallScreenSaver \"{}\"", saver.display()),
-                        )
-                    }
-                    super::settings::SaverAction::WindowsSettings => (
-                        "control.exe".to_string(),
-                        "desk.cpl,screensaver,@screensaver".to_string(),
-                    ),
-                };
-                shell_launch(&program, &parameters, "open", None)
-            })()
-            .map_err(|error| error.to_string());
-            reporter.send(Reply::SaverAction(result));
-        })
-    }
-
     pub fn discover_desktop(&mut self, id: u64, endpoint: HWND) -> io::Result<()> {
         let reporter = self.reporter(endpoint);
         #[cfg(test)]
@@ -365,10 +296,8 @@ impl Work {
             origin: None,
             network_changed: Arc::new(AtomicBool::new(false)),
             connections: None,
+            background: Arc::default(),
             pending_highlight: None,
-            excluded: Arc::default(),
-            pending_excluded: false,
-            pending_rows: None,
             latest_connections: Arc::new(Mutex::new(None)),
             endpoint: Cell::new(HWND::default()),
             scene: None,
@@ -397,10 +326,6 @@ impl Work {
             .unwrap_or_else(|_| panic!("Collection retirement stopped unexpectedly"));
     }
 
-    pub fn retire_rows(&self, rows: Arc<super::exploration::Rows>) {
-        self.retire(retirement::Payload::Rows(rows));
-    }
-
     pub fn retire_model(&self, model: Arc<crate::map::model::Model>) {
         self.retire(retirement::Payload::Model(model));
     }
@@ -420,7 +345,7 @@ impl Work {
         let reporter = self.reporter(endpoint);
         let retired = Arc::clone(&self.cancelled);
         let latest = Arc::clone(&self.latest_connections);
-        let excluded = Arc::clone(&self.excluded);
+        let background = Arc::clone(&self.background);
         let (commands, requests) = mpsc::sync_channel(2);
         let (consumer_sender, consumer_receiver) = mpsc::sync_channel::<(u64, etw::Consumer)>(1);
         let trace_commands = commands.clone();
@@ -446,11 +371,11 @@ impl Work {
         self.spawn("NetMap connections", move || {
             connections::run(
                 highlight,
-                excluded,
                 requests,
                 consumer_sender,
                 latest,
                 reporter,
+                background,
                 retired,
             );
         })?;
@@ -458,44 +383,17 @@ impl Work {
         Ok(())
     }
 
+    /// Whether the map is a desktop background, which needs fewer updates.
+    pub fn set_background(&self, background: bool) {
+        self.background.store(background, Ordering::Release);
+    }
+
     pub fn configure_connections(&mut self, highlight: Highlight) {
         self.pending_highlight = Some(highlight);
         self.pump_connections();
     }
 
-    pub fn configure_rows(&mut self, source: Source, rows: Arc<super::exploration::Rows>) {
-        if let Some((_, previous)) = self.pending_rows.replace((source, rows)) {
-            self.retire_rows(previous);
-        }
-        self.pump_connections();
-    }
-
-    pub fn configure_exclusions(&mut self, excluded: &[String]) {
-        if self.excluded.as_ref() != excluded {
-            self.excluded = Arc::from(excluded);
-            self.pending_excluded = true;
-            self.pump_connections();
-        }
-    }
-
     fn pump_connections(&mut self) {
-        if self.pending_excluded
-            && let Some(commands) = &self.connections
-            && commands
-                .try_send(ConnectionCommand::Exclude(Arc::clone(&self.excluded)))
-                .is_ok()
-        {
-            self.pending_excluded = false;
-        }
-        if let Some((source, rows)) = self.pending_rows.take() {
-            match self.connections.as_ref().map(|commands| {
-                commands.try_send(ConnectionCommand::Rows(source, Arc::clone(&rows)))
-            }) {
-                Some(Ok(())) => self.retire_rows(rows),
-                Some(Err(mpsc::TrySendError::Full(_))) => self.pending_rows = Some((source, rows)),
-                _ => self.retire_rows(rows),
-            }
-        }
         if let Some(highlight) = self.pending_highlight.take()
             && let Some(commands) = &self.connections
             && matches!(
@@ -561,9 +459,6 @@ impl Work {
         let (appearance, changes) = mpsc::sync_channel(1);
         let retired = Arc::clone(&self.cancelled);
         self.spawn("NetMap geography", move || {
-            if !reporter.send(hosting::info()) {
-                return;
-            }
             if !reporter.send(Reply::Placement(placement::load(&data))) {
                 return;
             }
@@ -589,9 +484,6 @@ impl Work {
                 reporter.send(Reply::Locations(report));
             }
             while changes.recv().is_ok() && !retired.load(Ordering::Acquire) {
-                if !reporter.send(hosting::info()) {
-                    break;
-                }
                 if let Ok(palette) = appearance::read()
                     && !reporter.send(Reply::Palette(palette))
                 {
@@ -680,21 +572,8 @@ impl Work {
         endpoint: HWND,
     ) -> io::Result<()> {
         let reporter = self.reporter(endpoint);
-        #[cfg(test)]
-        let gate = native_preferences::take_gate();
         self.spawn("NetMap preferences", move || {
-            #[cfg(test)]
-            if let Some(gate) = gate
-                && let Err(error) = gate.wait()
-            {
-                reporter.send(Reply::PreferencesSaved {
-                    id,
-                    result: Err(error),
-                });
-                return;
-            }
-            // Accepted writes finish independently of dialog and presentation
-            // cancellation. Process finalization gives this registered worker
+            // Accepted writes finish independently of presentation cancellation. Process finalization gives this registered worker
             // the same bounded cleanup allowance as other native operations.
             let result = storage::save(&directory, &previous, &desired);
             reporter.send(Reply::PreferencesSaved { id, result });
@@ -894,9 +773,8 @@ impl Work {
         self.workers.retain(|worker| !worker.is_finished());
         // Five persistent roles (startup/appearance, origin/watch, collector,
         // trace and scene) can overlap city, preferences, final placement and
-        // bounded Explorer discovery, saver action, explicit capture launch and
-        // plain collection retirement.
-        // Application coalesces host requests.
+        // bounded Explorer discovery, explicit capture launch and plain
+        // collection retirement.
         if self.workers.len() >= 12 {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -967,9 +845,6 @@ impl Work {
     pub fn finish(&mut self, allowance: Duration) {
         self.cancel();
         self.appearance.take();
-        if let Some((_, rows)) = self.pending_rows.take() {
-            self.retire_rows(rows);
-        }
         if let Some(request) = self.pending_scene.take() {
             self.retire(retirement::Payload::Scene(request));
         }
@@ -1009,23 +884,25 @@ impl Work {
 
 // Worker-only: shell extensions may wait or dispatch COM. Callers choose the
 // operation explicitly; only the capture command supplies an elevation verb.
+// The process is absent when the shell started none of its own.
 fn shell_launch(
     program: &str,
     parameters: &str,
     verb: &str,
     owner: Option<HWND>,
-) -> io::Result<()> {
-    let _apartment = crate::host::configuration_apartment()
-        .map_err(|error| io::Error::other(error.to_string()))?;
+) -> io::Result<Option<OwnedHandle>> {
+    let _apartment =
+        crate::host::shell_apartment().map_err(|error| io::Error::other(error.to_string()))?;
     use windows::Win32::UI::Shell::{
-        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW, ShellExecuteExW,
+        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+        ShellExecuteExW,
     };
     let program = windows::core::HSTRING::from(program);
     let parameters = windows::core::HSTRING::from(parameters);
     let verb = windows::core::HSTRING::from(verb);
     let mut launch = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI,
+        fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS,
         hwnd: owner.unwrap_or_default(),
         lpVerb: windows::core::PCWSTR(verb.as_ptr()),
         lpFile: windows::core::PCWSTR(program.as_ptr()),
@@ -1036,7 +913,14 @@ fn shell_launch(
     // SAFETY: Strings outlive the call. The borrowed owner only associates the
     // prompt with the UI. This worker has no message loop, so NOASYNC completes
     // shell dispatch before its COM apartment exits; it never waits for the app.
-    unsafe { ShellExecuteExW(&mut launch) }.map_err(|_| io::Error::last_os_error())
+    unsafe { ShellExecuteExW(&mut launch) }.map_err(|_| io::Error::last_os_error())?;
+    if launch.hProcess.is_invalid() {
+        return Ok(None);
+    }
+    // SAFETY: NOCLOSEPROCESS gives this caller the only duty to close the handle.
+    Ok(Some(unsafe {
+        OwnedHandle::from_raw_handle(launch.hProcess.0)
+    }))
 }
 
 #[derive(Clone)]
@@ -1213,8 +1097,7 @@ mod tests {
             right: 1000,
             bottom: 700,
             maximized: true,
-            process_pane: false,
-            process_width: 280,
+            view: None,
         };
         let submitted = work.save_window_placement(directory.clone(), placement);
         drop(gates);
