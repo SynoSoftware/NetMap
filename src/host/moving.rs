@@ -76,7 +76,7 @@ impl Host {
             .and_then(|_| self.enter_fullscreen(monitor.rect))
         {
             self.open_map();
-            self.hosting_error(error.to_string());
+            self.hosting_error("The map could not be moved", &error.to_string());
             return;
         }
         self.show_hint(HINT);
@@ -119,9 +119,10 @@ impl Host {
         };
         let key = wanted.then(|| self.app.preferences().committed.move_key);
         if let Some(refused) = self.hotkey.set(window, key) {
-            self.hosting_error(format!(
-                "{refused} does not move the map, because another program uses it. Choose Change move key in the menu."
-            ));
+            self.hosting_error(
+                &format!("{refused} does not move the map"),
+                "Another program uses this key.\nTo choose another key, open the menu and choose Change move key.",
+            );
         }
     }
 

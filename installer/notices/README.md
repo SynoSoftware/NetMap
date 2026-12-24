@@ -1,8 +1,7 @@
 # Distribution notices
 
-`Goz-MIT.txt` covers adapted native Settings shell and word-prefix search
-mechanisms from Goz's inspected working tree. The source hashes are recorded
-in the Settings implementation evidence.
+`Goz-MIT.txt` covered the Settings window and its word search, adapted from Goz.
+NetMap no longer has that window.
 
 `windows-rs-MIT.txt` carries the MIT notice for Microsoft's `windows` crate and
 its Windows binding support crates. Keep this directory in packaged builds.
@@ -10,11 +9,10 @@ Add each dependency/asset's applicable notice when it becomes part of the
 distributed application. Build-only tools are not runtime frameworks.
 
 `TinyTorrent2-MPL-2.0.txt` covers the translated geography, viewport and renderer sources.
-The bundled map geography and country dataset have provenance in
-`assets/Attribution.md`; `DB-IP.txt` covers country and optional city data.
-Fit uses a labelled native button and the Windows platform font. Lucide is not
-used or redistributed by that control; no separate glyph font is required. See
-[assets](../../assets/README.md) and the [porting guide](../../docs/agents/porting.md).
+The bundled map geography has its provenance in `assets/Attribution.md`;
+`DB-IP.txt` covers the city data that NetMap downloads.
+NetMap draws its text and icons with fonts that are part of Windows and ships no
+font of its own.
 
 The versioned text files retain notices for MMDB/mapping/gzip dependencies and
 their runtime support crates. Their exact versions come from Cargo.lock. MIT

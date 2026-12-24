@@ -37,7 +37,7 @@ pub(crate) fn configure(owner: Option<usize>) {
     unsafe {
         MessageBoxW(
             owner.filter(|&owner| IsWindow(Some(owner)).as_bool()),
-            w!("This screen saver has no settings of its own. It shows the same map as NetMap."),
+            w!("This screen saver has no settings of its own.\n\nIt shows the same map as NetMap."),
             w!("NetMap"),
             MB_OK | MB_ICONINFORMATION,
         );

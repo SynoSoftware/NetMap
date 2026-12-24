@@ -77,6 +77,7 @@ struct State {
     appearance: Appearance,
     speeds: Speeds,
     traffic: Arc<str>,
+    note: Arc<str>,
     hint: Arc<str>,
     revision: u64,
 }
@@ -106,6 +107,7 @@ pub struct Prepared {
     pub pointed: Option<model::DestinationKey>,
     pub appearance: Appearance,
     pub speeds: Speeds,
+    /// The line under the speeds: the counts, or a note in their place.
     pub traffic: Arc<str>,
     /// What the mouse and the keys do now; empty for nothing to say.
     pub hint: Arc<str>,
@@ -222,6 +224,18 @@ impl Map {
             ));
         }
         Ok(observations)
+    }
+
+    /// Shows a note in place of the counts under the speeds; empty for the
+    /// counts.
+    pub fn set_note(&self, note: &str) -> bool {
+        let mut state = self.state.borrow_mut();
+        if *state.note == *note {
+            return false;
+        }
+        state.note = note.into();
+        state.revision += 1;
+        true
     }
 
     pub fn set_hint(&self, hint: &str) -> bool {
@@ -675,7 +689,11 @@ impl Map {
             pointed,
             appearance: state.appearance,
             speeds: state.speeds,
-            traffic: Arc::clone(&state.traffic),
+            traffic: Arc::clone(if state.note.is_empty() {
+                &state.traffic
+            } else {
+                &state.note
+            }),
             hint: Arc::clone(&state.hint),
             revision: state.revision,
         }

@@ -84,7 +84,7 @@ struct Host {
     /// Whether NetMap may still ask once for the right to measure speeds.
     may_ask: Cell<bool>,
     /// The failed command that the person has been told about.
-    reported: RefCell<Option<String>>,
+    reported: RefCell<Option<crate::app::Problem>>,
     desktop_attachment: RefCell<Option<desktop::Attached>>,
     desktop_monitor: RefCell<Option<desktop::Monitor>>,
     tray: OnceCell<tray::Tray>,
@@ -225,6 +225,7 @@ pub fn run(app: Rc<Application>) -> Result<()> {
             if native_shutdown::requested() {
                 return native_shutdown::exercise(&host);
             }
+            host.app.allow_city_download();
             host.app
                 .load_world()
                 .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
@@ -914,7 +915,7 @@ pub fn show_startup_error(error: &Error) {
     unsafe {
         MessageBoxW(
             None,
-            &HSTRING::from(error.to_string()),
+            &HSTRING::from(format!("NetMap could not start.\n\n{error}")),
             w!("NetMap"),
             MB_OK | MB_ICONERROR,
         );

@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use windows::{
     Win32::{
@@ -55,7 +55,8 @@ pub struct Application {
     presentation: Cell<Option<HWND>>,
     locations: RefCell<Option<Report>>,
     city: RefCell<City>,
-    city_generation: Cell<u64>,
+    /// Whether NetMap gets missing city data by itself.
+    completes_cities: Cell<bool>,
     settings: RefCell<settings::Settings>,
     origin: RefCell<origin::Origin>,
     origin_timer: Cell<Option<Instant>>,
@@ -81,9 +82,17 @@ struct SceneKey {
 
 enum City {
     Idle,
-    Running { id: u64, phase: Phase },
-    Cancelling { id: u64 },
+    Running(Phase),
     Failed(String),
+}
+
+impl City {
+    /// Lets a download that failed start again.
+    fn retry(&mut self) {
+        if matches!(self, Self::Failed(_)) {
+            *self = Self::Idle;
+        }
+    }
 }
 
 enum CaptureRequest {
@@ -91,6 +100,13 @@ enum CaptureRequest {
     Requesting,
     Connecting,
     Failed(String),
+}
+
+/// What went wrong, and below it why and what the person can do.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Problem {
+    pub title: &'static str,
+    pub text: String,
 }
 
 pub fn run() -> Result<()> {
@@ -223,7 +239,7 @@ impl Application {
             presentation: Cell::new(None),
             locations: RefCell::new(None),
             city: RefCell::new(City::Idle),
-            city_generation: Cell::new(0),
+            completes_cities: Cell::new(false),
             settings: RefCell::new(settings::Settings::default()),
             origin: RefCell::new(origin::Origin::default()),
             origin_timer: Cell::new(None),
@@ -255,6 +271,8 @@ impl Application {
         let network_changed = self.work.borrow().network_changed();
         if network_changed {
             self.origin.borrow_mut().network_changed(now);
+            self.city.borrow_mut().retry();
+            self.complete_cities();
         }
         let reply = self.work.borrow_mut().reply();
         let Some(reply) = reply else {
@@ -442,20 +460,14 @@ impl Application {
                     self.locations.replace(Some(report));
                 }
             }
-            work::Reply::CityProgress { id, phase } => {
-                if matches!(*self.city.borrow(), City::Running { id: current, .. } if current == id)
-                {
-                    self.city.replace(City::Running { id, phase });
-                }
+            work::Reply::CityProgress(phase) => {
+                self.city.replace(City::Running(phase));
             }
-            work::Reply::CityFinished { id, result } => {
-                if matches!(*self.city.borrow(), City::Running { id: current, .. } | City::Cancelling { id: current } if current == id)
-                {
-                    self.city.replace(match result {
-                        Ok(()) | Err(DatasetError::Cancelled) => City::Idle,
-                        Err(error) => City::Failed(error.to_string()),
-                    });
-                }
+            work::Reply::CityFinished(result) => {
+                self.city.replace(match result {
+                    Ok(()) | Err(DatasetError::Cancelled) => City::Idle,
+                    Err(error) => City::Failed(error.to_string()),
+                });
             }
         }
         redraw |= self.reconcile_origin(now);
@@ -491,6 +503,8 @@ impl Application {
                     format!("Could not start connection collection: {error}");
             }
         }
+        self.complete_cities();
+        redraw |= self.map.set_note(&self.city_status().unwrap_or_default());
         self.prepare_scene();
         self.refresh_presentation(redraw);
     }
@@ -587,11 +601,11 @@ impl Application {
         match &*self.capture.borrow() {
             CaptureRequest::Requesting => status.push_str(" Requesting administrator permission…"),
             CaptureRequest::Connecting => status.push_str(" Waiting for the elevated collector…"),
-            CaptureRequest::Failed(error) => status.push_str(&format!(" {error}")),
+            CaptureRequest::Failed(error) => status.push_str(&format!(" Speeds are off. {error}")),
             CaptureRequest::Idle => {}
         }
-        if let Some(error) = &self.settings.borrow().error {
-            status.push_str(&format!(" {error}"));
+        if let Some(Problem { title, text }) = &self.settings.borrow().error {
+            status.push_str(&format!(" {title}: {text}"));
         }
         if self.connections.borrow().is_some() {
             if let Some((located, unlocated)) = self.location_counts() {
@@ -607,28 +621,21 @@ impl Application {
         status.push(' ');
         status.push_str(&self.origin_status());
         if let Some(report) = &*self.locations.borrow() {
-            match &report.country {
-                Availability::Missing => status.push_str(" Country data is missing."),
-                Availability::Failed(error) => {
-                    status.push_str(&format!(" Country data unavailable: {error}"))
-                }
-                Availability::Ready { .. } => {}
-            }
-            match &report.city {
-                Availability::Ready { built } => {
-                    status.push_str(&format!(" City data ready ({built})."))
+            match &report.cities {
+                Availability::Ready { month, .. } => {
+                    status.push_str(&format!(" City data ready ({month})."))
                 }
                 Availability::Failed(error) => {
                     status.push_str(&format!(" City data unavailable: {error}"))
                 }
-                Availability::Missing => {}
+                Availability::Missing => status.push_str(" City data is missing."),
             }
         }
         if let Some(description) = self.pointed_description() {
             status = format!("{description}. {status}");
         }
         self.city_status()
-            .map(|city| format!("{city} {status}"))
+            .map(|city| format!("{city}. {status}"))
             .unwrap_or(status)
     }
 
@@ -670,12 +677,24 @@ impl Application {
     }
 
     /// What went wrong with the person's last command.
-    pub fn problem(&self) -> Option<String> {
+    pub fn problem(&self) -> Option<Problem> {
         if let CaptureRequest::Failed(error) = &*self.capture.borrow() {
-            return Some(error.clone());
+            return Some(Problem {
+                title: "Speeds are off",
+                text: format!(
+                    "{error}\nTo turn them on, open the menu and choose Whole-PC capture."
+                ),
+            });
         }
         if let City::Failed(error) = &*self.city.borrow() {
-            return Some(format!("Getting the city data failed: {error}"));
+            let mut text = error.clone();
+            if let Some(command) = self.city_command() {
+                text += &format!("\nTo try again, open the menu and choose {command}.");
+            }
+            return Some(Problem {
+                title: "The city data did not arrive",
+                text,
+            });
         }
         self.settings.borrow().error.clone()
     }
@@ -783,87 +802,83 @@ impl Application {
         self.refresh_presentation(false);
     }
 
+    /// What the map says about the city data; nothing while it is there.
     pub fn city_status(&self) -> Option<String> {
         match &*self.city.borrow() {
-            City::Idle => None,
-            City::Cancelling { .. } => Some("Cancelling city download…".into()),
-            City::Failed(error) => Some(format!("City data: {error}.")),
-            City::Running { phase, .. } => Some(match phase {
-                Phase::Downloading { bytes, total } => format!(
-                    "Downloading city archive: {:.1} MiB{} compressed.",
-                    *bytes as f64 / 1048576.0,
-                    total
-                        .map(|total| format!(" of {:.1} MiB", total as f64 / 1048576.0))
-                        .unwrap_or_default()
-                ),
-                Phase::Unpacking { bytes } => {
-                    format!("Unpacking city data: {:.1} MiB.", *bytes as f64 / 1048576.0)
-                }
-                Phase::Validating => "Validating city data…".into(),
-                Phase::Installing => "Installing city data…".into(),
-            }),
+            City::Running(Phase::Downloading {
+                bytes,
+                total: Some(total),
+            }) => Some(format!(
+                "Getting city data · {}%",
+                bytes * 100 / (*total).max(1)
+            )),
+            City::Running(Phase::Downloading { total: None, .. }) => {
+                Some("Getting city data".into())
+            }
+            City::Running(_) => Some("Preparing city data".into()),
+            City::Failed(_) if !self.has_cities() => Some("No city data yet".into()),
+            City::Idle | City::Failed(_) => None,
         }
     }
 
-    pub fn can_download_city(&self) -> bool {
-        self.locations.borrow().is_some()
-            && !matches!(
-                *self.city.borrow(),
-                City::Running { .. } | City::Cancelling { .. }
-            )
-    }
-
-    pub fn can_cancel_city(&self) -> bool {
-        matches!(
-            *self.city.borrow(),
-            City::Running {
-                phase: Phase::Downloading { .. } | Phase::Unpacking { .. } | Phase::Validating,
-                ..
-            }
-        )
-    }
-
-    pub fn city_available(&self) -> bool {
+    fn has_cities(&self) -> bool {
         self.locations
             .borrow()
             .as_ref()
-            .is_some_and(|report| matches!(report.city, Availability::Ready { .. }))
+            .is_some_and(|report| matches!(report.cities, Availability::Ready { .. }))
+    }
+
+    pub fn can_download_city(&self) -> bool {
+        self.locations.borrow().is_some() && !matches!(*self.city.borrow(), City::Running(_))
+    }
+
+    /// The command that gets city data, when there is something to get.
+    pub fn city_command(&self) -> Option<&'static str> {
+        if !self.can_download_city() {
+            None
+        } else if !self.has_cities() {
+            Some("Get city data")
+        } else {
+            let locations = self.locations.borrow();
+            let outdated = locations.as_ref()?.cities.outdated(SystemTime::now());
+            outdated.then_some("Update city data")
+        }
+    }
+
+    /// Lets NetMap get missing city data by itself, now and after a failure
+    /// when the network changes.
+    pub fn allow_city_download(&self) {
+        self.completes_cities.set(true);
+    }
+
+    fn complete_cities(&self) {
+        if self.completes_cities.get()
+            && self.can_download_city()
+            && !self.has_cities()
+            && matches!(*self.city.borrow(), City::Idle)
+        {
+            self.download_city();
+        }
     }
 
     pub fn download_city(&self) {
         if !self.can_download_city() {
             return;
         }
-        let id = self.city_generation.get() + 1;
-        self.city_generation.set(id);
         let result = data_directory().and_then(|directory| {
             self.work
                 .borrow_mut()
-                .download_city(id, directory, self.wake.get())
+                .download_city(directory, self.wake.get())
         });
         self.city.replace(match result {
-            Ok(()) => City::Running {
-                id,
-                phase: Phase::Downloading {
-                    bytes: 0,
-                    total: None,
-                },
-            },
+            Ok(()) => City::Running(Phase::Downloading {
+                bytes: 0,
+                total: None,
+            }),
             Err(error) => City::Failed(error.to_string()),
         });
-        self.refresh_presentation(false);
-    }
-
-    pub fn cancel_city(&self) {
-        if self.can_cancel_city() {
-            self.work.borrow().cancel_city();
-            let id = match *self.city.borrow() {
-                City::Running { id, .. } => id,
-                _ => return,
-            };
-            self.city.replace(City::Cancelling { id });
-            self.refresh_presentation(false);
-        }
+        let redraw = self.map.set_note(&self.city_status().unwrap_or_default());
+        self.refresh_presentation(redraw);
     }
 
     pub fn cancel_work(&self) {
@@ -1060,16 +1075,39 @@ mod tests {
     }
 
     #[test]
-    fn dataset_status_survives_the_end_of_cancel_eligibility() {
+    fn the_map_and_the_menu_say_what_the_city_data_needs() {
         let app = Application::new();
-        app.city.replace(City::Running {
-            id: 1,
-            phase: Phase::Installing,
-        });
-        assert!(!app.can_cancel_city());
-        assert!(app.city_status().is_some());
+        assert_eq!(app.city_command(), None);
+        let report = |cities| {
+            app.locations.replace(Some(Report { version: 1, cities }));
+        };
+        report(Availability::Missing);
+        assert_eq!(app.city_command(), Some("Get city data"));
+        app.city.replace(City::Running(Phase::Downloading {
+            bytes: 45,
+            total: Some(100),
+        }));
+        assert_eq!(app.city_command(), None);
+        assert_eq!(app.city_status().unwrap(), "Getting city data · 45%");
         app.city.replace(City::Failed("Disk is full".into()));
-        assert!(!app.can_cancel_city());
-        assert!(app.city_status().unwrap().contains("Disk is full"));
+        assert_eq!(app.city_command(), Some("Get city data"));
+        assert_eq!(app.city_status().unwrap(), "No city data yet");
+        assert_eq!(
+            app.problem().unwrap().text,
+            "Disk is full\nTo try again, open the menu and choose Get city data."
+        );
+
+        // An update that fails leaves the old data in use.
+        report(Availability::Ready {
+            month: "2024-10".into(),
+            built: SystemTime::UNIX_EPOCH,
+        });
+        assert_eq!(app.city_command(), Some("Update city data"));
+        assert_eq!(app.city_status(), None);
+        report(Availability::Ready {
+            month: "2026-12".into(),
+            built: SystemTime::now(),
+        });
+        assert_eq!(app.city_command(), None);
     }
 }

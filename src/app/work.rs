@@ -103,14 +103,8 @@ pub enum Reply {
     },
     World(io::Result<Arc<World>>),
     Locations(Report),
-    CityProgress {
-        id: u64,
-        phase: Phase,
-    },
-    CityFinished {
-        id: u64,
-        result: std::result::Result<(), dataset::Error>,
-    },
+    CityProgress(Phase),
+    CityFinished(std::result::Result<(), dataset::Error>),
 }
 
 pub struct Work {
@@ -121,7 +115,6 @@ pub struct Work {
     geography_started: bool,
     appearance: Option<mpsc::SyncSender<()>>,
     geolocation: Arc<Mutex<Geolocation>>,
-    city: Option<(u64, Arc<AtomicBool>)>,
     origin: Option<OriginWork>,
     network_changed: Arc<AtomicBool>,
     connections: Option<mpsc::SyncSender<ConnectionCommand>>,
@@ -163,10 +156,21 @@ impl Work {
         let cancelled = Arc::clone(&self.cancelled);
         self.spawn("NetMap capture command", move || {
             let launched = std::env::current_exe()
-                .and_then(|path| shell_launch(&path.to_string_lossy(), "--collector", "runas", Some(HWND(owner as *mut _))))
-                .map_err(|error| if error.raw_os_error() == Some(1223) {
-                    "Administrator permission was cancelled. Choose Whole-PC capture in the menu to try again.".into()
-                } else { format!("Could not enable whole-PC capture: {error}") });
+                .and_then(|path| {
+                    shell_launch(
+                        &path.to_string_lossy(),
+                        "--collector",
+                        "runas",
+                        Some(HWND(owner as *mut _)),
+                    )
+                })
+                .map_err(|error| {
+                    if error.raw_os_error() == Some(1223) {
+                        "NetMap needs administrator permission to measure them.".into()
+                    } else {
+                        error.to_string()
+                    }
+                });
             let collector = match launched {
                 Ok(collector) => collector,
                 Err(error) => {
@@ -186,10 +190,9 @@ impl Work {
                 if unsafe { WaitForSingleObject(HANDLE(collector.as_raw_handle()), 0) }
                     == WAIT_OBJECT_0
                 {
-                    reporter.send(Reply::CaptureCommand(Err(
-                        "Whole-PC capture stopped. Choose Whole-PC capture in the menu to try again."
-                            .into(),
-                    )));
+                    reporter.send(Reply::CaptureCommand(
+                        Err("The measurement stopped.".into()),
+                    ));
                     return;
                 }
                 thread::sleep(Duration::from_millis(100));
@@ -292,7 +295,6 @@ impl Work {
             geography_started: false,
             appearance: None,
             geolocation: Arc::new(Mutex::new(Geolocation::default())),
-            city: None,
             origin: None,
             network_changed: Arc::new(AtomicBool::new(false)),
             connections: None,
@@ -476,10 +478,7 @@ impl Work {
             }
             // Only registered workers lock this reader owner. The UI
             // receives owned reports/locations and never waits for it.
-            let report = geolocation
-                .lock()
-                .ok()
-                .map(|mut geo| geo.load(&directory, &data));
+            let report = geolocation.lock().ok().map(|mut geo| geo.load(&data));
             if let Some(report) = report {
                 reporter.send(Reply::Locations(report));
             }
@@ -502,14 +501,9 @@ impl Work {
         }
     }
 
-    pub fn download_city(&mut self, id: u64, directory: PathBuf, endpoint: HWND) -> io::Result<()> {
-        if self.city.is_some() || self.cancelled.load(Ordering::Acquire) {
-            return Err(io::Error::other(
-                "A city operation is already running or retired",
-            ));
-        }
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let operation_cancel = Arc::clone(&cancelled);
+    /// The caller starts one at a time.
+    pub fn download_city(&mut self, directory: PathBuf, endpoint: HWND) -> io::Result<()> {
+        let cancelled = Arc::clone(&self.cancelled);
         let reporter = self.reporter(endpoint);
         let geolocation = Arc::clone(&self.geolocation);
         #[cfg(test)]
@@ -531,16 +525,15 @@ impl Work {
                     last_phase = Some(kind);
                     last_total = total;
                     last = Instant::now();
-                    reporter.progress(Reply::CityProgress { id, phase });
+                    reporter.progress(Reply::CityProgress(phase));
                 }
             };
             #[cfg(test)]
-            let candidate =
-                native_dataset::build(fixture, &directory, &operation_cancel, &mut progress);
+            let candidate = native_dataset::build(fixture, &directory, &cancelled, &mut progress);
             #[cfg(not(test))]
-            let candidate = dataset::build(&directory, &operation_cancel, &mut progress);
+            let candidate = dataset::build(&directory, &cancelled, &mut progress);
             let result = candidate.and_then(|candidate| {
-                if operation_cancel.load(Ordering::Acquire) {
+                if cancelled.load(Ordering::Acquire) {
                     return Err(dataset::Error::Cancelled);
                 }
                 progress(Phase::Installing);
@@ -554,13 +547,8 @@ impl Work {
             if let Some(report) = report {
                 reporter.send(Reply::Locations(report));
             }
-            reporter.send(Reply::CityFinished {
-                id,
-                result: result.map(|_| ()),
-            });
-        })?;
-        self.city = Some((id, cancelled));
-        Ok(())
+            reporter.send(Reply::CityFinished(result.map(|_| ())));
+        })
     }
 
     pub fn save_preferences(
@@ -810,11 +798,6 @@ impl Work {
         {
             origin.current = None;
         }
-        if let Some(Reply::CityFinished { id, .. }) = &reply
-            && self.city.as_ref().is_some_and(|(current, _)| current == id)
-        {
-            self.city = None;
-        }
         if self.cancelled.load(Ordering::Acquire) {
             if let Some(reply) = reply {
                 self.retire(retirement::Payload::Reply(Box::new(reply)));
@@ -827,18 +810,11 @@ impl Work {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        self.cancel_city();
         if let Some(origin) = &self.origin {
             if let Some((_, cancel)) = &origin.current {
                 cancel.store(true, Ordering::Release);
             }
             let _ = origin.commands.try_send(OriginCommand::Stop);
-        }
-    }
-
-    pub fn cancel_city(&self) {
-        if let Some((_, cancelled)) = &self.city {
-            cancelled.store(true, Ordering::Release);
         }
     }
 

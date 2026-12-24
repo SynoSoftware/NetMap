@@ -24,7 +24,7 @@ renderer for later hosting modes.
 | --- | --- | --- |
 | Application | Own the latest observations, pointed place, map state and commands; publish accepted changes on the UI thread. | Takes the map-related role of Inspector without torrent or Library concerns. |
 | Connections | Own native event collection, endpoint reconciliation, process instances, byte intervals and observation lifetime; publish snapshots independently of drawing. | Replaces the libtorrent observation source. ETW and table reads contribute facts to this one owner. |
-| Geolocation | Own local country/city MMDB readers, dataset versions and lookup results. | Port lookup policy; use a Rust MMDB reader. |
+| Geolocation | Own the local city MMDB reader, dataset versions and lookup results. | Port lookup policy; use a Rust MMDB reader. |
 | Geography | Decode the bundled world and expose its country geometry and places. | Port the existing asset contract. |
 | Map model | Group observations, arrange destinations at fitted scale and describe precision. | Port MapModel; replace peer facts with PC connection facts. |
 | Viewport | Own the single geographic-to-screen transform used by drawing, hit testing and navigation. | Port MapViewport calculations and limits. |
@@ -65,7 +65,7 @@ NetMap/
 |-- .gitignore                    # Generated outputs and local data
 |-- .gitattributes                # Repository text normalization
 |-- .cargo/
-|   `-- config.toml               # Native x64 CRT linking; no runtime redistributable
+|   `-- config.toml               # Default x64 target; native CRT linking, no runtime redistributable
 |-- Cargo.toml
 |-- Cargo.lock
 |-- rust-toolchain.toml
@@ -78,8 +78,6 @@ NetMap/
 |   `-- ids.h                     # Resource/control ID authority for RC and Rust
 |-- assets/
 |   |-- world.bin                 # Unchanged source geography
-|   |-- country.json              # Bundled country month, URL, length and checksum
-|   |-- country.mmdb              # Bundled country dataset
 |   `-- Attribution.md            # Asset provenance and required notices
 |-- src/
 |   |-- main.rs                   # Process startup and finalization
@@ -102,7 +100,7 @@ NetMap/
 |   |   |-- etw.rs                # Trace session, schemas and event decoding
 |   |   |-- processes.rs          # One registry for census/lifecycle process identity
 |   |   `-- tables.rs             # Native endpoint and process metadata reads
-|   |-- geolocation.rs            # MMDB readers, lookup cache and dataset version
+|   |-- geolocation.rs            # MMDB reader, lookup cache and dataset version
 |   |-- geolocation/
 |   |   `-- dataset.rs            # Download, validation and atomic installation
 |   |-- geography.rs              # World decoding and geographic records
@@ -144,7 +142,6 @@ NetMap/
 |   `-- notices/                  # Notices shipped with the executable/assets
 |-- scripts/
 |   |-- common.ps1                # Scripted target and Cargo invocation/metadata
-|   |-- prepare-assets.ps1        # Acquire and verify the pinned country database
 |   |-- build.ps1                 # Locked Debug/Release compilation
 |   |-- check.ps1                 # Formatting, Clippy and tests
 |   |-- github.ps1                # The same and a Release build, on GitHub
@@ -161,17 +158,15 @@ NetMap/
         `-- connection-filters.md # The removed table and filters
 ```
 
-`country.mmdb` is the proposed distribution filename; record its
-actual dataset provenance in the attribution. Optional city data, saved settings
-and download temporaries follow the
+City data, saved settings and download temporaries follow the
 [distribution contract](../plans/rust-map.md#distribution-and-saved-data)
 and are not source-tree assets. Cargo's `target/` and an `artifacts/` directory
 for generated captures, measurements and packages are ignored build outputs.
 The [build instructions](../../README.md) describe the implemented scaffold and
 commands. [Installer sources](../../installer/README.md) live in this repository;
 generated setup files live under artifacts, not beside their sources. Cargo is
-the version authority for executable resources, packages and setup. The initial
-installer targets the current user on Windows 11 x64; collector privilege and
+the version authority for executable resources, packages and setup. The
+installer targets all users of a Windows 11 x64 PC; collector privilege and
 stage 2 screen saver installation remain separate product decisions.
 
 **Interfaces and state.** `main.rs` wires process startup and finalization;

@@ -428,47 +428,54 @@ impl Routes {
             self.mask = Some((opacity, brush));
         }
         let ink = self.ink.as_ref().unwrap();
-        // SAFETY: BeginDraw is live, and the layer is popped before returning.
-        unsafe {
-            let mask = &self.mask.as_ref().unwrap().1;
-            mask.SetCenter(view.screen(origin));
-            let mut layer = D2D1_LAYER_PARAMETERS1 {
-                contentBounds: D2D_RECT_F {
-                    right: view.size.X,
-                    bottom: view.size.Y,
-                    ..Default::default()
-                },
-                maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                maskTransform: Matrix3x2::identity(),
-                opacity: if contrast { 1.0 } else { 0.8 },
-                opacityBrush: std::mem::ManuallyDrop::new(if contrast {
-                    None
-                } else {
-                    Some(mask.cast()?)
-                }),
-                ..Default::default()
-            };
-            device.context.PushLayer(&layer, None::<&ID2D1Layer>);
-            std::mem::ManuallyDrop::drop(&mut layer.opacityBrush);
-            if let Some(glow) = &self.glow {
-                device.context.SetTransform(&glow.view.onto(view));
-                device.context.DrawImage(
-                    &glow.image,
-                    None,
-                    None,
-                    D2D1_INTERPOLATION_MODE_LINEAR,
-                    D2D1_COMPOSITE_MODE_SOURCE_OVER,
-                );
+        let mask = &self.mask.as_ref().unwrap().1;
+        let mut glowed = false;
+        // Each turn's arcs fade at their own origin.
+        for (turn, origin) in (-1..=1).zip(view.copies(origin)) {
+            let mut arcs = showing(activity, &self.arcs)
+                .filter(|(route, _)| self.paints[&route.key].guide.reaches(view, turn))
+                .peekable();
+            if arcs.peek().is_none() {
+                continue;
             }
-            for turn in -1..=1 {
-                for (route, shown) in showing(activity, &self.arcs) {
+            // SAFETY: BeginDraw is live, and the layer is popped below.
+            unsafe {
+                mask.SetCenter(origin);
+                let mut layer = D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: D2D_RECT_F {
+                        right: view.size.X,
+                        bottom: view.size.Y,
+                        ..Default::default()
+                    },
+                    maskAntialiasMode: D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                    maskTransform: Matrix3x2::identity(),
+                    opacity: if contrast { 1.0 } else { 0.8 },
+                    opacityBrush: std::mem::ManuallyDrop::new(if contrast {
+                        None
+                    } else {
+                        Some(mask.cast()?)
+                    }),
+                    ..Default::default()
+                };
+                device.context.PushLayer(&layer, None::<&ID2D1Layer>);
+                std::mem::ManuallyDrop::drop(&mut layer.opacityBrush);
+                // One image holds the glow of every turn.
+                if let Some(glow) = self.glow.as_ref().filter(|_| !glowed) {
+                    glowed = true;
+                    device.context.SetTransform(&glow.view.onto(view));
+                    device.context.DrawImage(
+                        &glow.image,
+                        None,
+                        None,
+                        D2D1_INTERPOLATION_MODE_LINEAR,
+                        D2D1_COMPOSITE_MODE_SOURCE_OVER,
+                    );
+                }
+                for (route, shown) in arcs {
                     let paint = &self.paints[&route.key];
                     let (Some((_, stroke)), Some(core)) = (&paint.line, &paint.core) else {
                         continue;
                     };
-                    if !paint.guide.reaches(view, turn) {
-                        continue;
-                    }
                     if contrast {
                         draw_stroke(device, view, turn, stroke, ink);
                     } else {
@@ -477,9 +484,9 @@ impl Routes {
                         draw_stroke(device, view, turn, stroke, &core.brush);
                     }
                 }
+                device.context.SetTransform(&Matrix3x2::identity());
+                device.context.PopLayer();
             }
-            device.context.SetTransform(&Matrix3x2::identity());
-            device.context.PopLayer();
         }
         Ok(())
     }
@@ -489,24 +496,25 @@ impl Routes {
         self.set_ink(device, prepared)?;
         let view = &prepared.viewport;
         if let Some(origin) = self.origin {
-            // SAFETY: BeginDraw is live, and the brush belongs to this device.
-            unsafe {
-                device.context.FillEllipse(
-                    &D2D1_ELLIPSE {
-                        point: view.screen(origin),
-                        radiusX: 3.0,
-                        radiusY: 3.0,
-                    },
-                    self.ink.as_ref().unwrap(),
-                );
+            for point in view.copies(origin) {
+                // SAFETY: BeginDraw is live, and the brush belongs to this device.
+                unsafe {
+                    device.context.FillEllipse(
+                        &D2D1_ELLIPSE {
+                            point,
+                            radiusX: 3.0,
+                            radiusY: 3.0,
+                        },
+                        self.ink.as_ref().unwrap(),
+                    );
+                }
             }
         }
         let ink = prepared.appearance.colors().ink;
         let pointed = prepared.pointed.as_ref();
         let mut lights = Vec::new();
         for (destination, &opacity) in self.model.destinations.iter().zip(&self.lights) {
-            let point = view.screen(destination.landing.point);
-            if opacity == 0.0 || !near(view, point, 8.0) {
+            if opacity == 0.0 {
                 continue;
             }
             let size = if pointed == Some(&destination.landing.key) {
@@ -514,11 +522,11 @@ impl Routes {
             } else {
                 1.0
             };
-            lights.push(Sprite::new(
-                ink,
-                opacity,
-                Matrix3x2::scale(size, size) * Matrix3x2::translation(point.X, point.Y),
-            ));
+            let copies = view.copies(destination.landing.point).into_iter();
+            lights.extend(copies.filter(|&point| near(view, point, 8.0)).map(|point| {
+                let place = Matrix3x2::translation(point.X, point.Y);
+                Sprite::new(ink, opacity, Matrix3x2::scale(size, size) * place)
+            }));
         }
         let marks = self.marks.as_ref().unwrap();
         let light = if prepared.appearance.contrast.is_some() {
@@ -564,9 +572,9 @@ impl Routes {
             .iter()
             .zip(&self.lights)
             .filter(|&(_, &opacity)| opacity > 0.0)
-            .map(|(destination, _)| {
-                let light = view.screen(destination.landing.point);
-                (destination, (light - point).length_squared())
+            .flat_map(|(destination, _)| {
+                view.copies(destination.landing.point)
+                    .map(|light| (destination, (light - point).length_squared()))
             })
             .filter(|&(_, distance)| distance <= 12.0 * 12.0)
             .min_by(|a, b| a.1.total_cmp(&b.1));
@@ -574,9 +582,6 @@ impl Routes {
             return Some(destination.landing.key.clone());
         }
         let place = view.to_map(point);
-        if (place.X - view.center.X).abs() > 180.0 {
-            return None;
-        }
         let reach = Vector2::new(4.0, 4.0) / view.axis_scale();
         let mut nearest: Option<(f32, &DestinationKey)> = None;
         for (key, paint) in &self.paints {

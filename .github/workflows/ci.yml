@@ -50,8 +50,6 @@ jobs:
       - name: Clippy
         if: ${{ !cancelled() }}
         run: cargo clippy --locked --all-targets -- -D warnings
-      # The skipped test reads country.mmdb, which is not in the repository, and
-      # DB-IP deletes the pinned month's file after some weeks.
       - name: Test
         if: ${{ !cancelled() }}
-        run: cargo test --locked --all-targets --no-fail-fast -- --skip bundled_country_data
+        run: cargo test --locked --all-targets --no-fail-fast

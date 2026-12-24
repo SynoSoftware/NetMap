@@ -228,8 +228,7 @@ fn locations_journey(host: &Host) -> Result<()> {
     require(
         loaded.previous.version == 0
             && loaded.current.version == 1
-            && matches!(loaded.current.country, Availability::Ready { .. })
-            && matches!(loaded.current.city, Availability::Ready { .. })
+            && matches!(loaded.current.cities, Availability::Ready { .. })
             && facts::location_report(app).is_none(),
         "Loaded dataset must remain unaccepted behind its gate",
     )?;

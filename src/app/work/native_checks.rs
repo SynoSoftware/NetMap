@@ -91,7 +91,6 @@ impl LocationLoad {
 /// Load the real reader shared by production origin and Scene workers. Only the
 /// owned availability replies wait at the gate; no UI thread locks the reader.
 pub(crate) fn load_locations(app: &Application) -> io::Result<LocationLoad> {
-    let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
     let data = super::super::data_directory()?;
     let mut work = app.work.borrow_mut();
     let endpoint = app.wake.get();
@@ -104,7 +103,7 @@ pub(crate) fn load_locations(app: &Application) -> io::Result<LocationLoad> {
         let loaded = (|| -> std::result::Result<LoadedLocations, String> {
             let mut geo = geolocation.lock().map_err(|error| error.to_string())?;
             let previous = geo.report();
-            let current = geo.load(&assets, &data);
+            let current = geo.load(&data);
             let lookup = |address: &str| {
                 geo.find(address.parse().unwrap())
                     .map_err(|error| error.to_string())?

@@ -1,2 +1,7 @@
+# Every Cargo command builds for the scripts' target, so a plain `cargo test`
+# reuses the scripts' build instead of writing a second one to target\debug.
+[build]
+target = "x86_64-pc-windows-msvc"
+
 [target.x86_64-pc-windows-msvc]
 rustflags = ["-C", "target-feature=+crt-static"]

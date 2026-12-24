@@ -269,7 +269,7 @@ impl Host {
                 // The whole world leaves nothing to pan. Over a closer view, the
                 // top of the window or Shift still moves the window.
                 if !self.moving()
-                    && (self.app.map.viewport().zoom <= 1.0
+                    && (self.app.map.viewport().fitted()
                         || self.map_point(window, lparam, false).Y < TITLE
                         || wparam.0 & MK_SHIFT.0 as usize != 0)
                 {

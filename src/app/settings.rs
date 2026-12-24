@@ -1,3 +1,4 @@
+use super::Problem;
 use crate::geography::Point;
 
 mod shortcut;
@@ -64,7 +65,7 @@ pub enum Phase {
 pub struct Settings {
     pub committed: Preferences,
     pub phase: Phase,
-    pub error: Option<String>,
+    pub error: Option<Problem>,
     generation: u64,
 }
 
@@ -86,7 +87,12 @@ impl Settings {
         }
         match result {
             Ok(preferences) => self.committed = preferences,
-            Err(error) => self.error = Some(format!("Could not read preferences: {error}")),
+            Err(error) => {
+                self.error = Some(Problem {
+                    title: "Your settings could not be read",
+                    text: error.to_string(),
+                })
+            }
         }
         self.phase = Phase::Ready;
     }
@@ -115,7 +121,12 @@ impl Settings {
                 self.committed = preferences;
                 self.error = None;
             }
-            Err(error) => self.error = Some(format!("Could not save preferences: {error}")),
+            Err(error) => {
+                self.error = Some(Problem {
+                    title: "Your settings could not be saved",
+                    text: error.to_string(),
+                })
+            }
         }
         true
     }

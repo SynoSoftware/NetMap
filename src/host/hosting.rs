@@ -37,7 +37,7 @@ impl Host {
         }
         self.save_window_placement();
         if let Err(error) = self.restore_fullscreen() {
-            self.hosting_error(error.to_string());
+            self.hosting_error("The window could not be restored", &error.to_string());
         }
         // SAFETY: Hides only our own window. Its icon opens it again.
         unsafe {
@@ -95,7 +95,6 @@ impl Host {
             ids::IDM_CAPTURE if self.app.capturing() => {}
             ids::IDM_CAPTURE => self.app.start_capture(),
             ids::IDM_GET_CITY => self.app.download_city(),
-            ids::IDM_CANCEL_CITY => self.app.cancel_city(),
             ids::IDM_DISPLAY_FIRST..=ids::IDM_DISPLAY_LAST => {
                 let index = usize::from(id - ids::IDM_DISPLAY_FIRST);
                 let Some(display) = self.displays.borrow().get(index).cloned() else {
@@ -132,7 +131,7 @@ impl Host {
             && let Err(error) = self.show_tray()
         {
             self.open_map();
-            self.hosting_error(error.to_string());
+            self.hosting_error("The map could not go on the desktop", &error.to_string());
             return;
         }
         self.app.hover_map(None);
@@ -187,7 +186,7 @@ impl Host {
         if let Err(error) = result {
             self.leave_desktop();
             self.open_map();
-            self.hosting_error(error);
+            self.hosting_error("The map could not go on the desktop", &error);
         }
     }
 
@@ -213,7 +212,7 @@ impl Host {
         if let Some(attached) = attached
             && let Err(error) = attached.detach()
         {
-            self.hosting_error(error.to_string());
+            self.hosting_error("The map could not leave the desktop", &error.to_string());
         }
         self.desktop_monitor.take();
         self.app.set_background(false);
@@ -335,11 +334,8 @@ impl Host {
             "Whole-PC capture",
             self.app.capturing(),
         ));
-        // Without this data, the map shows countries in place of cities.
-        if self.app.can_cancel_city() {
-            items.push(command(ids::IDM_CANCEL_CITY, "Cancel city download", false));
-        } else if self.app.can_download_city() && !self.app.city_available() {
-            items.push(command(ids::IDM_GET_CITY, "Get city data", false));
+        if let Some(label) = self.app.city_command() {
+            items.push(command(ids::IDM_GET_CITY, label, false));
         }
         items.extend([menu::Item::Separator, command(ids::IDM_EXIT, "Exit", false)]);
         if let Err(error) = menu::open(
@@ -349,7 +345,7 @@ impl Host {
             items,
             at,
         ) {
-            self.hosting_error(error.to_string());
+            self.hosting_error("The menu could not open", &error.to_string());
         }
     }
 
@@ -379,14 +375,14 @@ impl Host {
             return;
         }
         if let (Some(problem), Some(tray)) = (&problem, self.tray.get()) {
-            let _ = tray.error(problem);
+            let _ = tray.error(problem.title, &problem.text);
         }
         self.reported.replace(problem);
     }
 
-    pub(super) fn hosting_error(&self, message: String) {
+    pub(super) fn hosting_error(&self, title: &str, message: &str) {
         if let Some(tray) = self.tray.get() {
-            let _ = tray.error(&message);
+            let _ = tray.error(title, message);
         }
     }
 

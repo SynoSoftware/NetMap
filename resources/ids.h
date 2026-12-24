@@ -1,6 +1,5 @@
 #define IDM_EXIT 101
 #define IDM_GET_CITY 105
-#define IDM_CANCEL_CITY 106
 #define IDM_DESKTOP 111
 #define IDM_OPEN_MAP 112
 #define IDM_CAPTURE 119

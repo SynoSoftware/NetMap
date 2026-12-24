@@ -1200,9 +1200,12 @@ one menu, which a right-click on the map or on the tray icon opens. Esc closes t
 window, and the map returns to the desktop. Only Exit stops NetMap. Pointing at a
 place, or choosing it with the arrow keys, shows its facts in a small card.
 
-The map shows places in Cities detail. City data is a separate download, so the
-menu offers Get city data until it is installed and Cancel city download while it
-runs. Countries detail stays available in the preferences file.
+The map shows places in Cities detail. NetMap downloads the city data by itself
+when it has none, and again after a failure when the network changes. The menu
+then also offers Get city data. Once the data is more than a month old, the menu
+offers Update city data. While data arrives, the line under the speeds shows the
+progress in place of the counts. The screen saver never downloads. Countries
+detail stays available in the preferences file.
 
 A compact summary reports observed connections, those transferring measured
 bytes and those with map locations. Its scope is the accepted whole-PC snapshot;
@@ -1217,9 +1220,9 @@ traffic in their descriptions; do not label a closed flow as a live socket.
 | No current or retained observations | The normal world map and a zero-connection summary; no fabricated markers or animated activity. |
 | Origin unavailable | Located destinations remain visible, arcs are omitted and the map describes the missing origin. |
 | Some endpoints cannot be located | The valid map remains usable; the summary accounts for unmapped observations. |
-| City data absent | Countries works; Cities is disabled and Get city data is available, matching the source. |
 | Collection lacks access or has lost events | The map remains usable with an accurate coverage state; incomplete rates are not presented as complete measurements. |
-| Required map/country asset is damaged or missing | A concise failure identifies the missing resource; no silent substitute map/provider is used. |
+| No city data | The world and the speeds show, without places. The line under the speeds shows the download, or that there is no city data yet. |
+| Required map asset is damaged or missing | A concise failure identifies the missing resource; no silent substitute map/provider is used. |
 
 ### Connection visibility and traffic
 
@@ -1268,17 +1271,17 @@ the source map; its spatial landing fade, projection and navigation remain.
 
 ### Distribution and saved data
 
-Stage 1 distributes the release executable with `assets/world.bin`, country MMDB
-and required notices/font resources. Keep each asset once; the distribution does
+Stage 1 distributes the release executable with `assets/world.bin` and required
+notices. Keep each asset once; the distribution does
 not depend on the sibling TinyTorrent2 checkout or its build outputs. Save city
 MMDB, settings and download temporaries under `%LOCALAPPDATA%/NetMap`, not beside
 an executable installed in a read-only directory. Save only the chosen window
 placement, view, detail, theme, display, move key, origin and visibility durations; live
 connection history is not persisted. Screensaver packaging is stage 2 work.
 
-Use the existing monthly country-data acquisition policy when preparing a
-distribution. Runtime city updates download/unpack to a temporary file and
-validate it before installation. Keep the previous
+A distribution holds no location data, because DB-IP deletes each month's file
+after some weeks. NetMap downloads and unpacks city data to a temporary file and
+validates it before installation. Keep the previous
 usable dataset on failure and invalidate lookups only when a new version is
 installed. Never reload the MMDB or world geometry for each connection sample.
 
@@ -1413,7 +1416,7 @@ connection facts belong in the observation mapping, not scattered renderer forks
 ### Origin and viewport
 
 When the origin changes, a nonfitted view keeps the same geographic centre and
-zoom, subject to the existing vertical bounds. A fitted overview stays fitted
+zoom. A fitted overview stays fitted
 and follows the current origin's central meridian. Finish any active drag at
 its current view and clear transient hover before applying the change.
 
@@ -1451,7 +1454,12 @@ restore the view from before that change.
 - Left-drag pans after the Windows drag distance, with pointer capture and
   the pan cursor only while dragging. Escape/capture loss restores the prior
   view when cancelling. A drag does not inspect a location.
-- Preserve endless horizontal pan, vertical constraints, geographic centre on
+- Zoom never moves the map to hide empty space. The place under the pointer stays
+  where it is, and nothing shows beyond a pole. A pan adds no empty space. With
+  the pointer beyond a pole, that pole stays where it is.
+- Repeat the world, with its lights and arcs, to both edges of a view wider than
+  one turn of longitude.
+- Preserve endless horizontal pan, geographic centre on
   resize and direct input without added easing. Connection/location updates do
   not recenter the view; origin changes follow [Origin and viewport](#origin-and-viewport).
 - Preserve Plus/Minus with or without Ctrl, main-keyboard/numpad handling,
@@ -1575,12 +1583,13 @@ must not request elevation. The collector implementation remains shared.
 
 ### Geolocation and origin
 
-- Use the same DB-IP Lite country/city MMDB data family as TinyTorrent2. Country
-  data is available locally; city data is optional, with the same fallback and
-  disabled-Cities behavior. Lookups reflect the installed dataset version.
+- Use DB-IP City Lite, from the MMDB data family that TinyTorrent2 uses, and no
+  country data. City data holds every country that the country data holds, and the
+  map is NetMap's whole purpose, so NetMap gets the larger data by itself.
+  Lookups reflect the installed dataset version.
 - Include existing attribution and monthly provenance. Endpoint lookup stays
-  local. Installing/updating city data is an explicit action and retains the
-  previous usable dataset on failure.
+  local. Installing or updating city data retains the previous usable dataset on
+  failure.
 - TinyTorrent2 gets its public origin address from its engine. NetMap's default
   overview obtains the current public egress address with one HTTPS request to
   https://api64.ipify.org, then geolocates it locally. Run this on startup and a

@@ -21,7 +21,6 @@ $payload = Join-Path $output $name
 New-Item -ItemType Directory -Path $payload | Out-Null
 Copy-Item -LiteralPath $executable -Destination (Join-Path $payload 'netmap.exe')
 Copy-Item -LiteralPath $executable -Destination (Join-Path $payload 'netmap.scr')
-Copy-Item -LiteralPath (Join-Path $ProjectRoot 'README.md') -Destination $payload
 Copy-Item -LiteralPath (Join-Path $ProjectRoot 'installer/notices') -Destination $payload -Recurse
 
 Copy-ProjectAssets -Destination (Join-Path $payload 'assets') -AllowMissing:$Scaffold

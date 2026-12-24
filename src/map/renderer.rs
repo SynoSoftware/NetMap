@@ -15,7 +15,6 @@ use std::{
 use windows::Win32::{
     Foundation::D2DERR_RECREATE_TARGET,
     Graphics::{
-        Direct2D::{Common::D2D_RECT_F, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE},
         Dxgi::{DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET},
         Gdi::InvalidateRect,
     },
@@ -428,30 +427,11 @@ impl Target {
             })?;
             picture.finish(drawn);
         }
-        // The picture repeats the map beyond one turn of longitude for a moving
-        // view. The window shows one turn around its center.
-        let turn = 180.0 * view.axis_scale().X;
-        // SAFETY: BeginDraw is live, and the clip is popped before returning.
-        unsafe {
-            device.context.PushAxisAlignedClip(
-                &D2D_RECT_F {
-                    left: view.offset.X - turn,
-                    top: 0.0,
-                    right: view.offset.X + turn,
-                    bottom: view.size.Y,
-                },
-                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-            );
-        }
         picture.draw(device, &picture.land, view);
-        let lights = self.routes.draw_lights(device, prepared);
+        self.routes.draw_lights(device, prepared)?;
         picture.draw(device, &picture.arcs, view);
         self.routes.draw_pointed(device, prepared);
-        // SAFETY: This pops the clip pushed above.
-        unsafe {
-            device.context.PopAxisAlignedClip();
-        }
-        lights
+        Ok(())
     }
 }
 

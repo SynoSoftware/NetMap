@@ -405,13 +405,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Starts a DB-IP HTTPS transfer and cancels after the first chunk"]
+    #[ignore = "Starts an HTTPS transfer from GitHub and cancels after the first chunk"]
     fn cancellation_between_chunks_retains_inputs_until_handle_closing() {
         let cancelled = AtomicBool::new(false);
         let mut output = Vec::new();
         let result = download(
-            "download.db-ip.com",
-            "/free/dbip-country-lite-2026-10.mmdb.gz",
+            "raw.githubusercontent.com",
+            "/SynoSoftware/NetMap/main/assets/world.bin",
             &mut output,
             16 * 1024 * 1024,
             &cancelled,

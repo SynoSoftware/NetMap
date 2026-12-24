@@ -11,6 +11,7 @@ use std::{
     net::IpAddr,
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    time::{Duration, SystemTime},
 };
 use windows::Win32::{
     Foundation::{FILETIME, SYSTEMTIME},
@@ -31,28 +32,29 @@ pub struct Location {
 #[derive(Clone, Debug)]
 pub enum Availability {
     Missing,
-    Ready { built: Box<str> },
+    Ready { month: Box<str>, built: SystemTime },
     Failed(String),
+}
+
+impl Availability {
+    /// Whether DB-IP has a newer month. It publishes on the first of each one.
+    pub fn outdated(&self, now: SystemTime) -> bool {
+        const LONGEST_MONTH: Duration = Duration::from_hours(32 * 24);
+        matches!(self, Self::Ready { built, .. }
+            if now.duration_since(*built).is_ok_and(|age| age > LONGEST_MONTH))
+    }
 }
 
 #[derive(Clone, Debug)]
 pub struct Report {
     pub version: u64,
-    pub country: Availability,
-    pub city: Availability,
+    pub cities: Availability,
 }
 
 #[derive(Default)]
 pub struct Geolocation {
-    countries: Dataset,
     cities: Dataset,
     version: u64,
-}
-
-#[derive(Clone, Copy)]
-enum Kind {
-    Country,
-    City,
 }
 
 #[derive(Default)]
@@ -87,11 +89,11 @@ struct Database {
     // life. Drop the reader before releasing this guard, including replacement.
     _file: File,
     path: PathBuf,
-    built: Box<str>,
+    month: Box<str>,
 }
 
 impl Database {
-    fn open(path: &Path, kind: Kind) -> io::Result<Self> {
+    fn open(path: &Path) -> io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ.0)
@@ -100,11 +102,8 @@ impl Database {
         // opened incompatible writer also prevents this open from succeeding.
         let mapping = unsafe { Mmap::map(&file)? };
         let reader = Reader::from_source(mapping).map_err(invalid)?;
-        let expected = match kind {
-            Kind::Country => "DBIP-Country-Lite",
-            Kind::City => "DBIP-City-Lite",
-        };
-        if reader.metadata().database_type != expected || reader.metadata().build_epoch == 0 {
+        if reader.metadata().database_type != "DBIP-City-Lite" || reader.metadata().build_epoch == 0
+        {
             return Err(invalid("Unexpected DB-IP dataset type or build date"));
         }
         let ticks = reader
@@ -122,18 +121,19 @@ impl Database {
         // validates the metadata timestamp without loading a date/time framework.
         unsafe { FileTimeToSystemTime(&time, &mut date) }
             .map_err(|error| invalid(error.to_string()))?;
-        let built = format!("{:04}-{:02}", date.wYear, date.wMonth).into_boxed_str();
+        let month = format!("{:04}-{:02}", date.wYear, date.wMonth).into_boxed_str();
         Ok(Self {
             reader,
             _file: file,
             path: path.into(),
-            built,
+            month,
         })
     }
 
     fn availability(&self) -> Availability {
         Availability::Ready {
-            built: self.built.clone(),
+            month: self.month.clone(),
+            built: SystemTime::UNIX_EPOCH + Duration::from_secs(self.reader.metadata().build_epoch),
         }
     }
 }
@@ -145,8 +145,7 @@ fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Er
 impl Geolocation {
     /// All file/mapping access belongs on registered workers. UI code receives
     /// owned locations and this availability report, never a mapped reader.
-    pub fn load(&mut self, assets: &Path, data: &Path) -> Report {
-        self.countries = load(&assets.join("country.mmdb"), Kind::Country);
+    pub fn load(&mut self, data: &Path) -> Report {
         self.cities = load_city(data);
         self.version += 1;
         self.report()
@@ -155,74 +154,51 @@ impl Geolocation {
     pub fn report(&self) -> Report {
         Report {
             version: self.version,
-            country: self.countries.availability(),
-            city: self.cities.availability(),
+            cities: self.cities.availability(),
         }
     }
 
     pub fn find(&self, address: IpAddr) -> io::Result<Option<Location>> {
-        let country = self
-            .countries
-            .database()
-            .map(|db| {
-                db.reader
-                    .lookup(address)
-                    .and_then(|record| record.decode::<geoip2::Country>())
-            })
-            .transpose()
-            .map_err(invalid)?
-            .flatten();
-        let city = self
-            .cities
-            .database()
-            .map(|db| {
-                db.reader
-                    .lookup(address)
-                    .and_then(|record| record.decode::<geoip2::City>())
-            })
-            .transpose()
-            .map_err(invalid)?
-            .flatten();
-        let country = country
-            .as_ref()
-            .map(|record| &record.country)
-            .filter(|country| country.iso_code.is_some())
-            .or_else(|| city.as_ref().map(|record| &record.country));
-        let Some(country) = country else {
+        let Some(database) = self.cities.database() else {
             return Ok(None);
         };
-        let Some(code) = country.iso_code else {
+        let record = database
+            .reader
+            .lookup(address)
+            .and_then(|record| record.decode::<geoip2::City>())
+            .map_err(invalid)?;
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        let Some(code) = record.country.iso_code else {
             return Ok(None);
         };
         if code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_uppercase()) {
             return Err(invalid("Invalid country code"));
         }
-        let point = city.as_ref().and_then(|city| {
-            let latitude = city.location.latitude?;
-            let longitude = city.location.longitude?;
-            (latitude.is_finite()
-                && longitude.is_finite()
-                && (-90.0..=90.0).contains(&latitude)
-                && (-180.0..=180.0).contains(&longitude))
-            .then_some(Point {
+        let place = &record.location;
+        let point = place
+            .latitude
+            .zip(place.longitude)
+            .map(|(latitude, longitude)| Point {
                 latitude,
                 longitude,
             })
-        });
+            .filter(|point| {
+                (-90.0..=90.0).contains(&point.latitude)
+                    && (-180.0..=180.0).contains(&point.longitude)
+            });
         Ok(Some(Location {
             code: code.into(),
-            country: country.names.english.unwrap_or(code).into(),
-            city: city
-                .as_ref()
-                .and_then(|city| city.city.names.english)
-                .map(Into::into),
+            country: record.country.names.english.unwrap_or(code).into(),
+            city: record.city.names.english.map(Into::into),
             point,
         }))
     }
 }
 
-fn load(path: &Path, kind: Kind) -> Dataset {
-    match Database::open(path, kind) {
+fn load(path: &Path) -> Dataset {
+    match Database::open(path) {
         Ok(database) => Dataset::Ready(Box::new(database)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Dataset::Missing,
         Err(error) => Dataset::Failed(error.to_string()),
@@ -230,7 +206,7 @@ fn load(path: &Path, kind: Kind) -> Dataset {
 }
 
 fn load_city(directory: &Path) -> Dataset {
-    let current = load(&directory.join("city.mmdb"), Kind::City);
+    let current = load(&directory.join("city.mmdb"));
     if matches!(current, Dataset::Ready(_)) {
         return current;
     }
@@ -257,7 +233,7 @@ fn load_city(directory: &Path) -> Dataset {
         .collect::<Vec<_>>();
     backups.sort_unstable_by_key(|(stamp, _)| std::cmp::Reverse(*stamp));
     for (_, path) in backups {
-        if let ready @ Dataset::Ready(_) = load(&path, Kind::City) {
+        if let ready @ Dataset::Ready(_) = load(&path) {
             return ready;
         }
     }
@@ -269,38 +245,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundled_country_data_is_mapped_and_does_not_invent_city_coordinates() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/country.mmdb");
-        let countries = Database::open(&path, Kind::Country).unwrap();
-        assert_eq!(
-            countries.reader.metadata().database_type,
-            "DBIP-Country-Lite"
-        );
-        countries.reader.verify().unwrap();
-        let geo = Geolocation {
-            countries: Dataset::Ready(Box::new(countries)),
-            cities: Dataset::Missing,
-            version: 1,
+    fn data_is_outdated_once_the_next_month_is_out() {
+        let built = SystemTime::UNIX_EPOCH + Duration::from_hours(24 * 20_000);
+        let ready = Availability::Ready {
+            month: "2024-10".into(),
+            built,
         };
-        let location = geo.find("8.8.8.8".parse().unwrap()).unwrap().unwrap();
-        assert_eq!(&*location.code, "US");
-        assert!(location.point.is_none() && location.city.is_none());
-        // A live mapping must reject writable opens rather than merely trusting
-        // every future caller to keep the backing bytes immutable.
-        drop(geo);
-        let temporary = std::env::temp_dir().join(format!(
-            "netmap-country-{}-{}.mmdb",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::copy(&path, &temporary).unwrap();
-        let mapped = Database::open(&temporary, Kind::Country).unwrap();
-        assert!(OpenOptions::new().write(true).open(&temporary).is_err());
-        drop(mapped);
-        assert!(OpenOptions::new().write(true).open(&temporary).is_ok());
-        std::fs::remove_file(temporary).unwrap();
+        assert!(!ready.outdated(built + Duration::from_hours(24 * 31)));
+        assert!(ready.outdated(built + Duration::from_hours(24 * 33)));
+        // A clock behind the data, and data that is not there, need no update.
+        assert!(!ready.outdated(SystemTime::UNIX_EPOCH));
+        assert!(!Availability::Missing.outdated(built));
     }
 }

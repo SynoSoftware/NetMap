@@ -6,12 +6,15 @@ Built in Rust with Win32, porting TinyTorrent2's map without its UI framework.
 **Current state: both stages implemented; acceptance remains open.**
 NetMap starts as the desktop background, behind the icons. The tray icon's menu
 holds every command: open the map in a window, move it on the desktop, choose the
-display, get city data, start whole-PC capture, change the move key, and Exit.
+display, start whole-PC capture, change the move key, and Exit.
+NetMap downloads its city data (about 60 MB, from DB-IP) when it has none. When
+that data is more than a month old, the menu also offers Update city data.
 Arcs lead from this PC to the places it talks to. A thicker arc carries more
 traffic; its color shows whether this PC mostly receives or sends. The speeds and
 the connection and country counts stand in the corner.
 
-The window has no bars or buttons. Drag pans, the wheel and Plus/Minus zoom,
+The window has no bars or buttons. Drag moves the window while the whole world
+shows, and otherwise pans. The wheel zooms around the pointer, Plus/Minus zoom,
 Ctrl+Arrow pans and Ctrl+0 fits. Pointing at a place, or the
 arrow keys, shows its facts. Esc puts the map back on the desktop. The map follows
 Windows' light or dark colors, High Contrast and reduced motion.
@@ -61,7 +64,6 @@ may download the pinned Rust toolchain and locked crates.
 Run from the project root (the scripts also work from other working directories):
 
 ```powershell
-pwsh -File .\scripts\prepare-assets.ps1
 pwsh -File .\scripts\build.ps1
 pwsh -File .\scripts\build.ps1 -Configuration Release
 pwsh -File .\scripts\check.ps1
@@ -79,12 +81,12 @@ and puts the program in `artifacts\github`. The repository is public, so what it
 sends is public too. Name each new untracked file with `-Add`; `-DryRun` lists
 them and sends nothing.
 
-Asset preparation downloads and verifies the country database pinned in
-`assets/country.json`. It runs separately from builds and checks.
 Build copies available runtime assets beside the executable and prints its path.
 Scripts use `--locked` and the x64 MSVC target;
 Cargo.toml/Cargo.lock own dependencies and `scripts/common.ps1` owns the scripted
-target. `CARGO_TARGET_DIR` is respected through Cargo metadata. Direct Cargo use:
+target. `.cargo/config.toml` makes it Cargo's default target too, so direct
+Cargo commands reuse the scripts' build. `CARGO_TARGET_DIR` is respected
+through Cargo metadata. Direct Cargo use:
 
 ```powershell
 cargo build --locked --target x86_64-pc-windows-msvc

@@ -28,7 +28,7 @@ pub(crate) mod native_checks;
 #[derive(Clone, Debug)]
 pub enum Phase {
     Downloading { bytes: u64, total: Option<u64> },
-    Unpacking { bytes: u64 },
+    Unpacking,
     Validating,
     Installing,
 }
@@ -177,6 +177,7 @@ pub fn build(
     output.sync_all()?;
     drop(output);
     check_cancel(cancelled)?;
+    progress(Phase::Unpacking);
     let mut decoder = GzDecoder::new(File::open(&archive.path)?);
     let (mut output, candidate) = Candidate::create(directory.join(format!("{name}.mmdb.tmp")))?;
     let mut buffer = [0u8; 64 * 1024];
@@ -196,7 +197,6 @@ pub fn build(
             .into());
         }
         output.write_all(&buffer[..count])?;
-        progress(Phase::Unpacking { bytes: total });
     }
     check_cancel(cancelled)?;
     output.sync_all()?;
@@ -210,7 +210,7 @@ pub fn build(
 }
 
 fn validate(candidate: &Candidate) -> io::Result<()> {
-    let database = Database::open(&candidate.path, Kind::City)?;
+    let database = Database::open(&candidate.path)?;
     database.reader.verify().map_err(invalid)
 }
 
@@ -254,7 +254,7 @@ impl Geolocation {
         .and_then(|_| {
             #[cfg(test)]
             native_checks::after_replace(&target, &backup)?;
-            Database::open(&target, Kind::City)
+            Database::open(&target)
         });
         match replaced {
             Ok(database) => {
@@ -282,7 +282,7 @@ impl Geolocation {
                         )
                     }
                     .is_ok();
-                    self.cities = load(if restored { &target } else { &backup }, Kind::City);
+                    self.cities = load(if restored { &target } else { &backup });
                 } else {
                     self.cities = Dataset::Failed(error.to_string());
                 }
@@ -335,14 +335,13 @@ mod tests {
         let target = directory.join("city.mmdb");
         std::fs::copy(&source, &target).unwrap();
         let mut geo = Geolocation {
-            cities: load(&target, Kind::City),
-            countries: Dataset::Missing,
+            cities: load(&target),
             version: 41,
         };
         let address = "8.8.8.8".parse().unwrap();
         let before = geo.find(address).unwrap();
         assert!(before.as_ref().unwrap().point.is_some());
-        let blocker = Database::open(&target, Kind::City).unwrap();
+        let blocker = Database::open(&target).unwrap();
         let path = directory.join("city-1-1.mmdb.tmp");
         std::fs::copy(&source, &path).unwrap();
         assert!(geo.install(Candidate { path }, &directory).is_err());
@@ -355,8 +354,8 @@ mod tests {
         drop(geo);
         std::fs::remove_file(&target).unwrap();
         let mut restarted = Geolocation::default();
-        let report = restarted.load(&directory.join("absent-assets"), &directory);
-        assert!(matches!(report.city, Availability::Ready { .. }));
+        let report = restarted.load(&directory);
+        assert!(matches!(report.cities, Availability::Ready { .. }));
         assert_eq!(restarted.find(address).unwrap(), before);
         let path = directory.join("city-1-2.mmdb.tmp");
         std::fs::copy(&source, &path).unwrap();

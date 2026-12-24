@@ -48,12 +48,13 @@ impl Viewport {
 
     pub fn geographic_center(&self) -> Point {
         Point {
-            latitude: -f64::from(self.center.Y),
+            // Zooming can put the empty space beyond a pole in the middle.
+            latitude: -f64::from(self.center.Y).clamp(-90.0, 90.0),
             longitude: f64::from(wrap(self.center.X + self.meridian, 0.0)),
         }
     }
 
-    /// Puts a place in the middle, as far as the edges of the world allow.
+    /// Puts a place in the middle.
     pub fn show(&mut self, center: Point, zoom: f32) {
         self.set_view(zoom, project(center, self.meridian));
     }
@@ -95,6 +96,13 @@ impl Viewport {
 
     pub fn to_map(self, point: Vector2) -> Vector2 {
         (point - self.offset) / self.axis_scale() + self.center
+    }
+
+    /// Where a place is on the screen in each drawn turn of the world. A wide
+    /// window shows more than one.
+    pub fn copies(&self, point: Point) -> [Vector2; 3] {
+        let place = self.coordinates(point);
+        [-360.0, 0.0, 360.0].map(|turn| self.to_screen(place + Vector2::new(turn, 0.0)))
     }
 
     /// This view with `margin` DIPs more of the map beyond each edge.
@@ -148,46 +156,77 @@ impl Viewport {
         self.meridian = meridian;
     }
 
-    fn constrain(&self, zoom: f32, mut center: Vector2) -> Vector2 {
-        let limit = if self.scale > 0.0 {
+    /// The farthest latitude in the middle that leaves no empty space beyond a
+    /// pole.
+    fn limit(&self, zoom: f32) -> f32 {
+        if self.scale > 0.0 {
             (90.0 - self.offset.Y / (self.scale * zoom)).max(0.0)
         } else {
             0.0
-        };
-        center.X = wrap(center.X, 0.0);
-        center.Y = center.Y.clamp(-limit, limit);
-        center
+        }
+    }
+
+    /// The horizontal scale for a latitude in the middle. Empty space beyond a
+    /// pole does not count, because it would squeeze the world.
+    fn ratio(&self, zoom: f32, latitude: f32) -> f32 {
+        let limit = self.limit(zoom);
+        f64::from(latitude.clamp(-limit, limit)).to_radians().cos() as f32
     }
 
     fn set_view(&mut self, zoom: f32, center: Vector2) {
-        self.center = self.constrain(zoom, center);
+        self.center = Vector2::new(wrap(center.X, 0.0), center.Y);
         self.zoom = zoom;
-        self.ratio = f64::from(self.center.Y).to_radians().cos() as f32;
+        self.ratio = self.ratio(zoom, center.Y);
     }
 
     pub(super) fn restore(&mut self, center: Vector2, ratio: f32) {
-        self.center = self.constrain(self.zoom, center);
+        self.center = center;
         self.ratio = ratio;
     }
 
-    pub fn zoom_at(&mut self, factor: f32, anchor: Vector2) {
+    /// Zooms and keeps the place at `anchor` where it is, even when that leaves
+    /// empty space beyond a pole. An anchor in that space keeps the pole in
+    /// place, so the world never leaves the window.
+    pub fn zoom_at(&mut self, factor: f32, mut anchor: Vector2) {
         if self.scale <= 0.0 {
             return;
         }
         let zoom = (self.zoom * factor).clamp(1.0, MAX_ZOOM);
-        if zoom != self.zoom {
-            self.hold(zoom, self.to_map(anchor), anchor);
+        if zoom == self.zoom {
+            return;
+        }
+        let mut point = self.to_map(anchor);
+        if point.Y.abs() > 90.0 {
+            point.Y = point.Y.clamp(-90.0, 90.0);
+            anchor.Y = self.to_screen(point).Y;
+        }
+        self.place(zoom, point, anchor, f32::INFINITY);
+        // Zooming in and out at one spot ends at the whole world again, apart
+        // from rounding.
+        if zoom == 1.0 && (self.center * self.scale).length_squared() < 0.25 {
+            self.fit();
         }
     }
 
+    /// Moves the map until `point` is at `anchor`, but adds no empty space
+    /// beyond a pole.
     pub fn hold(&mut self, zoom: f32, point: Vector2, anchor: Vector2) {
-        if self.scale <= 0.0 {
-            return;
+        self.hold_from(self.center, zoom, point, anchor);
+    }
+
+    /// The same for a move that began with `start` in the middle.
+    pub(super) fn hold_from(&mut self, start: Vector2, zoom: f32, point: Vector2, anchor: Vector2) {
+        if self.scale > 0.0 {
+            let limit = self.limit(zoom).max(start.Y.abs());
+            self.place(zoom, point, anchor, limit);
         }
-        let mut center = self.constrain(zoom, point - (anchor - self.offset) / (self.scale * zoom));
-        let ratio = f64::from(center.Y).to_radians().cos() as f32;
-        center.X = point.X - (anchor.X - self.offset.X) / (self.scale * zoom * ratio);
-        self.set_view(zoom, center);
+    }
+
+    fn place(&mut self, zoom: f32, point: Vector2, anchor: Vector2, limit: f32) {
+        let moved = (anchor - self.offset) / (self.scale * zoom);
+        let latitude = (point.Y - moved.Y).clamp(-limit, limit);
+        let longitude = point.X - moved.X / self.ratio(zoom, latitude);
+        self.set_view(zoom, Vector2::new(longitude, latitude));
     }
 
     pub fn pan(&mut self, delta: Vector2) {
@@ -269,6 +308,47 @@ mod tests {
         view.zoom_at(4.0, anchor);
         near(view.to_screen(map_point), anchor);
         near(view.to_map(anchor), map_point);
+    }
+
+    #[test]
+    fn zooming_out_near_a_pole_keeps_the_pointed_place_and_shows_empty_space() {
+        let mut view = view();
+        let start = view;
+        let anchor = Vector2::new(300.0, 80.0);
+        let point = view.to_map(anchor);
+        for factor in [1.25, 1.25, 1.25, 0.8, 0.8, 0.8] {
+            view.zoom_at(factor, anchor);
+            near(view.to_screen(point), anchor);
+        }
+        assert!(view == start);
+
+        // The whole world shows again around another place.
+        view.zoom_at(4.0, Vector2::new(640.0, 40.0));
+        let anchor = Vector2::new(640.0, 700.0);
+        let point = view.to_map(anchor);
+        view.zoom_at(0.25, anchor);
+        near(view.to_screen(point), anchor);
+        assert!(view.to_map(Vector2::zero()).Y < -90.0);
+
+        // A pan cannot add to the empty space, and it never jumps.
+        let latitude = view.center.Y;
+        view.pan(Vector2::new(0.0, 100.0));
+        assert_eq!(view.center.Y, latitude);
+        view.pan(Vector2::new(0.0, -1.0));
+        assert!((view.center.Y - latitude - 1.0 / view.scale).abs() < 0.001);
+    }
+
+    #[test]
+    fn zooming_over_empty_space_keeps_the_world_in_the_window() {
+        let mut view = Viewport::default();
+        view.resize(1000.0, 1000.0);
+        let anchor = Vector2::new(500.0, 5.0);
+        let pole = view.to_screen(Vector2::new(0.0, -90.0));
+        assert!(pole.Y > anchor.Y);
+        for _ in 0..30 {
+            view.zoom_at(1.25, anchor);
+            assert!((view.to_screen(Vector2::new(0.0, -90.0)).Y - pole.Y).abs() < 0.1);
+        }
     }
 
     #[test]

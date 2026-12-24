@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $BuildTarget = 'x86_64-pc-windows-msvc'
-$RuntimeAssets = @('world.bin', 'country.mmdb', 'Attribution.md')
+$RuntimeAssets = @('world.bin', 'Attribution.md')
 
 function Copy-ProjectAssets {
     param([Parameter(Mandatory)][string] $Destination, [switch] $AllowMissing)
@@ -25,6 +25,7 @@ function Invoke-Cargo {
 
     Push-Location -LiteralPath $ProjectRoot
     try {
+        Remove-StaleBuild
         & cargo @Arguments | Out-Host
         if ($LASTEXITCODE -ne 0) {
             throw "cargo $($Arguments -join ' ') failed (exit $LASTEXITCODE)."
@@ -33,6 +34,23 @@ function Invoke-Cargo {
     finally {
         Pop-Location
     }
+}
+
+# A new toolchain rebuilds every artifact under new file names and Cargo never
+# deletes the old ones, so each toolchain change would leave a full stale build
+# behind. Cleaning first costs nothing, because everything rebuilds anyway.
+# Runs in the project root, where rust-toolchain.toml selects the toolchain.
+function Remove-StaleBuild {
+    $directory = (Get-Project).TargetDirectory
+    $record = Join-Path $directory 'toolchain.txt'
+    $toolchain = (& rustc -vV) -join "`n"
+    if ($LASTEXITCODE -ne 0) { throw 'Could not read the Rust toolchain version.' }
+    if ((Test-Path -LiteralPath $record) -and (Get-Content -LiteralPath $record -Raw) -ne $toolchain) {
+        & cargo clean | Out-Host
+        if ($LASTEXITCODE -ne 0) { throw "cargo clean failed (exit $LASTEXITCODE)." }
+    }
+    New-Item -ItemType Directory -Path $directory -Force | Out-Null
+    Set-Content -LiteralPath $record -Value $toolchain -NoNewline
 }
 
 function Get-Project {

@@ -148,7 +148,7 @@ fn rollback(host: &Host, initial: work::Readback) -> Result<()> {
     gate.release();
     finish_city(host)?;
     require(
-        host.app.city_status().is_some(),
+        host.app.problem().is_some(),
         "Missing target did not produce the actual installer reopen error",
     )?;
     let restored = read(host, work::Read::Current)?;
@@ -163,7 +163,7 @@ fn rollback(host: &Host, initial: work::Readback) -> Result<()> {
     let retried = read(host, work::Read::Current)?;
     usable(&retried)?;
     require(
-        host.app.city_status().is_none()
+        host.app.problem().is_none()
             && retried.report.version == initial.report.version + 1
             && retried.location == initial.location,
         "Real retry failed to install/reopen and advance the dataset version",
@@ -184,7 +184,8 @@ fn fallback(host: &Host, version: u64) -> Result<()> {
     require(
         checkpoint.displaced.is_none()
             && checkpoint.target.ends_with("city.mmdb")
-            && host.app.city_available(),
+            && facts::location_report(&host.app)
+                .is_some_and(|report| matches!(report.cities, Availability::Ready { .. })),
         "Actual replacement boundary lost its previous ready report",
     )?;
     HELD.with(|slot| *slot.borrow_mut() = Some(gate));
@@ -248,7 +249,7 @@ fn read(host: &Host, action: work::Read) -> Result<work::Readback> {
 
 fn usable(read: &work::Readback) -> Result<()> {
     require(
-        matches!(read.report.city, Availability::Ready { .. })
+        matches!(read.report.cities, Availability::Ready { .. })
             && read
                 .location
                 .as_ref()

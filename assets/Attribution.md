@@ -14,21 +14,18 @@ Population weights do not establish any individual connection's city.
 The geography decoder and viewport port are based on TinyTorrent2's
 `Geography.cs`, `MapViewport.cs` and `MapRenderer.cs` at that revision. Their source-code licence
 is Mozilla Public License 2.0, retained in
-`installer/notices/TinyTorrent2-MPL-2.0.txt`; covered ported files carry that
+`notices/TinyTorrent2-MPL-2.0.txt`; covered ported files carry that
 notice. The original source is at
 [SynoSoftware/TinyTorrent2](https://github.com/SynoSoftware/TinyTorrent2).
 
 ## IP geolocation
 
-IP Geolocation by [DB-IP](https://db-ip.com). The bundled `country.mmdb` is
-DB-IP Country Lite, October 2026, copied from the reference's cached
-`dbip-country-lite-2026-10.mmdb` without changes (8,348,509 bytes). SHA-256:
-`DBD70CCFA2A13627EAF4913D19920A1A229F1B3C5439AC01C509995B6364202A`.
-
-The country dataset and optional city downloads are licensed under
+IP Geolocation by [DB-IP](https://db-ip.com). NetMap downloads DB-IP City Lite to
+the person's profile and ships none of it. The dataset is licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), with the notice in
-`installer/notices/DB-IP.txt`. [Monthly downloads](https://db-ip.com/db/lite.php)
+`notices/DB-IP.txt`. [Monthly downloads](https://db-ip.com/db/lite.php)
 and the [city schema](https://db-ip.com/db/format/ip-to-city-lite/mmdb.html)
-are supplied by DB-IP. City data remains optional runtime data.
+are supplied by DB-IP.
 
-Map glyphs are not yet bundled; record their notices when added.
+The notices are in `installer/notices/` in the source, and in `notices/` beside
+the installed program.

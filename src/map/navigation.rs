@@ -86,6 +86,10 @@ impl Grip {
         let moved = position - self.start;
         moved.X.abs() >= self.drag.X || moved.Y.abs() >= self.drag.Y
     }
+
+    fn pull(&self, view: &mut Viewport, position: Vector2) {
+        view.hold_from(self.center, view.zoom, self.point, position);
+    }
 }
 
 impl Navigation {
@@ -153,7 +157,7 @@ impl Navigation {
                     Drag::Capturing {
                         position: latest, ..
                     } => *latest = position,
-                    Drag::Panning(grip) => view.hold(view.zoom, grip.point, position),
+                    Drag::Panning(grip) => grip.pull(view, position),
                     _ => {}
                 }
             }
@@ -169,12 +173,12 @@ impl Navigation {
                 if !success {
                     return Capture::Release;
                 }
-                view.hold(view.zoom, grip.point, position);
+                grip.pull(view, position);
                 self.drag = Drag::Panning(grip);
             }
             Input::Release(position) => {
                 if let Drag::Panning(grip) = &self.drag {
-                    view.hold(view.zoom, grip.point, position);
+                    grip.pull(view, position);
                 }
                 return self.end(view, false);
             }

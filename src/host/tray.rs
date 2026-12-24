@@ -73,11 +73,13 @@ impl Tray {
         Ok(())
     }
 
-    pub(crate) fn error(&self, message: &str) -> Result<()> {
+    /// Shows what went wrong as the title. The text below it says why, and on
+    /// a line of its own what the person can do.
+    pub(crate) fn error(&self, title: &str, message: &str) -> Result<()> {
         let mut data = self.data;
         data.uFlags = NIF_INFO;
         data.dwInfoFlags = NIIF_ERROR | NIIF_RESPECT_QUIET_TIME;
-        text(&mut data.szInfoTitle, "NetMap");
+        text(&mut data.szInfoTitle, title);
         text(&mut data.szInfo, message);
         // SAFETY: The shell copies both bounded, terminated stack strings.
         if !unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool() {
