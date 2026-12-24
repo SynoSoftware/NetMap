@@ -1,0 +1,57 @@
+name: CI
+
+on:
+  push:
+    # scripts/github.ps1 sends the working tree to `work`.
+    branches: [main, work]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Apart from the checks, so a failing test does not hold back the program.
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      # rust-toolchain.toml names the toolchain. The cache comes after it,
+      # because its key holds the compiler's version.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        shell: pwsh
+        run: ./scripts/build.ps1 -Configuration Release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: netmap
+          path: target/x86_64-pc-windows-msvc/release/netmap.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  # Each step runs although an earlier one failed, so one run reports every
+  # error that can be known.
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked --all-targets -- -D warnings
+      # The skipped test reads country.mmdb, which is not in the repository, and
+      # DB-IP deletes the pinned month's file after some weeks.
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --all-targets --no-fail-fast -- --skip bundled_country_data
