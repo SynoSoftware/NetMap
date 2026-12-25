@@ -5,9 +5,9 @@ use super::*;
 use crate::app::settings::Shortcut;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 
-const HINT: &str = "Drag to move  ·  Wheel to zoom  ·  Esc when done";
-const ASK: &str = "Press the new keys for moving the map  ·  Esc to cancel";
-const UNFIT: &str = "Hold Win, Ctrl or Alt, and press a letter, a number or F1 to F24";
+const HINT: &str = "Drag to move  ·  Scroll to zoom  ·  Esc to finish";
+const ASK: &str = "Press a new shortcut  ·  Esc to cancel";
+const UNFIT: &str = "Use Win, Ctrl, or Alt with a letter, a number, or F1 to F24";
 
 /// The shortcut that Windows sends to NetMap now.
 #[derive(Default)]
@@ -76,7 +76,7 @@ impl Host {
             .and_then(|_| self.enter_fullscreen(monitor.rect))
         {
             self.open_map();
-            self.hosting_error("The map could not be moved", &error.to_string());
+            self.hosting_error("The map couldn't be moved", &error.to_string());
             return;
         }
         self.show_hint(HINT);
@@ -120,8 +120,8 @@ impl Host {
         let key = wanted.then(|| self.app.preferences().committed.move_key);
         if let Some(refused) = self.hotkey.set(window, key) {
             self.hosting_error(
-                &format!("{refused} does not move the map"),
-                "Another program uses this key.\nTo choose another key, open the menu and choose Change move key.",
+                &format!("{refused} doesn't move the map"),
+                "Another app uses this shortcut.\nTo change it, open the menu and select Change shortcut.",
             );
         }
     }
@@ -158,14 +158,14 @@ impl Host {
         let window = self.window.get();
         if !Hotkey::register(window, shortcut) {
             return self.show_hint(&format!(
-                "Another program uses {shortcut}. Press other keys  ·  Esc to cancel"
+                "Another app uses {shortcut}. Press a different one  ·  Esc to cancel"
             ));
         }
         Hotkey::unregister(window);
         let mut desired = self.app.preferences().committed;
         desired.move_key = shortcut;
         if !self.app.save_preferences(desired) {
-            return self.show_hint("The key could not be saved. Press the keys again");
+            return self.show_hint("The shortcut couldn't be saved. Press it again");
         }
         self.choosing.set(false);
         self.show_hint(&format!("{shortcut} now moves the map  ·  {HINT}"));

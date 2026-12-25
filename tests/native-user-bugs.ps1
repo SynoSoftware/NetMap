@@ -548,7 +548,7 @@ try {
     $result.ProcessId = $app.Id
     Wait-Until {
         $script:window = [UserBugsProof]::Find($app.Id)
-        $window -ne [IntPtr]::Zero -and [UserBugsProof]::Status($window,$app.Id) -match 'Manual origin: 0, 0'
+        $window -ne [IntPtr]::Zero -and [UserBugsProof]::Status($window,$app.Id) -match 'location is set to 0, 0'
     } 'Owned app did not load the isolated manual-origin profile.'
     [UserBugsProof]::Send($window,$app.Id,0x8002) | Out-Null
     if (-not $SettingsOnly) { Check-HiddenFullscreen }

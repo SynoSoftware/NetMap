@@ -25,6 +25,7 @@ use crate::{
 };
 
 mod desktop;
+mod installation;
 mod launch;
 #[cfg(test)]
 pub(crate) mod native_checks;
@@ -144,8 +145,42 @@ pub fn run() -> Result<()> {
             host::screensaver::configure(owner);
             return Ok(());
         }
-        _ => {}
+        // Setup tells these codes from those of a program that failed.
+        launch::Mode::ReadDesktop => {
+            let desktop = data_directory()
+                .and_then(|data| settings::storage::load(&data))
+                .unwrap_or_default()
+                .desktop;
+            std::process::exit(if desktop { 10 } else { 11 });
+        }
+        launch::Mode::SaveDesktop(desktop) => {
+            return data_directory()
+                .and_then(|data| {
+                    let previous = settings::storage::load(&data).unwrap_or_default();
+                    let desired = settings::Preferences {
+                        desktop,
+                        ..previous.clone()
+                    };
+                    work::save_preferences(&data, &previous, &desired)
+                })
+                .map_err(|error| {
+                    windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
+                });
+        }
+        launch::Mode::Window
+        | launch::Mode::SignIn
+        | launch::Mode::ScreenSaver
+        | launch::Mode::Preview(_) => {}
     }
+    let opens = launch.mode == launch::Mode::Window;
+    let _instance = if opens || launch.mode == launch::Mode::SignIn {
+        let Some(instance) = host::instance::claim(opens)? else {
+            return Ok(());
+        };
+        Some(instance)
+    } else {
+        None
+    };
     let app = Rc::new(Application::new());
     app.work.borrow_mut().start_retirement().map_err(|error| {
         windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
@@ -154,8 +189,7 @@ pub fn run() -> Result<()> {
     let endpoint = work::Endpoint::new(&app)?;
     app.wake.set(endpoint.window());
     let result = match launch.mode {
-        launch::Mode::Collector | launch::Mode::Configure(_) => unreachable!(),
-        launch::Mode::Window => host::run(Rc::clone(&app)),
+        launch::Mode::Window | launch::Mode::SignIn => host::run(Rc::clone(&app), opens),
         launch::Mode::ScreenSaver => {
             host::screensaver::run(Rc::clone(&app), host::screensaver::Mode::FullScreen)
         }
@@ -163,6 +197,7 @@ pub fn run() -> Result<()> {
             Rc::clone(&app),
             host::screensaver::Mode::Preview(HWND(parent as *mut _)),
         ),
+        _ => unreachable!("The other modes ended above"),
     };
     app.finish();
     drop(endpoint);
@@ -234,7 +269,7 @@ impl Application {
             connection_source: Cell::new(None),
             connection_generation: Cell::new(0),
             work: RefCell::new(work::Work::new()),
-            status: RefCell::new("Preparing the map and connection collection…".into()),
+            status: RefCell::new("Loading the map…".into()),
             wake: Cell::new(HWND::default()),
             presentation: Cell::new(None),
             locations: RefCell::new(None),
@@ -292,10 +327,13 @@ impl Application {
                 let connected =
                     matches!(self.connection_source.get(), Some(work::Source::Broker(_)));
                 self.capture.replace(match result {
-                    Ok(()) if connected => CaptureRequest::Idle,
+                    _ if connected => CaptureRequest::Idle,
                     Ok(()) => CaptureRequest::Connecting,
                     Err(error) => CaptureRequest::Failed(error),
                 });
+            }
+            work::Reply::CaptureUnavailable => {
+                self.capture.replace(CaptureRequest::Idle);
             }
             work::Reply::Desktop { id, result } => self.receive_desktop(id, result),
             work::Reply::Placement(result) => {
@@ -303,7 +341,7 @@ impl Application {
                     Ok(value) => value,
                     Err(error) => {
                         self.status
-                            .replace(format!("Window placement unavailable: {error}"));
+                            .replace(format!("The window's place couldn't be read: {error}"));
                         None
                     }
                 };
@@ -334,60 +372,26 @@ impl Application {
                 }
                 let publication = update.publication;
                 let snapshot = &publication.snapshot;
-                let traffic = if let Some(rates) = snapshot.rates {
-                    format!(
-                        "↓ {:.0} B/s · ↑ {:.0} B/s. Observed {} bytes received, {} sent.",
-                        rates.received,
-                        rates.sent,
-                        snapshot.total_bytes.received,
-                        snapshot.total_bytes.sent
-                    )
-                } else if snapshot.bytes.active() {
-                    format!(
-                        "Captured {} bytes received, {} sent this interval; rates unavailable.",
-                        snapshot.bytes.received, snapshot.bytes.sent
-                    )
-                } else {
-                    "Traffic rates unavailable.".into()
+                let mut status = match snapshot.rates {
+                    Some(rates) => format!(
+                        "Receiving {}, sending {}.",
+                        crate::units::rate(rates.received),
+                        crate::units::rate(rates.sent)
+                    ),
+                    None if snapshot.coverage == Coverage::Restricted => "Speeds are off.".into(),
+                    None => "Measuring speeds…".into(),
                 };
-                let coverage = match snapshot.coverage {
-                    Coverage::Complete => "Capture complete".into(),
-                    Coverage::WarmingUp => "Capture warming up".into(),
-                    Coverage::Restricted => "Capture restricted".into(),
-                    Coverage::Lost { events, buffers } => {
-                        format!("Capture lost {events} events / {buffers} buffers")
-                    }
-                };
-                let uncertain = if snapshot.ambiguous_events != 0 {
-                    format!(
-                        " {} ambiguous records; {} received / {} sent bytes unattributed.",
-                        snapshot.ambiguous_events,
-                        snapshot.unattributed.received,
-                        snapshot.unattributed.sent
-                    )
-                } else {
-                    String::new()
-                };
-                *self.status.borrow_mut() = format!(
-                    "{coverage} · {} observations ({} TCP, {} ended TCP, {} UDP, {} inactive UDP, {} endpoint traffic); {} transferring with measured traffic. {traffic}{uncertain}{}",
-                    snapshot.observations.len(),
-                    snapshot.counts.tcp,
-                    snapshot.counts.ended_tcp,
-                    snapshot.counts.udp,
-                    snapshot.counts.inactive_udp,
-                    snapshot.counts.unattributed,
-                    snapshot.counts.transferring,
-                    publication
-                        .limitation
-                        .as_ref()
-                        .map_or(String::new(), |reason| format!(" {reason}"))
-                );
+                if matches!(snapshot.coverage, Coverage::Lost { .. }) {
+                    status += " Some traffic isn't measured.";
+                }
+                status += &format!(" {} active.", snapshot.counts.transferring);
+                *self.status.borrow_mut() = status;
                 if let Some(previous) = self.connections.replace(Some(publication)) {
                     self.work.borrow().retire_publication(previous);
                 }
             }
             work::Reply::Connections(Err(error)) => {
-                *self.status.borrow_mut() = format!("Connection collection unavailable: {error}");
+                *self.status.borrow_mut() = format!("The connections couldn't be read: {error}");
             }
             work::Reply::Scene {
                 id,
@@ -447,7 +451,7 @@ impl Application {
                 redraw = true;
             }
             work::Reply::World(Err(error)) => {
-                *self.status.borrow_mut() = format!("Could not load assets/world.bin: {error}");
+                *self.status.borrow_mut() = format!("The map couldn't be loaded: {error}");
             }
             work::Reply::Locations(report) => {
                 if self
@@ -487,11 +491,7 @@ impl Application {
                 .borrow()
                 .as_ref()
                 .and_then(|publication| publication.snapshot.rates);
-            let asking = matches!(
-                *self.capture.borrow(),
-                CaptureRequest::Requesting | CaptureRequest::Connecting
-            );
-            redraw |= self.map.set_rates(rates, asking || !self.restricted());
+            redraw |= self.map.set_rates(rates);
             if self.collection_allowed.get()
                 && !self.wake.get().is_invalid()
                 && let Err(error) = self
@@ -499,8 +499,7 @@ impl Application {
                     .borrow_mut()
                     .start_connections(highlight, self.wake.get())
             {
-                *self.status.borrow_mut() =
-                    format!("Could not start connection collection: {error}");
+                *self.status.borrow_mut() = format!("The connections couldn't be read: {error}");
             }
         }
         self.complete_cities();
@@ -529,10 +528,8 @@ impl Application {
     }
 
     fn accept_world(&self, world: Arc<World>) {
-        let countries = world.countries.len();
         self.map.set_world(world);
-        *self.status.borrow_mut() =
-            format!("{countries} countries loaded. Starting connection collection…");
+        *self.status.borrow_mut() = "Looking for connections…".into();
     }
 
     pub fn prepare_scene(&self) {
@@ -592,16 +589,18 @@ impl Application {
                 self.scene.set(Some(key));
                 self.scene_generation.set(id);
             }
-            Err(error) => *self.status.borrow_mut() = format!("Could not prepare the map: {error}"),
+            Err(error) => {
+                *self.status.borrow_mut() = format!("The map couldn't be updated: {error}")
+            }
         }
     }
 
     pub fn status(&self) -> String {
         let mut status = self.status.borrow().clone();
         match &*self.capture.borrow() {
-            CaptureRequest::Requesting => status.push_str(" Requesting administrator permission…"),
-            CaptureRequest::Connecting => status.push_str(" Waiting for the elevated collector…"),
-            CaptureRequest::Failed(error) => status.push_str(&format!(" Speeds are off. {error}")),
+            CaptureRequest::Requesting => status.push_str(" Waiting for administrator permission…"),
+            CaptureRequest::Connecting => status.push_str(" Starting to measure speeds…"),
+            CaptureRequest::Failed(error) => status.push_str(&format!(" {error}")),
             CaptureRequest::Idle => {}
         }
         if let Some(Problem { title, text }) = &self.settings.borrow().error {
@@ -609,13 +608,15 @@ impl Application {
         }
         if self.connections.borrow().is_some() {
             if let Some((located, unlocated)) = self.location_counts() {
-                status.push_str(&format!(" {located} located; {unlocated} unmapped."));
+                status.push_str(&format!(
+                    " {located} on the map, {unlocated} without a location."
+                ));
                 let traffic = self.map.traffic_description();
                 if !traffic.is_empty() {
                     status.push_str(&format!(" {}.", traffic.replace('\n', ". ")));
                 }
             } else {
-                status.push_str(" Locations updating.");
+                status.push_str(" Finding locations…");
             }
         }
         status.push(' ');
@@ -623,12 +624,14 @@ impl Application {
         if let Some(report) = &*self.locations.borrow() {
             match &report.cities {
                 Availability::Ready { month, .. } => {
-                    status.push_str(&format!(" City data ready ({month})."))
+                    status.push_str(&format!(" City data is from {month}."))
                 }
                 Availability::Failed(error) => {
-                    status.push_str(&format!(" City data unavailable: {error}"))
+                    status.push_str(&format!(" City data couldn't be read: {error}"))
                 }
-                Availability::Missing => status.push_str(" City data is missing."),
+                Availability::Missing => {
+                    status.push_str(" The map shows countries until city data arrives.")
+                }
             }
         }
         if let Some(description) = self.pointed_description() {
@@ -681,18 +684,16 @@ impl Application {
         if let CaptureRequest::Failed(error) = &*self.capture.borrow() {
             return Some(Problem {
                 title: "Speeds are off",
-                text: format!(
-                    "{error}\nTo turn them on, open the menu and choose Whole-PC capture."
-                ),
+                text: format!("{error}\nTo turn them on, open the menu and select Measure speeds."),
             });
         }
         if let City::Failed(error) = &*self.city.borrow() {
             let mut text = error.clone();
             if let Some(command) = self.city_command() {
-                text += &format!("\nTo try again, open the menu and choose {command}.");
+                text += &format!("\nTo try again, open the menu and select {command}.");
             }
             return Some(Problem {
-                title: "The city data did not arrive",
+                title: "City data couldn't be downloaded",
                 text,
             });
         }
@@ -784,12 +785,16 @@ impl Application {
         self.map.zoom_pointed(self.pointed.borrow().as_ref(), steps)
     }
 
-    pub fn start_capture(&self) {
+    /// Starts to measure speeds. `ask` lets Windows show its administrator prompt.
+    pub fn start_capture(&self, ask: bool) {
         if matches!(*self.capture.borrow(), CaptureRequest::Requesting) {
             return;
         }
         let owner = self.presentation.get().unwrap_or(self.wake.get());
-        let result = self.work.borrow_mut().start_capture(self.wake.get(), owner);
+        let result = self
+            .work
+            .borrow_mut()
+            .start_capture(self.wake.get(), owner, ask);
         match result {
             Ok(()) => {
                 self.capture.replace(CaptureRequest::Requesting);
@@ -816,7 +821,6 @@ impl Application {
                 Some("Getting city data".into())
             }
             City::Running(_) => Some("Preparing city data".into()),
-            City::Failed(_) if !self.has_cities() => Some("No city data yet".into()),
             City::Idle | City::Failed(_) => None,
         }
     }
@@ -976,7 +980,7 @@ impl Application {
         });
         if let Err(error) = result {
             self.status
-                .replace(format!("Window placement could not be saved: {error}"));
+                .replace(format!("The window's place couldn't be saved: {error}"));
         }
     }
 
@@ -1091,10 +1095,10 @@ mod tests {
         assert_eq!(app.city_status().unwrap(), "Getting city data · 45%");
         app.city.replace(City::Failed("Disk is full".into()));
         assert_eq!(app.city_command(), Some("Get city data"));
-        assert_eq!(app.city_status().unwrap(), "No city data yet");
+        assert_eq!(app.city_status(), None);
         assert_eq!(
             app.problem().unwrap().text,
-            "Disk is full\nTo try again, open the menu and choose Get city data."
+            "Disk is full\nTo try again, open the menu and select Get city data."
         );
 
         // An update that fails leaves the old data in use.

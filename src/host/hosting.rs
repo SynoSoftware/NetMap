@@ -6,6 +6,8 @@ use windows::Win32::{
 };
 
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
+/// How long a new NetMap waits for Explorer to accept its icon and its map.
+const EXPLORER_WAIT: Duration = Duration::from_secs(15);
 
 impl Host {
     pub(super) fn background_enabled(&self) -> bool {
@@ -37,7 +39,7 @@ impl Host {
         }
         self.save_window_placement();
         if let Err(error) = self.restore_fullscreen() {
-            self.hosting_error("The window could not be restored", &error.to_string());
+            self.hosting_error("The window couldn't be restored", &error.to_string());
         }
         // SAFETY: Hides only our own window. Its icon opens it again.
         unsafe {
@@ -64,6 +66,10 @@ impl Host {
             return;
         }
         let previous = self.hosting_preferences.replace(Some(choice.clone()));
+        if previous.is_none() && (self.opens || self.window_open()) {
+            // The person started NetMap to see the map, or already opened it.
+            return;
+        }
         if choice.0 {
             if previous.is_none_or(|old| !old.0) || self.behind_icons() {
                 self.leave_desktop();
@@ -93,7 +99,7 @@ impl Host {
             ids::IDM_MOVE_KEY => self.change_key(),
             // NetMap has no way to end the capture except to end itself.
             ids::IDM_CAPTURE if self.app.capturing() => {}
-            ids::IDM_CAPTURE => self.app.start_capture(),
+            ids::IDM_CAPTURE => self.app.start_capture(true),
             ids::IDM_GET_CITY => self.app.download_city(),
             ids::IDM_DISPLAY_FIRST..=ids::IDM_DISPLAY_LAST => {
                 let index = usize::from(id - ids::IDM_DISPLAY_FIRST);
@@ -109,12 +115,9 @@ impl Host {
                 };
                 self.app.save_preferences(desired);
             }
-            ids::IDM_DESKTOP if !self.behind_icons() && self.background_enabled() => {
-                self.close_map();
-            }
             ids::IDM_DESKTOP => {
                 let mut desired = self.app.preferences().committed;
-                desired.desktop = !self.behind_icons();
+                desired.desktop = !desired.desktop;
                 self.app.save_preferences(desired);
             }
             _ => return false,
@@ -130,8 +133,7 @@ impl Host {
         if self.tray.get().is_none()
             && let Err(error) = self.show_tray()
         {
-            self.open_map();
-            self.hosting_error("The map could not go on the desktop", &error.to_string());
+            self.desktop_failed(&error.to_string());
             return;
         }
         self.app.hover_map(None);
@@ -185,8 +187,40 @@ impl Host {
         });
         if let Err(error) = result {
             self.leave_desktop();
-            self.open_map();
-            self.hosting_error("The map could not go on the desktop", &error);
+            self.desktop_failed(&error);
+        }
+    }
+
+    fn window_open(&self) -> bool {
+        // SAFETY: Reads our own live window.
+        unsafe { IsWindowVisible(self.window.get()).as_bool() }
+    }
+
+    /// Explorer can be busy while Windows signs a person in, which is when it
+    /// starts NetMap. So the map opens in its window only after some tries.
+    fn desktop_failed(&self, error: &str) {
+        if !self.window_open() && self.started.elapsed() < EXPLORER_WAIT {
+            // SAFETY: The timer belongs to our live window.
+            unsafe {
+                SetTimer(Some(self.window.get()), DESKTOP_TIMER, 1000, None);
+            }
+            return;
+        }
+        self.open_map();
+        eprintln!("The map could not go on the desktop: {error}");
+        self.hosting_error(
+            "The map couldn't go on the desktop",
+            "Windows didn't allow it.\nTo try again, close the map.",
+        );
+    }
+
+    pub(super) fn retry_desktop(&self) {
+        // SAFETY: Ends only our own window's timer.
+        unsafe {
+            let _ = KillTimer(Some(self.window.get()), DESKTOP_TIMER);
+        }
+        if self.background_enabled() && !self.window_open() {
+            self.use_desktop();
         }
     }
 
@@ -212,7 +246,11 @@ impl Host {
         if let Some(attached) = attached
             && let Err(error) = attached.detach()
         {
-            self.hosting_error("The map could not leave the desktop", &error.to_string());
+            eprintln!("The map could not leave the desktop: {error}");
+            self.hosting_error(
+                "The map couldn't leave the desktop",
+                "Windows didn't allow it.\nTo try again, exit NetMap and open it again.",
+            );
         }
         self.desktop_monitor.take();
         self.app.set_background(false);
@@ -299,7 +337,11 @@ impl Host {
             } else {
                 command(ids::IDM_OPEN_MAP, "Open map", false)
             },
-            command(ids::IDM_DESKTOP, "Desktop background", self.behind_icons()),
+            command(
+                ids::IDM_DESKTOP,
+                "Desktop background",
+                self.background_enabled(),
+            ),
         ];
         if self.on_desktop() {
             items.push(menu::Item::Command {
@@ -310,7 +352,7 @@ impl Host {
             });
         }
         if self.on_desktop() || self.moving() {
-            items.push(command(ids::IDM_MOVE_KEY, "Change move key", false));
+            items.push(command(ids::IDM_MOVE_KEY, "Change shortcut", false));
         }
         let displays = desktop::monitors().unwrap_or_default();
         if displays.len() > 1 {
@@ -331,7 +373,7 @@ impl Host {
         self.displays.replace(displays);
         items.push(command(
             ids::IDM_CAPTURE,
-            "Whole-PC capture",
+            "Measure speeds",
             self.app.capturing(),
         ));
         if let Some(label) = self.app.city_command() {
@@ -345,7 +387,7 @@ impl Host {
             items,
             at,
         ) {
-            self.hosting_error("The menu could not open", &error.to_string());
+            self.hosting_error("The menu couldn't open", &error.to_string());
         }
     }
 
@@ -357,14 +399,14 @@ impl Host {
         acrylic::Surface::new(appearance)
     }
 
-    /// Starts the whole-PC capture, for which Windows shows its administrator
-    /// prompt. A capture that already runs needs no prompt, and a refusal is
-    /// final until the person chooses the command in the menu.
-    pub(super) fn ask_for_speeds(&self) {
+    /// Starts to measure speeds once if the person allowed it in Setup. NetMap
+    /// never shows the administrator prompt by itself: people who left it off
+    /// would see the prompt at each start.
+    pub(super) fn measure_speeds(&self) {
         // The elevated collector also reports gaps as restricted coverage.
-        if self.may_ask.get() && self.app.restricted() && !self.app.capturing() {
-            self.may_ask.set(false);
-            self.app.start_capture();
+        if self.may_measure.get() && self.app.restricted() && !self.app.capturing() {
+            self.may_measure.set(false);
+            self.app.start_capture(false);
         }
     }
 

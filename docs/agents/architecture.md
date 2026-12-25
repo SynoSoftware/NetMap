@@ -24,7 +24,7 @@ renderer for later hosting modes.
 | --- | --- | --- |
 | Application | Own the latest observations, pointed place, map state and commands; publish accepted changes on the UI thread. | Takes the map-related role of Inspector without torrent or Library concerns. |
 | Connections | Own native event collection, endpoint reconciliation, process instances, byte intervals and observation lifetime; publish snapshots independently of drawing. | Replaces the libtorrent observation source. ETW and table reads contribute facts to this one owner. |
-| Geolocation | Own the local city MMDB reader, dataset versions and lookup results. | Port lookup policy; use a Rust MMDB reader. |
+| Geolocation | Own the local MMDB readers, dataset versions and lookup results. | Port lookup policy; use a Rust MMDB reader. |
 | Geography | Decode the bundled world and expose its country geometry and places. | Port the existing asset contract. |
 | Map model | Group observations, arrange destinations at fitted scale and describe precision. | Port MapModel; replace peer facts with PC connection facts. |
 | Viewport | Own the single geographic-to-screen transform used by drawing, hit testing and navigation. | Port MapViewport calculations and limits. |
@@ -78,16 +78,19 @@ NetMap/
 |   `-- ids.h                     # Resource/control ID authority for RC and Rust
 |-- assets/
 |   |-- world.bin                 # Unchanged source geography
+|   |-- country.mmdb              # Countries until city data is downloaded
 |   `-- Attribution.md            # Asset provenance and required notices
 |-- src/
 |   |-- main.rs                   # Process startup and finalization
 |   |-- app.rs                    # Composition, accepted facts and commands
 |   |-- app/
+|   |   |-- installation.rs       # The installed copy and its start with Windows
 |   |   |-- placement.rs          # Normal-window placement and map view
 |   |   |-- storage.rs            # Worker-only locked, recoverable small-file commits
 |   |   |-- work.rs               # Worker execution, cancellation and replies
 |   |   |-- work/
-|   |   |   `-- appearance.rs     # Native Windows color reads on the startup worker
+|   |   |   |-- appearance.rs     # Native Windows color reads on the startup worker
+|   |   |   `-- task.rs           # The elevated collector as Setup's scheduled task
 |   |   |-- settings.rs           # Preferences, defaults and save coordination
 |   |   |-- settings/
 |   |   |   |-- shortcut.rs       # The key that moves the map
@@ -109,6 +112,7 @@ NetMap/
 |   |   |-- acrylic.rs            # The blurred, borderless frame of NetMap's windows
 |   |   |-- card.rs               # The facts beside the pointed place
 |   |   |-- covering.rs           # How much of the desktop map is in sight
+|   |   |-- instance.rs           # One NetMap in each sign-in session
 |   |   |-- hosting.rs            # Desktop, window and tray commands and their menu
 |   |   |-- menu.rs               # The menu window
 |   |   |-- moving.rs             # Moving the map on the desktop, and its key
@@ -151,7 +155,9 @@ NetMap/
     |-- agents/
     |   |-- architecture.md       # Mandatory structure, ownership and native lifetimes
     |   |-- porting.md            # Reference source and required porting mechanisms
-    |   `-- development.md        # Code rules, implementation order and verification
+    |   |-- development.md        # Code rules, implementation order and verification
+    |   `-- whats-new.md          # How to write the release notes
+    |-- WHATS-NEW.md              # Release notes, one entry for each version
     `-- plans/
         |-- rust-map.md           # Map and product specification
         |-- settings.md           # The removed Settings window

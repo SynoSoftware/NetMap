@@ -1200,8 +1200,9 @@ one menu, which a right-click on the map or on the tray icon opens. Esc closes t
 window, and the map returns to the desktop. Only Exit stops NetMap. Pointing at a
 place, or choosing it with the arrow keys, shows its facts in a small card.
 
-The map shows places in Cities detail. NetMap downloads the city data by itself
-when it has none, and again after a failure when the network changes. The menu
+The map shows places in Cities detail. NetMap ships country data, which places
+each connection in its country until there is city data. It downloads the city
+data by itself when it has none, and again after a failure when the network changes. The menu
 then also offers Get city data. Once the data is more than a month old, the menu
 offers Update city data. While data arrives, the line under the speeds shows the
 progress in place of the counts. The screen saver never downloads. Countries
@@ -1221,7 +1222,7 @@ traffic in their descriptions; do not label a closed flow as a live socket.
 | Origin unavailable | Located destinations remain visible, arcs are omitted and the map describes the missing origin. |
 | Some endpoints cannot be located | The valid map remains usable; the summary accounts for unmapped observations. |
 | Collection lacks access or has lost events | The map remains usable with an accurate coverage state; incomplete rates are not presented as complete measurements. |
-| No city data | The world and the speeds show, without places. The line under the speeds shows the download, or that there is no city data yet. |
+| No city data | Each connection shows in its country. The line under the speeds shows the download, and the counts when there is none. |
 | Required map asset is damaged or missing | A concise failure identifies the missing resource; no silent substitute map/provider is used. |
 
 ### Connection visibility and traffic
@@ -1279,11 +1280,33 @@ an executable installed in a read-only directory. Save only the chosen window
 placement, view, detail, theme, display, move key, origin and visibility durations; live
 connection history is not persisted. Screensaver packaging is stage 2 work.
 
-A distribution holds no location data, because DB-IP deletes each month's file
-after some weeks. NetMap downloads and unpacks city data to a temporary file and
-validates it before installation. Keep the previous
+A distribution holds `assets/country.mmdb`, because DB-IP's server can be down or
+blocked when NetMap first starts. It holds no city data, which is 15 times as
+large. NetMap downloads and unpacks city data to a temporary file and validates
+it before installation. Keep the previous
 usable dataset on failure and invalidate lookups only when a new version is
 installed. Never reload the MMDB or world geometry for each connection sample.
+
+### Setup, sign-in and one running NetMap
+
+Setup asks two questions. Both are on by default, and an update shows the current
+choices. The second one is under [Privileges and lifecycle](#privileges-and-lifecycle).
+The first is whether the map is the desktop background when the person signs in.
+Desktop background in the menu shows and changes the same choice, also while the
+map is open in a window. While it is on, the installed
+NetMap starts with Windows, and Exit lasts until the next sign-in. While it is
+off, NetMap runs only when the person starts it, and the map opens in a window.
+A choice in Windows' own startup settings stays until the person turns the
+background on again. Copies that Setup did not install never start with Windows.
+
+A person who starts NetMap sees the map in its window, also when it is the desktop
+background. Closing the window puts it there. Only the start at sign-in, which has
+the argument `--sign-in`, goes straight behind the icons.
+
+One NetMap runs in each sign-in session. Another start opens the map of the one
+that runs. While Windows signs a person in, Explorer can refuse the icon or the
+map for some seconds. NetMap then tries again out of sight for 15 seconds before
+it opens the map in a window.
 
 ### Responsiveness and exit
 
@@ -1335,7 +1358,7 @@ activation is a Windows launch/lifetime path using the same compiled map modules
 - A shortcut starts Move map, Win+Ctrl+Alt+M by default. NetMap holds it only
   while at least half of the map is in sight or the desktop has the focus, so
   other programs can use the same keys the rest of the time.
-  Change move key in the menu takes the next keys pressed: Win, Ctrl or Alt with
+  Change shortcut in the menu takes the next keys pressed: Win, Ctrl or Alt with
   a letter, a digit or F1 to F24, unless another program holds them.
 - Preserve zoom, geographic centre, map detail and the pointed destination
   through a mode change. Resize only constrains the view as the
@@ -1455,8 +1478,10 @@ restore the view from before that change.
   the pan cursor only while dragging. Escape/capture loss restores the prior
   view when cancelling. A drag does not inspect a location.
 - Zoom never moves the map to hide empty space. The place under the pointer stays
-  where it is, and nothing shows beyond a pole. A pan adds no empty space. With
-  the pointer beyond a pole, that pole stays where it is.
+  where it is. With the pointer beyond a pole, that pole stays where it is.
+- A pan moves the map up and down at every zoom, until a pole is in the middle
+  of the view. Only empty space shows beyond a pole. The world does not repeat
+  there, because the places beyond a pole are not the ones a copy would show.
 - Repeat the world, with its lights and arcs, to both edges of a view wider than
   one turn of longitude.
 - Preserve endless horizontal pan, geographic centre on
@@ -1555,8 +1580,10 @@ two seconds, independently of rendering and input.
   observations and totals with their unplottable reason. Access-denied process
   metadata does not discard an otherwise valid connection.
 - Missing rates stay distinct from zero. Connection count and established TCP
-  state are not bandwidth measurements. The coverage/status line distinguishes
+  state are not bandwidth measurements. The spoken status distinguishes
   warming up, complete collection, restricted access and observed event loss.
+  The map and its card carry no such notice: they show what is known and leave out
+  the rest. Setup is where the person reads that administrator rights show more.
   Product activity is never fabricated; deterministic parity fixtures may use
   synthetic rates.
 
@@ -1568,10 +1595,18 @@ collection path; a normal launch reports insufficient coverage clearly. The
 port does not change group membership, install a service or add a collector
 process without a demonstrated need.
 
-A normal start without those rights asks for them once, through Windows' own
-administrator prompt, because speeds and moving traffic need them. After a
-refusal NetMap shows the connections without speeds and asks again only when the
-person chooses Whole-PC capture. A running shared collector needs no prompt.
+Setup asks whether NetMap may run as administrator to see more traffic, because
+not everyone wants to give a program these rights. Without them NetMap shows the
+TCP connections, without speeds and without UDP. When the person allows it, Setup
+registers a scheduled task that runs the collector as administrator, so an
+administrator account sees no prompt when NetMap starts. Only administrators can
+change the task and the program that it runs. In a folder outside Program Files
+other programs can replace that program, so there Setup does not ask and registers
+no task.
+
+NetMap never asks for the rights by itself. Without the task it starts without
+speeds, and Measure speeds in the menu shows Windows' own administrator prompt for
+this one run. A running shared collector needs no prompt.
 
 Interrupted prior runs must not terminate unrelated trace sessions. After sleep
 or network changes, collection recovers and reports intervals with missing facts.
@@ -1583,9 +1618,9 @@ must not request elevation. The collector implementation remains shared.
 
 ### Geolocation and origin
 
-- Use DB-IP City Lite, from the MMDB data family that TinyTorrent2 uses, and no
-  country data. City data holds every country that the country data holds, and the
-  map is NetMap's whole purpose, so NetMap gets the larger data by itself.
+- Use DB-IP City Lite, from the MMDB data family that TinyTorrent2 uses. While
+  there is none, use the bundled DB-IP Country Lite. City data holds every country
+  that the country data holds, so only one of the two serves at a time.
   Lookups reflect the installed dataset version.
 - Include existing attribution and monthly provenance. Endpoint lookup stays
   local. Installing or updating city data retains the previous usable dataset on

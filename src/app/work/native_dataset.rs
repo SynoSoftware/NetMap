@@ -84,6 +84,7 @@ impl Reading {
 }
 
 pub(crate) fn read(app: &Application, action: Read) -> io::Result<Reading> {
+    let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
     let data = super::super::data_directory()?;
     let mut work = app.work.borrow_mut();
     let geo = Arc::clone(&work.geolocation);
@@ -100,7 +101,7 @@ pub(crate) fn read(app: &Application, action: Read) -> io::Result<Reading> {
             let report = if matches!(action, Read::Current) {
                 geo.report()
             } else {
-                geo.load(&data)
+                geo.load(&assets, &data)
             };
             let location = geo.find("8.8.8.8".parse().unwrap())?;
             let city = native_checks::city_path(&geo);

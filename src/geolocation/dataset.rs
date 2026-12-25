@@ -42,7 +42,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Cancelled => f.write_str("City download cancelled"),
+            Self::Cancelled => f.write_str("The download was canceled."),
             Self::Http(error) => error.fmt(f),
             Self::File(error) => error.fmt(f),
         }
@@ -192,7 +192,7 @@ pub fn build(
         if total > DATABASE_LIMIT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "City database exceeds the supported size",
+                "The city data is larger than expected.",
             )
             .into());
         }
@@ -210,7 +210,7 @@ pub fn build(
 }
 
 fn validate(candidate: &Candidate) -> io::Result<()> {
-    let database = Database::open(&candidate.path)?;
+    let database = Database::open(&candidate.path, CITIES)?;
     database.reader.verify().map_err(invalid)
 }
 
@@ -254,7 +254,7 @@ impl Geolocation {
         .and_then(|_| {
             #[cfg(test)]
             native_checks::after_replace(&target, &backup)?;
-            Database::open(&target)
+            Database::open(&target, CITIES)
         });
         match replaced {
             Ok(database) => {
@@ -282,7 +282,7 @@ impl Geolocation {
                         )
                     }
                     .is_ok();
-                    self.cities = load(if restored { &target } else { &backup });
+                    self.cities = load(if restored { &target } else { &backup }, CITIES);
                 } else {
                     self.cities = Dataset::Failed(error.to_string());
                 }
@@ -335,13 +335,14 @@ mod tests {
         let target = directory.join("city.mmdb");
         std::fs::copy(&source, &target).unwrap();
         let mut geo = Geolocation {
-            cities: load(&target),
+            cities: load(&target, CITIES),
+            countries: Dataset::Missing,
             version: 41,
         };
         let address = "8.8.8.8".parse().unwrap();
         let before = geo.find(address).unwrap();
         assert!(before.as_ref().unwrap().point.is_some());
-        let blocker = Database::open(&target).unwrap();
+        let blocker = Database::open(&target, CITIES).unwrap();
         let path = directory.join("city-1-1.mmdb.tmp");
         std::fs::copy(&source, &path).unwrap();
         assert!(geo.install(Candidate { path }, &directory).is_err());
@@ -354,7 +355,7 @@ mod tests {
         drop(geo);
         std::fs::remove_file(&target).unwrap();
         let mut restarted = Geolocation::default();
-        let report = restarted.load(&directory);
+        let report = restarted.load(&directory.join("no assets"), &directory);
         assert!(matches!(report.cities, Availability::Ready { .. }));
         assert_eq!(restarted.find(address).unwrap(), before);
         let path = directory.join("city-1-2.mmdb.tmp");

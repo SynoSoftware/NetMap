@@ -23,6 +23,7 @@ fn main() {
                 || arg.starts_with("/p")
                 || arg.starts_with("-p")
                 || arg == "--collector"
+                || arg.ends_with("-desktop")
         });
         if !unattended {
             host::show_startup_error(&error);

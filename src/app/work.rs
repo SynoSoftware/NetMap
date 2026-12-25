@@ -26,7 +26,7 @@ use windows::{
 };
 
 use super::{
-    Application,
+    Application, installation,
     origin::{self, Request},
     placement::{self, Placement},
     settings::{Preferences, storage},
@@ -57,6 +57,7 @@ pub(crate) mod native_shutdown;
 mod network;
 mod retirement;
 pub(crate) mod scene;
+mod task;
 #[cfg(test)]
 mod trace_checks;
 mod traffic;
@@ -66,6 +67,9 @@ pub(super) const ORIGIN_TIMER: usize = 1;
 #[derive(Debug)]
 pub enum Reply {
     CaptureCommand(std::result::Result<(), String>),
+    /// The capture did not start by itself. The person asked for nothing, so
+    /// nobody hears of it.
+    CaptureUnavailable,
     Desktop {
         id: u64,
         result: std::result::Result<
@@ -150,15 +154,23 @@ enum OriginCommand {
 }
 
 impl Work {
-    pub fn start_capture(&mut self, endpoint: HWND, owner: HWND) -> io::Result<()> {
+    /// Without `ask`, only the task that Setup registered starts the capture.
+    pub fn start_capture(&mut self, endpoint: HWND, owner: HWND, ask: bool) -> io::Result<()> {
         let reporter = self.reporter(endpoint);
         let owner = owner.0 as usize;
         let cancelled = Arc::clone(&self.cancelled);
         self.spawn("NetMap capture command", move || {
-            let launched = std::env::current_exe()
-                .and_then(|path| {
+            let started = task::start();
+            if started.is_err() && !ask {
+                reporter.send(Reply::CaptureUnavailable);
+                return;
+            }
+            // Without the task, Windows asks the person.
+            let launched = started
+                .map(|()| None)
+                .or_else(|_| {
                     shell_launch(
-                        &path.to_string_lossy(),
+                        &std::env::current_exe()?.to_string_lossy(),
                         "--collector",
                         "runas",
                         Some(HWND(owner as *mut _)),
@@ -179,24 +191,25 @@ impl Work {
                 }
             };
             reporter.send(Reply::CaptureCommand(Ok(())));
-            let Some(collector) = collector else {
-                return;
-            };
-            // A collector that fails ends itself, and so does one that no
-            // NetMap reaches for ten seconds.
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while Instant::now() < deadline && !cancelled.load(Ordering::Acquire) {
+            // Windows can start the collector late while it signs a person in.
+            // The report changes nothing when NetMap reached the collector.
+            let ended = |collector: &OwnedHandle| {
                 // SAFETY: This query never waits, and the handle is still owned.
-                if unsafe { WaitForSingleObject(HANDLE(collector.as_raw_handle()), 0) }
-                    == WAIT_OBJECT_0
-                {
-                    reporter.send(Reply::CaptureCommand(
-                        Err("The measurement stopped.".into()),
-                    ));
+                let state = unsafe { WaitForSingleObject(HANDLE(collector.as_raw_handle()), 0) };
+                state == WAIT_OBJECT_0
+            };
+            let deadline = Instant::now() + Duration::from_secs(60);
+            while Instant::now() < deadline && !collector.as_ref().is_some_and(ended) {
+                if cancelled.load(Ordering::Acquire) {
                     return;
                 }
                 thread::sleep(Duration::from_millis(100));
             }
+            reporter.send(if ask {
+                Reply::CaptureCommand(Err("The measurement stopped.".into()))
+            } else {
+                Reply::CaptureUnavailable
+            });
         })
     }
 
@@ -467,7 +480,13 @@ impl Work {
             if let Ok(palette) = appearance::read() {
                 reporter.send(Reply::Palette(palette));
             }
-            if !reporter.send(Reply::Preferences(storage::load(&data))) {
+            let preferences = storage::load(&data);
+            if let Ok(Preferences { desktop, .. }) = preferences
+                && let Err(error) = installation::start_with_windows(desktop)
+            {
+                eprintln!("The start with Windows could not be set: {error}");
+            }
+            if !reporter.send(Reply::Preferences(preferences)) {
                 return;
             }
             let result = std::fs::read(directory.join("world.bin"))
@@ -478,7 +497,10 @@ impl Work {
             }
             // Only registered workers lock this reader owner. The UI
             // receives owned reports/locations and never waits for it.
-            let report = geolocation.lock().ok().map(|mut geo| geo.load(&data));
+            let report = geolocation
+                .lock()
+                .ok()
+                .map(|mut geo| geo.load(&directory, &data));
             if let Some(report) = report {
                 reporter.send(Reply::Locations(report));
             }
@@ -563,7 +585,7 @@ impl Work {
         self.spawn("NetMap preferences", move || {
             // Accepted writes finish independently of presentation cancellation. Process finalization gives this registered worker
             // the same bounded cleanup allowance as other native operations.
-            let result = storage::save(&directory, &previous, &desired);
+            let result = save_preferences(&directory, &previous, &desired);
             reporter.send(Reply::PreferencesSaved { id, result });
         })
     }
@@ -856,6 +878,18 @@ impl Work {
         #[cfg(test)]
         native_shutdown::finish_completed();
     }
+}
+
+/// Saves the choices, and lets NetMap start with Windows as they say. Only
+/// workers and Setup's own short process call it, because it writes files.
+pub fn save_preferences(
+    directory: &std::path::Path,
+    previous: &Preferences,
+    desired: &Preferences,
+) -> io::Result<()> {
+    // First, so a refusal leaves the saved choices as they are.
+    installation::start_with_windows(desired.desktop)?;
+    storage::save(directory, previous, desired)
 }
 
 // Worker-only: shell extensions may wait or dispatch COM. Callers choose the

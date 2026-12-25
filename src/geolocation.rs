@@ -21,6 +21,9 @@ use windows::Win32::{
 
 pub mod dataset;
 
+const CITIES: &str = "DBIP-City-Lite";
+const COUNTRIES: &str = "DBIP-Country-Lite";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Location {
     pub code: Box<str>,
@@ -54,6 +57,8 @@ pub struct Report {
 #[derive(Default)]
 pub struct Geolocation {
     cities: Dataset,
+    /// Ships with NetMap and serves while there is no city data.
+    countries: Dataset,
     version: u64,
 }
 
@@ -93,7 +98,7 @@ struct Database {
 }
 
 impl Database {
-    fn open(path: &Path) -> io::Result<Self> {
+    fn open(path: &Path, kind: &str) -> io::Result<Self> {
         let file = OpenOptions::new()
             .read(true)
             .share_mode(FILE_SHARE_READ.0)
@@ -102,16 +107,15 @@ impl Database {
         // opened incompatible writer also prevents this open from succeeding.
         let mapping = unsafe { Mmap::map(&file)? };
         let reader = Reader::from_source(mapping).map_err(invalid)?;
-        if reader.metadata().database_type != "DBIP-City-Lite" || reader.metadata().build_epoch == 0
-        {
-            return Err(invalid("Unexpected DB-IP dataset type or build date"));
+        if reader.metadata().database_type != kind || reader.metadata().build_epoch == 0 {
+            return Err(invalid("The data is of another type."));
         }
         let ticks = reader
             .metadata()
             .build_epoch
             .checked_add(11_644_473_600)
             .and_then(|seconds| seconds.checked_mul(10_000_000))
-            .ok_or_else(|| invalid("Invalid dataset build date"))?;
+            .ok_or_else(|| invalid("The data has no valid date."))?;
         let time = FILETIME {
             dwLowDateTime: ticks as u32,
             dwHighDateTime: (ticks >> 32) as u32,
@@ -145,7 +149,8 @@ fn invalid(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Er
 impl Geolocation {
     /// All file/mapping access belongs on registered workers. UI code receives
     /// owned locations and this availability report, never a mapped reader.
-    pub fn load(&mut self, data: &Path) -> Report {
+    pub fn load(&mut self, assets: &Path, data: &Path) -> Report {
+        self.countries = load(&assets.join("country.mmdb"), COUNTRIES);
         self.cities = load_city(data);
         self.version += 1;
         self.report()
@@ -159,9 +164,10 @@ impl Geolocation {
     }
 
     pub fn find(&self, address: IpAddr) -> io::Result<Option<Location>> {
-        let Some(database) = self.cities.database() else {
+        let Some(database) = self.cities.database().or(self.countries.database()) else {
             return Ok(None);
         };
+        // A country record is a city record without a city and a point.
         let record = database
             .reader
             .lookup(address)
@@ -197,8 +203,8 @@ impl Geolocation {
     }
 }
 
-fn load(path: &Path) -> Dataset {
-    match Database::open(path) {
+fn load(path: &Path, kind: &str) -> Dataset {
+    match Database::open(path, kind) {
         Ok(database) => Dataset::Ready(Box::new(database)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Dataset::Missing,
         Err(error) => Dataset::Failed(error.to_string()),
@@ -206,7 +212,7 @@ fn load(path: &Path) -> Dataset {
 }
 
 fn load_city(directory: &Path) -> Dataset {
-    let current = load(&directory.join("city.mmdb"));
+    let current = load(&directory.join("city.mmdb"), CITIES);
     if matches!(current, Dataset::Ready(_)) {
         return current;
     }
@@ -233,7 +239,7 @@ fn load_city(directory: &Path) -> Dataset {
         .collect::<Vec<_>>();
     backups.sort_unstable_by_key(|(stamp, _)| std::cmp::Reverse(*stamp));
     for (_, path) in backups {
-        if let ready @ Dataset::Ready(_) = load(&path) {
+        if let ready @ Dataset::Ready(_) = load(&path, CITIES) {
             return ready;
         }
     }
@@ -256,5 +262,21 @@ mod tests {
         // A clock behind the data, and data that is not there, need no update.
         assert!(!ready.outdated(SystemTime::UNIX_EPOCH));
         assert!(!Availability::Missing.outdated(built));
+    }
+
+    #[test]
+    fn countries_serve_while_there_is_no_city_data() {
+        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+        let mut geo = Geolocation::default();
+        let report = geo.load(&assets, Path::new("no such folder"));
+        assert!(matches!(report.cities, Availability::Missing));
+        geo.countries.database().unwrap().reader.verify().unwrap();
+        let location = geo.find("8.8.8.8".parse().unwrap()).unwrap().unwrap();
+        assert_eq!(
+            (&*location.code, &*location.country),
+            ("US", "United States")
+        );
+        assert!(location.point.is_none() && location.city.is_none());
+        assert!(geo.find("192.168.1.1".parse().unwrap()).unwrap().is_none());
     }
 }

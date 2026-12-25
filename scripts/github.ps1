@@ -1,10 +1,11 @@
 #Requires -Version 7.4
 # Has GitHub compile and test the working tree with the CI workflow, so this
-# machine does neither, and brings the finished program back. The working tree
-# goes to the branch `work` as one commit on top of origin/main, and the branch
-# is deleted when the run ends. No commit, stage or checkout happens here:
-# `main`, the index and the files stay as they are. The repository is public,
-# and so is everything this pushes.
+# machine does neither, and brings the finished program and its installer back. The working tree
+# goes to the branch `work` as one commit on top of origin/main, in place of the
+# one before. The branch stays, because it holds the source of the installer that
+# the owner tests, and only the owner approves that for `main` and a release. No
+# commit, stage or checkout happens here: `main`, the index and the files stay as
+# they are. The repository is public, and so is everything this pushes.
 [CmdletBinding()]
 param(
     # Untracked files to send too, such as a new module. The others are listed
@@ -19,7 +20,6 @@ $PSNativeCommandUseErrorActionPreference = $true
 $repo = 'SynoSoftware/NetMap'
 $indexFile = $env:GIT_INDEX_FILE
 $temporary = Join-Path ([IO.Path]::GetTempPath()) "netmap-github-$PID"
-$pushed = $false
 Push-Location -LiteralPath $ProjectRoot
 try {
     New-Item -ItemType Directory -Path $temporary | Out-Null
@@ -38,7 +38,6 @@ try {
     if ($DryRun) { return }
 
     git push --force origin "${commit}:refs/heads/work"
-    $pushed = $true
     # GitHub lists a started run only after a moment. The commit finds it,
     # because gh knows a workflow's name only once it is on the default branch.
     $run = foreach ($try in 1..20) {
@@ -52,9 +51,9 @@ try {
     gh run view $run --repo $repo
 
     $result = gh run view $run --repo $repo --json conclusion,jobs | ConvertFrom-Json
+    $directory = Join-Path $ProjectRoot 'artifacts/github'
     if (($result.jobs | Where-Object name -EQ 'build').conclusion -eq 'success') {
         gh run download $run --repo $repo --name netmap --dir $temporary
-        $directory = Join-Path $ProjectRoot 'artifacts/github'
         $program = Join-Path $directory 'netmap.exe'
         Copy-ProjectAssets -Destination (Join-Path $directory 'assets') -AllowMissing
         # Windows lets a running program be renamed, but not replaced.
@@ -63,6 +62,13 @@ try {
         }
         Move-Item -LiteralPath (Join-Path $temporary 'netmap.exe') -Destination $program
         Write-Host "Program: $program"
+    }
+    # Only an installer that passed its walk.
+    if (($result.jobs | Where-Object name -EQ 'setup').conclusion -eq 'success') {
+        gh run download $run --repo $repo --name setup --dir $temporary
+        $setup = Get-ChildItem -LiteralPath $temporary -Filter '*-Setup.exe' -Recurse
+        Move-Item -LiteralPath $setup.FullName -Destination $directory -Force
+        Write-Host "Installer: $(Join-Path $directory $setup.Name)"
     }
     if ($result.conclusion -ne 'success') {
         # Without the colors, whose escape character gh prints as ^[, the times
@@ -77,11 +83,5 @@ finally {
     # Restored because a caller in the same session keeps this process.
     $env:GIT_INDEX_FILE = $indexFile
     Remove-Item -LiteralPath $temporary -Recurse -Force -ErrorAction Ignore
-    if ($pushed) {
-        # The lease keeps the branch when another check has replaced it. A
-        # branch that stays must not hide the result of the check.
-        $PSNativeCommandUseErrorActionPreference = $false
-        git push "--force-with-lease=work:$commit" origin ':refs/heads/work'
-    }
     Pop-Location
 }

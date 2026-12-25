@@ -20,8 +20,9 @@ notice. The original source is at
 
 ## IP geolocation
 
-IP Geolocation by [DB-IP](https://db-ip.com). NetMap downloads DB-IP City Lite to
-the person's profile and ships none of it. The dataset is licensed under
+IP Geolocation by [DB-IP](https://db-ip.com). `country.mmdb` is DB-IP Country Lite
+of October 2026. NetMap downloads DB-IP City Lite to the person's profile and
+ships none of it. Both datasets are licensed under
 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/), with the notice in
 `notices/DB-IP.txt`. [Monthly downloads](https://db-ip.com/db/lite.php)
 and the [city schema](https://db-ip.com/db/format/ip-to-city-lite/mmdb.html)

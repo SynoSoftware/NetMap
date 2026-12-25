@@ -120,14 +120,14 @@ try {
     Wait-Proof {
         Assert-NoFailure
         $text = [CityProof]::Text($status)
-        $text -match 'City data ready' -and $text -notmatch '(Downloading|Unpacking|Validating|Installing) city data'
+        $text -match 'City data is from' -and $text -notmatch '(Downloading|Unpacking|Validating|Installing) city data'
     } 'City download/install did not complete.' 600
     $city = Get-Item -LiteralPath (Join-Path $data 'city.mmdb')
     $hash = (Get-FileHash -LiteralPath $city.FullName -Algorithm SHA256).Hash
     $installedStatus = [CityProof]::Text($status)
     Stop-Proof
     Start-Proof
-    Wait-Proof { [CityProof]::Text($status) -match 'City data ready' } 'Installed data did not reopen on restart.'
+    Wait-Proof { [CityProof]::Text($status) -match 'City data is from' } 'Installed data did not reopen on restart.'
     Stop-Proof
     [pscustomobject]@{
         CancelledTransferCleanly = $true; NavigationDuringDownload = $true

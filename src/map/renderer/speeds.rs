@@ -47,10 +47,10 @@ struct Hint {
 
 struct Value {
     rates: Option<Rates>,
-    expected: bool,
     counts: Arc<str>,
     available: f32,
-    speeds: Text,
+    /// Nothing without rates: the map never says what it can't show.
+    speeds: Option<Text>,
     details: Text,
 }
 
@@ -131,7 +131,6 @@ impl Speeds {
         }
         if self.value.as_ref().is_some_and(|value| {
             value.rates == prepared.speeds.rates
-                && value.expected == prepared.speeds.expected
                 && value.counts == prepared.traffic
                 && value.available == available
         }) {
@@ -151,21 +150,13 @@ impl Speeds {
                     // SAFETY: The layout keeps its own reference to the brush.
                     unsafe { speeds.layout.SetDrawingEffect(brush, arrow)? };
                 }
-                speeds
+                Some(speeds)
             }
-            None => {
-                let text = if prepared.speeds.expected {
-                    "Measuring speeds…"
-                } else {
-                    "Speeds not measured"
-                };
-                self.text(text, &self.rate_format, available)?
-            }
+            None => None,
         };
         let details = self.text(&prepared.traffic, &self.count_format, available)?;
         self.value = Some(Value {
             rates: prepared.speeds.rates,
-            expected: prepared.speeds.expected,
             counts: Arc::clone(&prepared.traffic),
             available,
             speeds,
@@ -232,7 +223,8 @@ impl Speeds {
             return;
         };
         let size = prepared.viewport.size;
-        let height = value.speeds.height + value.details.height;
+        let height =
+            value.speeds.as_ref().map_or(0.0, |speeds| speeds.height) + value.details.height;
         if size.X < 4.0 * MARGIN || size.Y < height + 2.0 * MARGIN {
             return;
         }
@@ -243,7 +235,8 @@ impl Speeds {
         // SAFETY: Main BeginDraw is live and the text layouts are retained.
         unsafe {
             device.context.SetTransform(&Matrix3x2::identity());
-            for (text, brush) in [(&value.speeds, &self.ink), (&value.details, &self.soft)] {
+            let speeds = value.speeds.iter().map(|speeds| (speeds, &self.ink));
+            for (text, brush) in speeds.chain([(&value.details, &self.soft)]) {
                 let left = size.X - MARGIN - text.width;
                 let _ = text.layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
                 device.context.DrawTextLayout(

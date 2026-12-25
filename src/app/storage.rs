@@ -44,6 +44,11 @@ impl<'a> File<'a> {
         }
     }
 
+    /// Reads without the lock, and so without creating or writing anything.
+    pub fn peek(directory: &Path, name: &str) -> io::Result<String> {
+        read(&directory.join(format!("{name}.txt")))
+    }
+
     pub fn commit(&self, previous: &str, desired: &str) -> io::Result<()> {
         let candidate = Temporary::write(self.directory, self.name, desired)?;
         let rollback = self.directory.join(format!("{}.rollback", self.name));
@@ -61,7 +66,7 @@ fn read(path: &Path) -> io::Result<String> {
     if text.len() > 65536 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Saved file is too large",
+            "The settings file is too large.",
         ));
     }
     Ok(text)

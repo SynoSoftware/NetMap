@@ -144,8 +144,6 @@ pub enum SpeedCorner {
 pub struct Speeds {
     pub corner: SpeedCorner,
     pub rates: Option<Rates>,
-    /// Without rates, whether they are still to come.
-    pub expected: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -281,12 +279,11 @@ impl Map {
             state.revision += 1;
         }
     }
-    pub fn set_rates(&self, rates: Option<Rates>, expected: bool) -> bool {
+    pub fn set_rates(&self, rates: Option<Rates>) -> bool {
         let mut state = self.state.borrow_mut();
         let speeds = Speeds {
             corner: state.speeds.corner,
             rates,
-            expected,
         };
         if state.speeds == speeds {
             return false;

@@ -1,9 +1,11 @@
 # Runtime assets
 
-Both files are tracked, and packaging without `-Scaffold` requires them:
+These files are tracked, and packaging without `-Scaffold` requires them:
 
 - `world.bin`: copied unchanged from the documented TinyTorrent2 source; its
   recorded hash is retained in the porting guide.
+- `country.mmdb`: DB-IP Country Lite of October 2026, unpacked and otherwise
+  unchanged. It serves until NetMap has city data, so its age matters little.
 - `Attribution.md`: actual source revisions, applicable notices and attribution
   links.
 

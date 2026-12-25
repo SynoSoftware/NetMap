@@ -33,11 +33,16 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Cancelled => f.write_str("Download cancelled"),
-            Self::Status(status) => write!(f, "Server returned HTTP {status}"),
-            Self::TooLarge => f.write_str("Download exceeds the supported file size"),
+            Self::Cancelled => f.write_str("The download was canceled."),
+            Self::Status(status) => write!(f, "The server isn't available (error {status})."),
+            Self::TooLarge => f.write_str("The download is larger than expected."),
             Self::Io(error) => error.fmt(f),
-            Self::Native(error) => error.fmt(f),
+            // Windows has no text of its own for these codes.
+            Self::Native(error) => write!(
+                f,
+                "The server can't be reached (error {}).",
+                error.code().0 & 0xffff
+            ),
         }
     }
 }
@@ -353,7 +358,11 @@ pub fn download(
             progress(received, total);
         }
         if total.is_some_and(|size| size != received) {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Incomplete download").into());
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "The download stopped early.",
+            )
+            .into());
         }
     }
     Ok(())

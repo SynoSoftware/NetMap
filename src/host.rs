@@ -2,6 +2,7 @@ use crate::app::{Application, REFRESH_MESSAGE};
 use std::{
     cell::{Cell, OnceCell, RefCell},
     rc::Rc,
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -23,6 +24,7 @@ pub(crate) mod desktop;
 mod fullscreen;
 mod hosting;
 pub(crate) mod ids;
+pub(crate) mod instance;
 mod menu;
 mod moving;
 #[cfg(test)]
@@ -45,6 +47,7 @@ mod tray;
 
 const TRAY_MESSAGE: u32 = WM_APP + 12;
 const SIGHT_TIMER: usize = 3;
+const DESKTOP_TIMER: usize = 4;
 
 pub(crate) fn shell_apartment() -> Result<impl Drop> {
     accessibility::Apartment::new(windows::Win32::System::Com::COINIT_APARTMENTTHREADED)
@@ -65,6 +68,8 @@ struct Host {
     activity: RefCell<Option<activity::Activity>>,
     foreground: RefCell<Option<activity::Foreground>>,
     saver_covered: Cell<bool>,
+    started: Instant,
+    opens: bool,
     /// The share of the map on the desktop that other windows leave in sight.
     in_sight: Cell<f32>,
     failure: RefCell<Option<Error>>,
@@ -82,7 +87,7 @@ struct Host {
     /// The displays that the open menu lists.
     displays: RefCell<Vec<desktop::Monitor>>,
     /// Whether NetMap may still ask once for the right to measure speeds.
-    may_ask: Cell<bool>,
+    may_measure: Cell<bool>,
     /// The failed command that the person has been told about.
     reported: RefCell<Option<crate::app::Problem>>,
     desktop_attachment: RefCell<Option<desktop::Attached>>,
@@ -90,7 +95,8 @@ struct Host {
     tray: OnceCell<tray::Tray>,
 }
 
-pub fn run(app: Rc<Application>) -> Result<()> {
+/// `opens` shows the map in its window first, also when it is the background.
+pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
     let _apartment =
         accessibility::Apartment::new(windows::Win32::System::Com::COINIT_APARTMENTTHREADED)?;
     let host = Box::new(Host {
@@ -106,6 +112,8 @@ pub fn run(app: Rc<Application>) -> Result<()> {
         activity: RefCell::new(None),
         foreground: RefCell::new(None),
         saver_covered: Cell::new(false),
+        started: Instant::now(),
+        opens,
         in_sight: Cell::new(1.0),
         failure: RefCell::new(None),
         hosting_preferences: RefCell::new(None),
@@ -116,7 +124,7 @@ pub fn run(app: Rc<Application>) -> Result<()> {
         choosing: Cell::new(false),
         saved_view: Cell::new(None),
         displays: RefCell::default(),
-        may_ask: Cell::new(false),
+        may_measure: Cell::new(false),
         reported: RefCell::default(),
         desktop_attachment: RefCell::new(None),
         desktop_monitor: RefCell::new(None),
@@ -229,7 +237,7 @@ pub fn run(app: Rc<Application>) -> Result<()> {
             host.app
                 .load_world()
                 .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
-            host.may_ask.set(true);
+            host.may_measure.set(true);
             host.refresh_status();
             Ok(())
         })();
@@ -295,8 +303,8 @@ impl Host {
         }
     }
 
-    /// Restores the saved place, and opens the map unless it starts on the
-    /// desktop. Both choices come from files that load after the window.
+    /// Restores the saved place, and opens the map unless Windows started NetMap
+    /// for the desktop. Both choices come from files that load after the window.
     fn restore_window(&self) {
         let window = self.window.get();
         if window.is_invalid() || !self.preferences_loaded() {
@@ -308,7 +316,7 @@ impl Host {
         // The person can open the window before its saved place arrives.
         // SAFETY: Reads our own live window.
         let open = unsafe { IsWindowVisible(window).as_bool() };
-        let show = if self.background_enabled() && !open {
+        let show = if self.background_enabled() && !self.opens && !open {
             SW_HIDE
         } else {
             SW_SHOWNORMAL
@@ -337,6 +345,9 @@ impl Host {
             });
             if !restored {
                 let _ = ShowWindow(window, show);
+            }
+            if self.opens {
+                let _ = SetForegroundWindow(window);
             }
         }
         self.saved_view.set(placement.and_then(|saved| saved.view));
@@ -453,7 +464,7 @@ impl Host {
             let view = self.app.map.viewport();
             let center = view.geographic_center();
             let help = HSTRING::from(format!(
-                "{description}. View: {:.3}×; latitude {:.3}; longitude {:.3}. Arrow keys inspect connections; plus and minus zoom; Ctrl+arrows pan; Ctrl+0 fits; Escape closes the map.",
+                "{description}. View: {:.3}×; latitude {:.3}; longitude {:.3}. Arrow keys select a place. Plus and Minus zoom. Ctrl+arrow keys move the map. Ctrl+0 shows the whole world. Esc closes the map.",
                 view.zoom, center.latitude, center.longitude,
             ));
             // SAFETY: Native text remains available to ordinary HWND clients.
@@ -734,6 +745,10 @@ unsafe extern "system" fn main_proc(
                 host.refresh_sight();
                 return LRESULT(0);
             }
+            WM_TIMER if wparam.0 == DESKTOP_TIMER => {
+                host.retry_desktop();
+                return LRESULT(0);
+            }
             WM_HOTKEY => {
                 if host.moving() {
                     host.close_map();
@@ -811,7 +826,7 @@ unsafe extern "system" fn main_proc(
                 host.refresh_native_appearance();
                 host.apply_hosting_preferences();
                 host.accept_desktop();
-                host.ask_for_speeds();
+                host.measure_speeds();
                 host.refresh_key();
                 host.refresh_status();
                 let map = host.map_window.get();
@@ -822,6 +837,22 @@ unsafe extern "system" fn main_proc(
                     });
                 }
                 return LRESULT(0);
+            }
+            instance::OPEN_REQUEST => {
+                if host.exit_requested.get() || host.failure.borrow().is_some() {
+                    return LRESULT(0);
+                }
+                // Posted, because this request can arrive inside another call.
+                // SAFETY: Posts only to our own window.
+                let posted = unsafe {
+                    PostMessageW(
+                        Some(window),
+                        WM_COMMAND,
+                        WPARAM(usize::from(ids::IDM_OPEN_MAP)),
+                        LPARAM(0),
+                    )
+                };
+                return LRESULT(posted.is_ok().into());
             }
             TRAY_MESSAGE => {
                 host.tray_message(wparam, lparam);
@@ -915,7 +946,7 @@ pub fn show_startup_error(error: &Error) {
     unsafe {
         MessageBoxW(
             None,
-            &HSTRING::from(format!("NetMap could not start.\n\n{error}")),
+            &HSTRING::from(format!("NetMap couldn't start.\n\n{error}")),
             w!("NetMap"),
             MB_OK | MB_ICONERROR,
         );

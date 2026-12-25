@@ -89,7 +89,7 @@ impl Settings {
             Ok(preferences) => self.committed = preferences,
             Err(error) => {
                 self.error = Some(Problem {
-                    title: "Your settings could not be read",
+                    title: "Your settings couldn't be read",
                     text: error.to_string(),
                 })
             }
@@ -123,7 +123,7 @@ impl Settings {
             }
             Err(error) => {
                 self.error = Some(Problem {
-                    title: "Your settings could not be saved",
+                    title: "Your settings couldn't be saved",
                     text: error.to_string(),
                 })
             }

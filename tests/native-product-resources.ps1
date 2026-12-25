@@ -388,8 +388,8 @@ try {
         }
         Wait-Ready {
             $text=[ProductResources]::Status($window,$process.Id)
-            $text -match 'Capture restricted' -and $text -match 'Manual origin: 0, 0' -and $text -match 'located; .* unmapped' -and $text -notmatch 'Country data (is missing|unavailable)' -and
-                ($arm -ne 'city' -or $text -match 'City data ready')
+            $text -match 'Speeds are off' -and $text -match 'location is set to 0, 0' -and $text -match 'on the map, .* without a location' -and $text -notmatch 'Country data (is missing|unavailable)' -and
+                ($arm -ne 'city' -or $text -match 'City data is from')
         } 'Actual restricted facts/local location readiness did not settle.'
         $armRecord.ReadinessUtc=[DateTime]::UtcNow.ToString('o')
         if ($IdleTrimOnly) {

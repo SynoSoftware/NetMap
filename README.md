@@ -4,11 +4,15 @@ A lightweight native Windows app that visualizes your PC's TCP/UDP connections
 and live traffic on a world map, with desktop background and screensaver modes.
 Built in Rust with Win32, porting TinyTorrent2's map without its UI framework.
 **Current state: both stages implemented; acceptance remains open.**
-NetMap starts as the desktop background, behind the icons. The tray icon's menu
+The map is the desktop background by default, behind the icons. The tray icon's menu
 holds every command: open the map in a window, move it on the desktop, choose the
-display, start whole-PC capture, change the move key, and Exit.
-NetMap downloads its city data (about 60 MB, from DB-IP) when it has none. When
-that data is more than a month old, the menu also offers Update city data.
+display, measure speeds, change the shortcut that moves the map, and Exit.
+While the map is the desktop background, the installed NetMap starts with
+Windows, straight behind the icons. When the person starts it, the map opens in
+its window, also when NetMap already runs. Closing it puts it on the desktop.
+NetMap ships country data and downloads city data (about 60 MB, from DB-IP) when
+it has none. Until then the map shows countries. When the city data is more than
+a month old, the menu also offers Update city data.
 Arcs lead from this PC to the places it talks to. A thicker arc carries more
 traffic; its color shows whether this PC mostly receives or sends. The speeds and
 the connection and country counts stand in the corner.
@@ -26,7 +30,9 @@ settings of its own.
 Whole-PC traffic collection requires Windows tracing rights. Explicitly choosing
 the capture command requests elevation for the same collector in a separate
 process; ordinary viewers subscribe through a restricted read-only local pipe.
-NetMap asks for those rights once at each start; the saver never does.
+Setup asks whether NetMap may run as administrator. If it may, the installed
+NetMap starts that process through a scheduled task and shows no prompt. Otherwise
+Windows asks only when the person selects **Measure speeds** in the menu.
 Without tracing rights or a broker, NetMap shows TCP connections without traffic. Controlled production ETW and authenticated broker
 source-replacement checks pass under their recorded scopes. Complete Windows
 hosting, visual/performance and resource acceptance remains open; see the
@@ -76,8 +82,9 @@ pwsh -File .\scripts\github.ps1 -DryRun
 pwsh -File .\scripts\github.ps1 -Add <new files>
 ```
 
-It sends the working tree to the temporary branch `work`, waits for the result
-and puts the program in `artifacts\github`. The repository is public, so what it
+It sends the working tree to the branch `work`, waits for the result and puts the
+program and its installer in `artifacts\github`. The branch holds the source of
+that installer until the owner approves it for `main` and a release. The repository is public, so what it
 sends is public too. Name each new untracked file with `-Add`; `-DryRun` lists
 them and sends nothing.
 

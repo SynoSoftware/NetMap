@@ -25,6 +25,17 @@ pub struct Facts {
     pub partial: bool,
 }
 
+impl Facts {
+    pub fn counts(&self) -> String {
+        let noun = if self.connections == 1 {
+            "connection"
+        } else {
+            "connections"
+        };
+        format!("{} {noun}, {} active", self.connections, self.active)
+    }
+}
+
 fn coordinates(point: Point) -> (u64, u64) {
     // Numeric equality treats both signs of zero as the same coordinate.
     let bits = |value: f64| if value == 0.0 { 0 } else { value.to_bits() };
@@ -403,23 +414,17 @@ impl Model {
     }
 
     pub fn describe(&self, destination: &Destination) -> String {
-        let Facts {
-            name,
-            connections,
-            active,
-            rates,
-            partial,
-        } = self.facts(destination);
-        let rates = rates.map_or_else(
-            || "Receive: Unavailable\nSend: Unavailable".to_string(),
+        let facts = self.facts(destination);
+        let rates = facts.rates.map_or_else(
+            || "Speeds are off".to_string(),
             |rates| {
-                let partial = if partial {
-                    "\nMeasurement: Partial traffic"
+                let partial = if facts.partial {
+                    "\nSome traffic isn't measured"
                 } else {
                     ""
                 };
                 format!(
-                    "Receive: {}\nSend: {}{partial}",
+                    "Receiving {}\nSending {}{partial}",
                     crate::units::rate(rates.received),
                     crate::units::rate(rates.sent)
                 )
@@ -428,17 +433,15 @@ impl Model {
         let precision = match &destination.landing.area {
             // Only one region names where an estimate places its share.
             Some(area) if destination.others.is_empty() => format!(
-                "Country estimate near {area}\nShare: {:.0}% of grouped traffic",
+                "Estimated location near {area}, with {:.0}% of the country's traffic",
                 destination.landing.share * 100.0
             ),
             _ if self.groups_of(destination).any(|group| group.estimated) => {
-                "Approximate country location".to_string()
+                "Only the country is known".to_string()
             }
-            _ => "Approximate city location".to_string(),
+            _ => "Approximate location".to_string(),
         };
-        format!(
-            "{name}\nConnections: {connections} • Active: {active}\n{rates}\nAccuracy: {precision}"
-        )
+        format!("{}\n{}\n{rates}\n{precision}", facts.name, facts.counts())
     }
 }
 

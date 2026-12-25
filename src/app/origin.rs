@@ -93,8 +93,9 @@ impl Origin {
     }
 
     pub fn preferences_failed(&mut self) {
-        self.state =
-            State::Blocked("Origin unavailable: saved preferences could not be read.".into());
+        self.state = State::Blocked(
+            "Your location isn't known, because your settings couldn't be read.".into(),
+        );
     }
 
     fn automatic(&self) -> bool {
@@ -262,11 +263,9 @@ impl Origin {
                 retry: Retry::Locate(address),
                 ..
             } => self.locate(address),
-            State::Discovering { .. } => self.fail(
-                "Public-address discovery timed out".into(),
-                Retry::Discover,
-                now,
-            ),
+            State::Discovering { .. } => {
+                self.fail("The server didn't answer.".into(), Retry::Discover, now)
+            }
             _ => {}
         }
     }
@@ -276,7 +275,7 @@ impl Origin {
     }
 
     pub fn timer_failed(&mut self) {
-        self.state = State::Blocked("Automatic origin refresh could not be scheduled.".into());
+        self.state = State::Blocked("Your location can't be updated.".into());
     }
 
     pub fn point(&self, world: Option<&World>) -> Option<Point> {
@@ -294,38 +293,36 @@ impl Origin {
 
     pub fn status(&self) -> String {
         let status = match &self.state {
-            State::Waiting => "Waiting for saved origin preferences.".into(),
+            State::Waiting
+            | State::Debouncing(_)
+            | State::Discovering { .. }
+            | State::WaitingForData(_)
+            | State::Locating { .. } => "Finding your location…".into(),
             State::Blocked(reason) => reason.clone(),
             State::Manual(point) => {
-                format!("Manual origin: {}, {}.", point.latitude, point.longitude)
+                format!(
+                    "Your location is set to {}, {}.",
+                    point.latitude, point.longitude
+                )
             }
-            State::Debouncing(_) => {
-                "Origin unknown: network changed; waiting for it to settle.".into()
-            }
-            State::Discovering { .. } => "Finding public egress address…".into(),
-            State::WaitingForData(_) => "Origin unknown: waiting for local location data.".into(),
-            State::Locating { .. } => "Locating the public egress address locally…".into(),
-            State::Ready { location: None, .. } => {
-                "Automatic origin is unknown in the installed location data.".into()
-            }
+            State::Ready { location: None, .. } => "Your location isn't known.".into(),
             State::Ready {
                 location: Some(location),
                 ..
             } => match &location.city {
-                Some(city) if location.point.is_some() => format!(
-                    "Approximate automatic origin: {city}, {}.",
-                    location.country
-                ),
-                _ => format!("Automatic origin: {} (country estimate).", location.country),
+                Some(city) if location.point.is_some() => {
+                    format!("Your location is near {city}, {}.", location.country)
+                }
+                _ => format!("Your location is in {}.", location.country),
             },
             State::Failed { reason, .. } => {
-                format!("Origin unknown: {reason}. Retrying with backoff.")
+                format!("Your location isn't known yet. {reason} NetMap will try again.")
             }
         };
         if self.automatic()
             && let Some(error) = &self.watch_error
         {
-            format!("{status} Network-change detection unavailable: {error}")
+            format!("{status} Network changes can't be detected: {error}")
         } else {
             status
         }
@@ -336,7 +333,7 @@ pub fn parse_address(bytes: &[u8]) -> Result<IpAddr, String> {
     let address: IpAddr = std::str::from_utf8(bytes)
         .ok()
         .and_then(|text| text.trim().parse().ok())
-        .ok_or_else(|| "The discovery provider did not return an IP address".to_owned())?;
+        .ok_or_else(|| "The server sent no address.".to_owned())?;
     let address = match address {
         IpAddr::V6(address) => address
             .to_ipv4_mapped()
@@ -345,7 +342,7 @@ pub fn parse_address(bytes: &[u8]) -> Result<IpAddr, String> {
         _ => address,
     };
     if address.is_unspecified() || address.is_loopback() || address.is_multicast() {
-        return Err("The discovery provider returned an unusable egress address".into());
+        return Err("The server sent an address that can't be used.".into());
     }
     Ok(address)
 }

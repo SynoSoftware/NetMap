@@ -20,32 +20,11 @@ const TOP: i32 = 10;
 const SIDE: i32 = 14;
 const BOTTOM: i32 = 12;
 const LINE: i32 = 20;
-const NOTE_LINE: i32 = 16;
-const NOTE_GAP: i32 = 4;
 /// Between an arrow and its speed, and between the two speeds.
 const ARROW_GAP: i32 = 4;
 const SPEED_GAP: i32 = 14;
 /// Keeps the card clear of the pointer.
 const DISTANCE: i32 = 16;
-
-fn counts(facts: &Facts) -> String {
-    let noun = if facts.connections == 1 {
-        "connection"
-    } else {
-        "connections"
-    };
-    format!("{} {noun}, {} active", facts.connections, facts.active)
-}
-
-/// An address gives a country or a city, never the exact place.
-fn notes(facts: &Facts) -> impl Iterator<Item = &'static str> {
-    // Without any speeds, the line above already says that they are missing.
-    let partial = facts.partial && facts.rates.is_some();
-    partial
-        .then_some("Some traffic is not measured")
-        .into_iter()
-        .chain(["Approximate location"])
-}
 
 /// One run of text on the card, placed in client pixels.
 struct Run {
@@ -60,13 +39,11 @@ enum Face {
     Text,
     Down,
     Up,
-    Note,
 }
 
 struct Fonts {
     name: Font,
     text: Font,
-    note: Font,
     dpi: u32,
 }
 
@@ -75,7 +52,6 @@ impl Fonts {
         Ok(Self {
             name: Font::text(14, 600, dpi)?,
             text: Font::text(14, 400, dpi)?,
-            note: Font::text(12, 400, dpi)?,
             dpi,
         })
     }
@@ -84,7 +60,6 @@ impl Fonts {
         match face {
             Face::Name => &self.name,
             Face::Text | Face::Down | Face::Up => &self.text,
-            Face::Note => &self.note,
         }
     }
 }
@@ -119,21 +94,18 @@ fn arrange(facts: &Facts, fonts: &Fonts) -> (SIZE, Vec<Run>) {
         size.cy += tallest;
     };
     line(LINE, vec![(facts.name.clone(), Face::Name, 0)]);
-    line(LINE, vec![(counts(facts), Face::Text, 0)]);
-    line(
-        LINE,
-        match facts.rates {
-            Some(rates) => vec![
+    line(LINE, vec![(facts.counts(), Face::Text, 0)]);
+    // Without rates the card is shorter; it never says what it can't show.
+    if let Some(rates) = facts.rates {
+        line(
+            LINE,
+            vec![
                 ("↓".into(), Face::Down, ARROW_GAP),
                 (rate(rates.received), Face::Text, SPEED_GAP),
                 ("↑".into(), Face::Up, ARROW_GAP),
                 (rate(rates.sent), Face::Text, 0),
             ],
-            None => vec![("Speeds not measured".into(), Face::Text, 0)],
-        },
-    );
-    for note in notes(facts) {
-        line(NOTE_GAP + NOTE_LINE, vec![(note.into(), Face::Note, 0)]);
+        );
     }
     size.cy += px(BOTTOM);
     (size, runs)
@@ -312,7 +284,6 @@ fn paint(window: HWND, state: &State) {
             Face::Name | Face::Text => surface.ink,
             Face::Down => surface.down,
             Face::Up => surface.up,
-            Face::Note => surface.soft,
         };
         canvas.text(
             &run.text,
@@ -357,7 +328,7 @@ mod tests {
     use crate::connections::Rates;
 
     #[test]
-    fn a_card_names_what_it_could_not_measure() {
+    fn a_card_leaves_out_what_it_could_not_measure() {
         let mut facts = Facts {
             name: "United States".into(),
             connections: 1,
@@ -365,15 +336,13 @@ mod tests {
             rates: None,
             partial: true,
         };
-        assert_eq!(counts(&facts), "1 connection, 0 active");
-        assert_eq!(notes(&facts).collect::<Vec<_>>(), ["Approximate location"]);
+        assert_eq!(facts.counts(), "1 connection, 0 active");
+        let fonts = Fonts::new(96).unwrap();
+        assert_eq!(arrange(&facts, &fonts).1.len(), 2);
         facts.rates = Some(Rates {
             received: 1.0,
             sent: 0.0,
         });
-        assert_eq!(
-            notes(&facts).collect::<Vec<_>>(),
-            ["Some traffic is not measured", "Approximate location"]
-        );
+        assert_eq!(arrange(&facts, &fonts).1.len(), 6);
     }
 }

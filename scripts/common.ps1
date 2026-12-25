@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
 $BuildTarget = 'x86_64-pc-windows-msvc'
-$RuntimeAssets = @('world.bin', 'Attribution.md')
+$RuntimeAssets = @('world.bin', 'country.mmdb', 'Attribution.md')
 
 function Copy-ProjectAssets {
     param([Parameter(Mandatory)][string] $Destination, [switch] $AllowMissing)

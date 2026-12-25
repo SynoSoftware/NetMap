@@ -325,7 +325,7 @@ try {
     Wait-Until {
         if ($window.HasExited) { throw 'Ordinary release window exited before shared capture readiness.' }
         $status = [BrokerWindows]::Status($releaseWindow, [uint32]$window.Id)
-        if ($status -match 'Capture complete' -and $status -match ';\s*[1-9]\d* transferring with measured traffic') {
+        if ($status -match 'Receiving ' -and $status -notmatch "isn't measured" -and $status -match '\b[1-9]\d* active') {
             $result.ReleaseWindowStatus = $status
             $result.ReleaseWindowStatusUtc = [DateTime]::UtcNow.ToString('o')
             return $true

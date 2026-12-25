@@ -10,7 +10,7 @@ distributed application. Build-only tools are not runtime frameworks.
 
 `TinyTorrent2-MPL-2.0.txt` covers the translated geography, viewport and renderer sources.
 The bundled map geography has its provenance in `assets/Attribution.md`;
-`DB-IP.txt` covers the city data that NetMap downloads.
+`DB-IP.txt` covers the bundled country data and the city data that NetMap downloads.
 NetMap draws its text and icons with fonts that are part of Windows and ships no
 font of its own.
 

@@ -47,6 +47,8 @@ changing the corresponding paths:
   also read [Origin transitions](docs/agents/architecture.md#origin-transitions).
 - **Map port or assets:** [Porting](docs/agents/porting.md) before translating
   source, copying assets or changing map math, navigation, effects or caches.
+- **Release notes:** [Writing What's new](docs/agents/whats-new.md) before editing
+  `docs/WHATS-NEW.md`.
 - **Stage work or acceptance:** the affected stage in [Development and verification](docs/agents/development.md)
   and its shared validation before implementing or accepting a deliverable.
 

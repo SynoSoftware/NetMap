@@ -55,12 +55,7 @@ fn valid(value: &Preferences) -> bool {
 }
 
 fn decode(text: &str) -> io::Result<Preferences> {
-    let invalid = || {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid NetMap preferences file",
-        )
-    };
+    let invalid = || io::Error::new(io::ErrorKind::InvalidData, "The settings file is damaged.");
     let mut lines = text.lines();
     if lines.next() != Some("NetMap preferences 1") {
         return Err(invalid());
@@ -121,6 +116,12 @@ pub fn load(directory: &Path) -> io::Result<Preferences> {
     read_current(&crate::app::storage::File::open(directory, "preferences")?)
 }
 
+/// For the collector. It has administrator rights, so in the person's own folder
+/// it must only read: another program could turn a write there against Windows.
+pub fn peek(directory: &Path) -> io::Result<Preferences> {
+    crate::app::storage::File::peek(directory, "preferences").and_then(|text| decode(&text))
+}
+
 fn read_current(file: &crate::app::storage::File<'_>) -> io::Result<Preferences> {
     match file.read() {
         Ok(text) => decode(&text),
@@ -133,7 +134,7 @@ pub fn save(directory: &Path, previous: &Preferences, desired: &Preferences) -> 
     if !valid(desired) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "NetMap cannot use these choices",
+            "NetMap can't use these settings.",
         ));
     }
     // Another NetMap process must not interleave this small transaction. An

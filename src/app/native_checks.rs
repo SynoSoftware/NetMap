@@ -170,7 +170,7 @@ pub(crate) fn run() -> Result<()> {
         .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
     let endpoint = work::Endpoint::new(&app)?;
     app.wake.set(endpoint.window());
-    let result = host::run(Rc::clone(&app));
+    let result = host::run(Rc::clone(&app), false);
     app.finish();
     drop(endpoint);
     result
