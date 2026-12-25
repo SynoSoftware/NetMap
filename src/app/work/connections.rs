@@ -1,5 +1,5 @@
 use super::{ConnectionCommand, ConnectionUpdate, Reporter};
-use crate::connections::{Collector, Highlight, Publication, etw, pipe};
+use crate::connections::{Collector, Highlight, etw, pipe};
 use std::{
     sync::{
         Arc, Mutex,
@@ -16,11 +16,6 @@ pub(crate) enum Source {
     Broker(GUID),
 }
 
-/// A map on the desktop shows this much time as one sample. Each update costs a
-/// new map, and a background does not need one every two seconds. Samples take a
-/// little over two seconds, so this joins three of them.
-const BACKGROUND_SAMPLE: Duration = Duration::from_millis(5500);
-
 type Latest = Arc<Mutex<Option<Result<ConnectionUpdate, String>>>>;
 
 /// One worker chooses the available source. Both roles use the same Collector;
@@ -31,7 +26,6 @@ pub(super) fn run(
     consumers: mpsc::SyncSender<(u64, etw::Consumer)>,
     latest: Latest,
     reporter: Reporter,
-    background: Arc<AtomicBool>,
     retired: Arc<AtomicBool>,
 ) {
     let mut collector: Option<Collector> = None;
@@ -42,7 +36,6 @@ pub(super) fn run(
     let mut next_probe = Instant::now();
     let mut next_sample = Instant::now();
     let mut next_accumulate = Instant::now();
-    let mut pace = Pace::new(background);
     while !retired.load(Ordering::Acquire) {
         while let Ok(command) = requests.try_recv() {
             command.apply(&mut highlight, source, collector.as_mut());
@@ -69,11 +62,8 @@ pub(super) fn run(
                     last_broker = Some((received.epoch, received.sequence));
                     let current = Source::Broker(received.epoch);
                     source = Some(current);
-                    let Some(publication) = pace.accept(current, received.publication) else {
-                        continue;
-                    };
                     let update = ConnectionUpdate {
-                        publication,
+                        publication: received.publication,
                         source: current,
                     };
                     publish(&latest, &reporter, Ok(update));
@@ -124,17 +114,12 @@ pub(super) fn run(
                 let current = Source::Local(generation);
                 let result = collector
                     .sample(highlight)
-                    .map(|publication| pace.accept(current, publication))
-                    .transpose();
-                if let Some(result) = result {
-                    let result = result
-                        .map(|publication| ConnectionUpdate {
-                            publication,
-                            source: current,
-                        })
-                        .map_err(|error| error.to_string());
-                    publish(&latest, &reporter, result);
-                }
+                    .map(|publication| ConnectionUpdate {
+                        publication,
+                        source: current,
+                    })
+                    .map_err(|error| error.to_string());
+                publish(&latest, &reporter, result);
                 next_sample = Instant::now() + Duration::from_secs(2);
             }
         }
@@ -143,45 +128,6 @@ pub(super) fn run(
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
-    }
-}
-
-/// Joins samples for a map on the desktop.
-struct Pace {
-    background: Arc<AtomicBool>,
-    /// The source whose first measured sample the map already has.
-    started: Option<Source>,
-    held: Option<(Source, Publication)>,
-}
-
-impl Pace {
-    fn new(background: Arc<AtomicBool>) -> Self {
-        Self {
-            background,
-            started: None,
-            held: None,
-        }
-    }
-
-    /// Returns the sample to show now, or keeps it for the next one.
-    fn accept(&mut self, source: Source, mut publication: Publication) -> Option<Publication> {
-        if let Some((_, earlier)) = self.held.take().filter(|(held, _)| *held == source) {
-            Arc::make_mut(&mut publication.snapshot).extend_back(&earlier.snapshot);
-            publication.limitation = publication.limitation.or(earlier.limitation);
-        }
-        let interval = publication.snapshot.interval;
-        let measured = interval.end.saturating_sub(interval.begin);
-        if self.started == Some(source)
-            && self.background.load(Ordering::Acquire)
-            && measured < BACKGROUND_SAMPLE
-        {
-            self.held = Some((source, publication));
-            return None;
-        }
-        if !measured.is_zero() {
-            self.started = Some(source);
-        }
-        Some(publication)
     }
 }
 

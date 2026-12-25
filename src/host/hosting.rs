@@ -160,7 +160,6 @@ impl Host {
                 .map_err(|error| error.to_string())?;
             self.desktop_monitor.replace(Some(monitor.clone()));
             self.desktop_attachment.replace(Some(attached));
-            self.app.set_background(true);
             // SAFETY: The timer belongs to our live window.
             unsafe {
                 SetTimer(Some(self.window.get()), SIGHT_TIMER, 1000, None);
@@ -253,7 +252,6 @@ impl Host {
             );
         }
         self.desktop_monitor.take();
-        self.app.set_background(false);
         self.in_sight.set(1.0);
         // SAFETY: Ends only our own window's timer.
         unsafe {

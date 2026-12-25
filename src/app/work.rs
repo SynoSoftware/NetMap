@@ -122,7 +122,6 @@ pub struct Work {
     origin: Option<OriginWork>,
     network_changed: Arc<AtomicBool>,
     connections: Option<mpsc::SyncSender<ConnectionCommand>>,
-    background: Arc<AtomicBool>,
     pending_highlight: Option<Highlight>,
     latest_connections: Arc<Mutex<Option<std::result::Result<ConnectionUpdate, String>>>>,
     endpoint: Cell<HWND>,
@@ -311,7 +310,6 @@ impl Work {
             origin: None,
             network_changed: Arc::new(AtomicBool::new(false)),
             connections: None,
-            background: Arc::default(),
             pending_highlight: None,
             latest_connections: Arc::new(Mutex::new(None)),
             endpoint: Cell::new(HWND::default()),
@@ -360,7 +358,6 @@ impl Work {
         let reporter = self.reporter(endpoint);
         let retired = Arc::clone(&self.cancelled);
         let latest = Arc::clone(&self.latest_connections);
-        let background = Arc::clone(&self.background);
         let (commands, requests) = mpsc::sync_channel(2);
         let (consumer_sender, consumer_receiver) = mpsc::sync_channel::<(u64, etw::Consumer)>(1);
         let trace_commands = commands.clone();
@@ -390,17 +387,11 @@ impl Work {
                 consumer_sender,
                 latest,
                 reporter,
-                background,
                 retired,
             );
         })?;
         self.connections = Some(commands);
         Ok(())
-    }
-
-    /// Whether the map is a desktop background, which needs fewer updates.
-    pub fn set_background(&self, background: bool) {
-        self.background.store(background, Ordering::Release);
     }
 
     pub fn configure_connections(&mut self, highlight: Highlight) {

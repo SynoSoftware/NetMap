@@ -655,11 +655,6 @@ impl Application {
         self.map.pointed(self.pointed.borrow().as_ref()?)
     }
 
-    /// Whether the map is a desktop background, which needs fewer updates.
-    pub fn set_background(&self, background: bool) {
-        self.work.borrow().set_background(background);
-    }
-
     /// Whether the elevated collector measures the whole PC.
     pub fn capturing(&self) -> bool {
         matches!(self.connection_source.get(), Some(work::Source::Broker(_)))

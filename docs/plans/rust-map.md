@@ -1348,9 +1348,7 @@ activation is a Windows launch/lifetime path using the same compiled map modules
   steal focus to make the wallpaper interactive.
 - The map on the desktop stops drawing while other windows cover its screen, and
   resumes within a second when they no longer do. Collection continues.
-- The map on the desktop changes about every six seconds and shows the average
-  rates of that time, because each change costs a new drawing. The opened map and
-  a map being moved change every two seconds.
+- The window and the desktop change with every sample, about every two seconds.
 - Move map repositions the map on the desktop. It brings the map in front of
   the icons on the same display, at the same size, with a line that says what the
   mouse and the keys do. Drag pans, the wheel zooms. Esc, the same key again, or

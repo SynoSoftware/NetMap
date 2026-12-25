@@ -278,42 +278,6 @@ pub struct Snapshot {
     pub ambiguous_events: u64,
 }
 
-impl Snapshot {
-    /// Adds the interval just before this one, so both show as one sample with
-    /// their average rates. An interval that does not touch this one stays out.
-    pub fn extend_back(&mut self, earlier: &Self) {
-        if earlier.interval.end != self.interval.begin {
-            return;
-        }
-        self.interval.begin = earlier.interval.begin;
-        let elapsed = self.interval.end.saturating_sub(self.interval.begin);
-        self.bytes.add(earlier.bytes);
-        self.unattributed.add(earlier.unattributed);
-        self.ambiguous_events += earlier.ambiguous_events;
-        if self.coverage == Coverage::Complete {
-            self.coverage = earlier.coverage;
-        }
-        self.rates = (self.rates.or(earlier.rates)).and_then(|_| self.bytes.rates(elapsed));
-        // Both lists are in the order of their identities.
-        let mut before = earlier.observations.iter().peekable();
-        self.counts.transferring = 0;
-        for observation in Arc::make_mut(&mut self.observations) {
-            while before.next_if(|old| old.id < observation.id).is_some() {}
-            let old = before.next_if(|old| old.id == observation.id);
-            if let Some(old) = old {
-                observation.bytes.add(old.bytes);
-            }
-            observation.rates = observation
-                .rates
-                .or(old.and_then(|old| old.rates))
-                .and_then(|_| observation.bytes.rates(elapsed));
-            if observation.rates.is_some() && observation.bytes.active() {
-                self.counts.transferring += 1;
-            }
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Counts {
     pub tcp: usize,
