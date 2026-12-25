@@ -156,20 +156,15 @@ impl Viewport {
         self.meridian = meridian;
     }
 
-    /// The farthest latitude in the middle that leaves no empty space beyond a
-    /// pole.
-    fn limit(&self, zoom: f32) -> f32 {
-        if self.scale > 0.0 {
-            (90.0 - self.offset.Y / (self.scale * zoom)).max(0.0)
-        } else {
-            0.0
-        }
-    }
-
     /// The horizontal scale for a latitude in the middle. Empty space beyond a
     /// pole does not count, because it would squeeze the world.
     fn ratio(&self, zoom: f32, latitude: f32) -> f32 {
-        let limit = self.limit(zoom);
+        // The farthest latitude in the middle that leaves no empty space.
+        let limit = if self.scale > 0.0 {
+            (90.0 - self.offset.Y / (self.scale * zoom)).max(0.0)
+        } else {
+            0.0
+        };
         f64::from(latitude.clamp(-limit, limit)).to_radians().cos() as f32
     }
 
@@ -208,8 +203,8 @@ impl Viewport {
         }
     }
 
-    /// Moves the map until `point` is at `anchor`, but adds no empty space
-    /// beyond a pole.
+    /// Moves the map until `point` is at `anchor`, but takes a pole no farther
+    /// than the middle. A zoom can already have taken it farther.
     pub fn hold(&mut self, zoom: f32, point: Vector2, anchor: Vector2) {
         self.hold_from(self.center, zoom, point, anchor);
     }
@@ -217,7 +212,7 @@ impl Viewport {
     /// The same for a move that began with `start` in the middle.
     pub(super) fn hold_from(&mut self, start: Vector2, zoom: f32, point: Vector2, anchor: Vector2) {
         if self.scale > 0.0 {
-            let limit = self.limit(zoom).max(start.Y.abs());
+            let limit = start.Y.abs().max(90.0);
             self.place(zoom, point, anchor, limit);
         }
     }
@@ -330,12 +325,29 @@ mod tests {
         near(view.to_screen(point), anchor);
         assert!(view.to_map(Vector2::zero()).Y < -90.0);
 
-        // A pan cannot add to the empty space, and it never jumps.
+        // The zoom took the pole past the middle. A pan takes it no farther, and
+        // it never jumps.
         let latitude = view.center.Y;
+        assert!(latitude < -90.0);
         view.pan(Vector2::new(0.0, 100.0));
         assert_eq!(view.center.Y, latitude);
         view.pan(Vector2::new(0.0, -1.0));
         assert!((view.center.Y - latitude - 1.0 / view.scale).abs() < 0.001);
+    }
+
+    #[test]
+    fn the_whole_world_pans_up_and_down_until_a_pole_is_in_the_middle() {
+        let mut view = view();
+        let place = Vector2::new(20.0, 30.0);
+        let start = view.to_screen(place);
+        for delta in [Vector2::new(0.0, 150.0), Vector2::new(0.0, -150.0)] {
+            view.fit();
+            view.pan(delta);
+            near(view.to_screen(place), start + delta);
+            view.pan(delta * 100.0);
+            let pole = Vector2::new(0.0, -90.0 * delta.Y.signum());
+            near(view.to_screen(pole), view.offset);
+        }
     }
 
     #[test]

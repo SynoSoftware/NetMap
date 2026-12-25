@@ -18,7 +18,7 @@ Paths below are relative to that project:
 | Source | What to carry over |
 | --- | --- |
 | `app/src/Torrents/MapModel.cs` | Observations, grouping, destination identities, estimated placement, descriptions and selection marks. |
-| `app/src/Torrents/MapViewport.cs` | Projection, longitude wrapping, fitted scale, latitude correction, pan, anchored zoom, bounds and reveal. NetMap differs in two ways: zoom may show empty space beyond a pole, and a wide view repeats the world to both edges. |
+| `app/src/Torrents/MapViewport.cs` | Projection, longitude wrapping, fitted scale, latitude correction, pan, anchored zoom, bounds and reveal. NetMap differs in two ways: zoom and pan may show empty space beyond a pole, and a wide view repeats the world to both edges. |
 | `app/src/Torrents/MapRenderer.cs` | Drawing order, geometry, resource ownership, effects, hit testing and every existing optimization. |
 | `app/src/Torrents/MapMotion.cs` | The kept picture and its margin, lights and moving dots. |
 | `app/src/Torrents/MapDots.cs` | Dot size, departures and trip times. |
