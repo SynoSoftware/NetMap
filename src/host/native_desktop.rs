@@ -34,9 +34,9 @@ fn native_desktop_disable_and_recovery_preserve_current_intent() -> Result<()> {
 
 pub(super) fn exercise(host: &Host) -> Result<()> {
     let result = journey(host);
-    // Reparent the owned map back before destroying the main HWND, including on
-    // failure. No Explorer window is destroyed and no worker is joined here.
-    host.open_map();
+    // Take the owned map off the desktop before destroying the main HWND, also
+    // on failure. No Explorer window is destroyed and no worker is joined here.
+    host.leave_desktop();
     // SAFETY: All fixture gates have dropped before cleanup of our timer/HWND.
     let cleanup = unsafe {
         let _ = KillTimer(Some(host.window.get()), TIMER);
@@ -166,18 +166,23 @@ fn journey(host: &Host) -> Result<()> {
         Ok(current_gate.passed() && host.on_desktop())
     })?;
     let valid = host
-        .desktop_attachment
+        .desktops
         .borrow()
-        .as_ref()
+        .first()
         .is_some_and(desktop::Attached::valid);
-    let attached_parent = parent(map)?;
+    let desktop = host
+        .desktop_windows()
+        .first()
+        .copied()
+        .ok_or_else(|| failure("The desktop has no map window"))?;
+    let attached_parent = parent(desktop)?;
+    // The window stays open, and both show the same map.
+    normal_window(host, map)?;
     require(
         valid
             && attached_parent != host.window.get()
             && class(attached_parent)? == "WorkerW"
-            && host.map_window.get() == map
-            && !host.background_requested.get()
-            && host.desktop_monitor.borrow().is_some(),
+            && !host.background_requested.get(),
         "Current result did not establish the real owned-map/Explorer attachment",
     )?;
     continuity(host.app.map.viewport(), viewport)?;
@@ -185,23 +190,48 @@ fn journey(host: &Host) -> Result<()> {
         "NETMAP_DESKTOP_CASE {{\"phase\":\"attached\",\"id\":{},\"monitors\":{},\"map\":{},\"parent\":{},\"zoom\":{},\"ticks\":{}}}",
         current.id,
         current.monitors,
-        map.0 as usize,
+        desktop.0 as usize,
         attached_parent.0 as usize,
         host.app.map.viewport().zoom,
         TICKS.get()
     );
     drop(current_gate);
 
+    // The window closes and opens, and the desktop keeps its map.
+    host.close_map();
+    pump(host)?;
+    require(
+        !host.window_open() && host.desktop_windows() == [desktop],
+        "Closing the window took the map off the desktop",
+    )?;
+    host.move_map();
+    require(
+        host.moving() && host.desktop_windows() == [desktop],
+        "Moving the map took it off the desktop",
+    )?;
+    host.end_moving();
+    require(
+        !host.moving() && !host.window_open(),
+        "The end of a move opened the window",
+    )?;
+    host.open_map();
+    pump(host)?;
+    normal_window(host, map)?;
+    host.move_map();
+    host.end_moving();
+    pump(host)?;
+    normal_window(host, map)?;
+    require(
+        host.desktop_windows() == [desktop],
+        "Opening the window took the map off the desktop",
+    )?;
+    continuity(host.app.map.viewport(), viewport)?;
+
     command(host, ids::IDM_DESKTOP)?;
     wait(
         host,
-        "Final Desktop disable did not restore Window and save preferences",
-        || {
-            Ok(saved(host, false)
-                && !host.on_desktop()
-                && !host.background_requested.get()
-                && parent(map)? == host.window.get())
-        },
+        "Final Desktop disable did not save and take the map off the desktop",
+        || Ok(saved(host, false) && !host.on_desktop() && !host.background_requested.get()),
     )?;
     normal(host, map, viewport)?;
     heartbeat(host)?;
@@ -248,17 +278,19 @@ fn saved(host: &Host, desktop: bool) -> bool {
 }
 
 fn normal(host: &Host, map: HWND, viewport: Viewport) -> Result<()> {
-    // SAFETY: Query only owned HWNDs. Explorer is never mutated or controlled.
-    let visible = unsafe { IsWindowVisible(host.window.get()).as_bool() };
+    normal_window(host, map)?;
     require(
-        host.map_window.get() == map
-            && parent(map)? == host.window.get()
-            && !host.on_desktop()
-            && !host.background_requested.get()
-            && visible,
-        "Disabled Desktop did not preserve the ordinary owned map/window",
+        !host.on_desktop() && !host.background_requested.get(),
+        "Disabled Desktop did not stay off",
     )?;
     continuity(host.app.map.viewport(), viewport)
+}
+
+fn normal_window(host: &Host, map: HWND) -> Result<()> {
+    require(
+        host.map_window.get() == map && parent(map)? == host.window.get() && host.window_open(),
+        "The open window did not keep its map",
+    )
 }
 
 fn continuity(current: Viewport, previous: Viewport) -> Result<()> {

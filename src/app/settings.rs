@@ -34,8 +34,8 @@ pub struct Preferences {
     pub fade_seconds: u64,
     pub origin: Origin,
     pub desktop: bool,
-    // Empty follows the current primary monitor; a name selects that display.
-    pub monitor: String,
+    // The displays that show the map. Empty follows the current primary one.
+    pub monitors: Vec<String>,
     pub move_key: Shortcut,
 }
 
@@ -48,7 +48,7 @@ impl Default for Preferences {
             fade_seconds: 20,
             origin: Origin::Automatic,
             desktop: true,
-            monitor: String::new(),
+            monitors: Vec::new(),
             move_key: Shortcut::default(),
         }
     }

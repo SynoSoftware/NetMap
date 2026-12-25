@@ -95,6 +95,14 @@ impl Host {
 
     pub(super) fn apply_map_update(&self, update: Update) {
         self.app.prepare_scene();
+        if update.changed {
+            for desktop in self.desktop_windows() {
+                // SAFETY: Redraws only our own live window.
+                unsafe {
+                    let _ = InvalidateRect(Some(desktop), None, false);
+                }
+            }
+        }
         let map = self.map_window.get();
         if map.is_invalid() {
             return;

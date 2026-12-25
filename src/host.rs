@@ -7,7 +7,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT},
+        Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, UpdateWindow},
         System::LibraryLoader::GetModuleHandleW,
         UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
     },
@@ -70,10 +70,8 @@ struct Host {
     saver_covered: Cell<bool>,
     started: Instant,
     opens: bool,
-    /// The share of the map on the desktop that other windows leave in sight.
-    in_sight: Cell<f32>,
     failure: RefCell<Option<Error>>,
-    hosting_preferences: RefCell<Option<(bool, String)>>,
+    hosting_preferences: RefCell<Option<(bool, Vec<String>)>>,
     exit_requested: Cell<bool>,
     background_requested: Cell<bool>,
     /// What the window's frame and the card were last made for: the map's
@@ -90,8 +88,8 @@ struct Host {
     may_measure: Cell<bool>,
     /// The failed command that the person has been told about.
     reported: RefCell<Option<crate::app::Problem>>,
-    desktop_attachment: RefCell<Option<desktop::Attached>>,
-    desktop_monitor: RefCell<Option<desktop::Monitor>>,
+    /// The maps behind the icons, with the main display's first.
+    desktops: RefCell<Vec<desktop::Attached>>,
     tray: OnceCell<tray::Tray>,
 }
 
@@ -114,7 +112,6 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
         saver_covered: Cell::new(false),
         started: Instant::now(),
         opens,
-        in_sight: Cell::new(1.0),
         failure: RefCell::new(None),
         hosting_preferences: RefCell::new(None),
         exit_requested: Cell::new(false),
@@ -126,11 +123,10 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
         displays: RefCell::default(),
         may_measure: Cell::new(false),
         reported: RefCell::default(),
-        desktop_attachment: RefCell::new(None),
-        desktop_monitor: RefCell::new(None),
+        desktops: RefCell::default(),
         tray: OnceCell::new(),
     });
-    // SAFETY: Both classes use the same stable Box address. The Box outlives
+    // SAFETY: All classes use the same stable Box address. The Box outlives
     // every HWND and callback; NCDESTROY removes each native pointer first.
     unsafe {
         let instance: HINSTANCE = GetModuleHandleW(None)?.into();
@@ -154,8 +150,16 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
             lpszClassName: w!("NetMap.Map"),
             ..Default::default()
         };
-        if RegisterClassW(&main_class) == 0 || RegisterClassW(&map_class) == 0 {
-            return Err(Error::from_thread());
+        let desktop_class = WNDCLASSW {
+            hInstance: instance,
+            lpfnWndProc: Some(desktop_proc),
+            lpszClassName: w!("NetMap.Desktop"),
+            ..Default::default()
+        };
+        for class in [&main_class, &map_class, &desktop_class] {
+            if RegisterClassW(class) == 0 {
+                return Err(Error::from_thread());
+            }
         }
         let pointer = (&*host as *const Host).cast();
         let window = CreateWindowExW(
@@ -200,7 +204,6 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
             // Without the icon, the map opens in its window.
             let _ = host.show_tray();
             host.layout()?;
-            host.app.map.attach(map)?;
             host.refresh_appearance();
             if host.window.get().is_invalid() {
                 return Ok(());
@@ -351,7 +354,12 @@ impl Host {
             }
         }
         self.saved_view.set(placement.and_then(|saved| saved.view));
-        if show != SW_HIDE {
+        if show != SW_HIDE || self.on_desktop() {
+            // Windows can report the new size before the window counts as open.
+            if let Err(error) = self.layout() {
+                self.fail(error);
+                return;
+            }
             self.show_saved_view();
         }
     }
@@ -408,16 +416,24 @@ impl Host {
         }
     }
 
-    /// Fills the window with the map.
+    /// Gives the map the size of the place that the person looks at: the window
+    /// while it is open, and otherwise the desktop.
     fn layout(&self) -> Result<()> {
-        if self.on_desktop() {
-            return self.layout_desktop();
+        if self.on_desktop() && !self.window_open() {
+            self.layout_desktop();
+            return Ok(());
         }
+        self.layout_window()
+    }
+
+    /// Fills the window with the map.
+    fn layout_window(&self) -> Result<()> {
         let window = self.window.get();
         let map = self.map_window.get();
         if window.is_invalid() || map.is_invalid() {
             return Ok(());
         }
+        self.app.map.attach(map)?;
         // SAFETY: The map child and both rectangles belong to this UI thread.
         unsafe {
             if IsIconic(window).as_bool() {
@@ -483,14 +499,41 @@ impl Host {
         self.report_problem();
     }
 
+    /// What the map's windows have in common.
+    fn drawing_message(&self, window: HWND, message: u32, wparam: WPARAM) -> Option<LRESULT> {
+        match message {
+            WM_NCCREATE | WM_ERASEBKGND => Some(LRESULT(1)),
+            WM_PAINT => {
+                self.paint(window);
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wparam.0 == 1 => {
+                // SAFETY: This is the window's one-shot frame wake. A paint that
+                // nobody could see draws nothing.
+                unsafe {
+                    let _ = KillTimer(Some(window), 1);
+                    let _ = InvalidateRect(Some(window), None, false);
+                }
+                Some(LRESULT(0))
+            }
+            _ => None,
+        }
+    }
+
     fn paint(&self, window: HWND) {
         let mut paint = PAINTSTRUCT::default();
         // SAFETY: Begin/EndPaint are paired even when drawing fails or reenters.
         unsafe {
             let _ = BeginPaint(window, &mut paint);
         }
+        let on_desktop = window != self.map_window.get();
         let drawing = (|| {
-            if !self.can_draw() {
+            let visible = if on_desktop {
+                self.can_draw_desktop(window)
+            } else {
+                self.can_draw()
+            };
+            if !visible {
                 return Ok(crate::map::Frame::Idle);
             }
             let mut client = RECT::default();
@@ -500,8 +543,12 @@ impl Host {
             }
             // SAFETY: The callback supplied this live map HWND.
             let dpi = unsafe { GetDpiForWindow(window) };
-            self.app
-                .paint_map(client.right.max(0) as u32, client.bottom.max(0) as u32, dpi)
+            let (width, height) = (client.right.max(0) as u32, client.bottom.max(0) as u32);
+            if on_desktop {
+                self.app.paint_desktop(window, width, height, dpi)
+            } else {
+                self.app.paint_map(width, height, dpi)
+            }
         })();
         #[cfg(test)]
         native_dynamics::painted(&drawing);
@@ -532,60 +579,75 @@ impl Host {
             Ok(_) => {}
             Err(error) => self.fail(error),
         }
+        if !on_desktop {
+            self.draw_desktops();
+        }
+    }
+
+    /// Draws each desktop that waits for it now. Windows lets a window paint only
+    /// when no window in front of it waits, and during a drag the open window
+    /// always does.
+    fn draw_desktops(&self) {
+        for desktop in self.desktop_windows() {
+            // SAFETY: Paints only our own live window, with no borrow held.
+            unsafe {
+                let _ = UpdateWindow(desktop);
+            }
+        }
+    }
+
+    /// Whether the screen can show anything of NetMap now.
+    fn screen_available(&self) -> bool {
+        !self.saver_covered.get()
+            && self
+                .activity
+                .borrow()
+                .as_ref()
+                .is_some_and(activity::Activity::available)
+    }
+
+    fn can_draw_desktop(&self, window: HWND) -> bool {
+        self.screen_available()
+            && self.desktops.borrow().iter().any(|desktop| {
+                desktop.window() == window && desktop.in_sight.get() > 0.0 && desktop.valid()
+            })
     }
 
     fn can_draw(&self) -> bool {
-        if self.saver_covered.get() {
-            return false;
-        }
-        let available = self
-            .activity
-            .borrow()
-            .as_ref()
-            .is_some_and(activity::Activity::available);
         let window = self.window.get();
-        // SAFETY: Query only this presentation's UI-thread-owned HWND.
-        if self.on_desktop() {
-            return available
-                && self.in_sight.get() > 0.0
-                && !self.map_window.get().is_invalid()
-                && self
-                    .desktop_attachment
-                    .borrow()
-                    .as_ref()
-                    .is_some_and(desktop::Attached::valid);
-        }
-        available
+        self.screen_available()
             && !window.is_invalid()
             // SAFETY: These non-messaging queries borrow our live UI-thread HWND.
             && unsafe { IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool() }
     }
 
-    /// Follows what the person can see of the map on the desktop: it stops
-    /// while nothing of it shows, and its key works while most of it does.
+    /// Follows what the person can see of the map on each display: it stops
+    /// while nothing of it shows, and its key works while most of one does.
     fn refresh_sight(&self) {
-        let in_sight = self
-            .desktop_monitor
-            .borrow()
-            .as_ref()
-            .map_or(1.0, |monitor| covering::in_sight(monitor.rect));
-        if (self.in_sight.replace(in_sight) > 0.0) != (in_sight > 0.0) {
+        let mut changed = false;
+        for desktop in &*self.desktops.borrow() {
+            let in_sight = covering::in_sight(desktop.monitor.rect);
+            changed |= (desktop.in_sight.replace(in_sight) > 0.0) != (in_sight > 0.0);
+        }
+        if changed {
             self.refresh_activity();
         }
         self.refresh_key();
     }
 
     fn refresh_activity(&self) {
-        let map = self.map_window.get();
-        if map.is_invalid() {
-            return;
-        }
-        // SAFETY: Retire the one-shot frame wake while unavailable. Native
-        // resume/visibility notifications request a fresh current-age frame.
-        unsafe {
-            let _ = KillTimer(Some(map), 1);
-            if self.can_draw() {
-                let _ = InvalidateRect(Some(map), None, false);
+        let map = Some(self.map_window.get()).filter(|map| !map.is_invalid());
+        let maps = map.map(|map| (map, self.can_draw()));
+        let desktops = self.desktop_windows().into_iter();
+        let desktops = desktops.map(|desktop| (desktop, self.can_draw_desktop(desktop)));
+        for (window, draws) in maps.into_iter().chain(desktops) {
+            // SAFETY: Retire the one-shot frame wake while unavailable. Native
+            // resume/visibility notifications request a fresh current-age frame.
+            unsafe {
+                let _ = KillTimer(Some(window), 1);
+                if draws {
+                    let _ = InvalidateRect(Some(window), None, false);
+                }
             }
         }
     }
@@ -626,7 +688,7 @@ fn resizes(bounds: RECT, x: i32, y: i32, reach: i32) -> Option<u32> {
 
 impl Drop for Host {
     fn drop(&mut self) {
-        self.desktop_attachment.take();
+        self.desktops.take();
     }
 }
 
@@ -860,9 +922,8 @@ unsafe extern "system" fn main_proc(
             }
             WM_DISPLAYCHANGE => {
                 host.app.refresh_appearance();
-                if host.moving() {
-                    host.close_map();
-                } else if host.background_enabled() {
+                host.end_moving();
+                if host.background_enabled() {
                     host.recover_desktop();
                 }
             }
@@ -890,45 +951,49 @@ unsafe extern "system" fn map_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: Both procedures use the same stable, run-owned context.
+    // SAFETY: Every procedure uses the same stable, run-owned context.
     if let Some(host) = unsafe { context(window, message, lparam).as_ref() } {
-        if host.on_desktop() {
-            match message {
-                WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
-                WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
-                _ => {}
-            }
-        } else if message == WM_NCHITTEST && host.edge(lparam).is_some() {
+        if message == WM_NCHITTEST && host.edge(lparam).is_some() {
             // The window under the map resizes itself.
             return LRESULT(HTTRANSPARENT as isize);
         }
-        if !host.on_desktop()
-            && let Some(result) = host.map_input(window, message, wparam, lparam)
+        if let Some(result) = host
+            .map_input(window, message, wparam, lparam)
+            .or_else(|| host.drawing_message(window, message, wparam))
         {
             return result;
         }
+        if message == WM_NCDESTROY {
+            host.app.map.detach();
+            host.accessibility.detach(window);
+            host.map_window.set(HWND::default());
+            // SAFETY: The native pointer is retired before any Box destruction.
+            unsafe {
+                SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+            }
+        }
+    }
+    // SAFETY: The native default handles remaining focus/input/window messages.
+    unsafe { DefWindowProcW(window, message, wparam, lparam) }
+}
+
+/// The map behind the desktop icons, which leaves all input to Explorer.
+unsafe extern "system" fn desktop_proc(
+    window: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    // SAFETY: Every procedure uses the same stable, run-owned context.
+    if let Some(host) = unsafe { context(window, message, lparam).as_ref() } {
+        if let Some(result) = host.drawing_message(window, message, wparam) {
+            return result;
+        }
         match message {
-            WM_NCCREATE => return LRESULT(1),
-            WM_PAINT => {
-                host.paint(window);
-                return LRESULT(0);
-            }
-            WM_ERASEBKGND => return LRESULT(1),
-            WM_TIMER if wparam.0 == 1 => {
-                // SAFETY: This is the map's one-shot frame wake. Hidden/minimized
-                // hosts resume from current facts on their next visible paint.
-                unsafe {
-                    let _ = KillTimer(Some(window), 1);
-                    if host.can_draw() {
-                        let _ = InvalidateRect(Some(window), None, false);
-                    }
-                }
-                return LRESULT(0);
-            }
+            WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_NCDESTROY => {
-                host.app.map.detach();
-                host.accessibility.detach(window);
-                host.map_window.set(HWND::default());
+                host.app.map.detach_surface(window);
                 // SAFETY: The native pointer is retired before any Box destruction.
                 unsafe {
                     SetWindowLongPtrW(window, GWLP_USERDATA, 0);
@@ -937,7 +1002,7 @@ unsafe extern "system" fn map_proc(
             _ => {}
         }
     }
-    // SAFETY: The native default handles remaining focus/input/window messages.
+    // SAFETY: The native default handles the remaining window messages.
     unsafe { DefWindowProcW(window, message, wparam, lparam) }
 }
 

@@ -25,8 +25,7 @@ impl Host {
         let colors = appearance.colors();
         let moving = self.moving();
         let transparency = self.app.transparency();
-        appearance.translucent =
-            appearance.contrast.is_none() && !self.on_desktop() && !moving && transparency;
+        appearance.translucent = appearance.contrast.is_none() && !moving && transparency;
         // This runs for every snapshot, and DWM redraws the frame at each set.
         let frame = Some((appearance, moving, transparency));
         if self.frame.replace(frame) != frame {

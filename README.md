@@ -5,11 +5,12 @@ and live traffic on a world map, with desktop background and screensaver modes.
 Built in Rust with Win32, porting TinyTorrent2's map without its UI framework.
 **Current state: both stages implemented; acceptance remains open.**
 The map is the desktop background by default, behind the icons. The tray icon's menu
-holds every command: open the map in a window, move it on the desktop, choose the
-display, measure speeds, change the shortcut that moves the map, and Exit.
+holds every command: open the map in a window, move it on the desktop, choose its
+displays, measure speeds, change the shortcut that moves the map, and Exit.
 While the map is the desktop background, the installed NetMap starts with
-Windows, straight behind the icons. When the person starts it, the map opens in
-its window, also when NetMap already runs. Closing it puts it on the desktop.
+Windows, straight behind the icons. When the person starts it, the map also opens
+in its window. Both show the same map, and closing the window leaves the desktop
+as it is.
 NetMap ships country data and downloads city data (about 60 MB, from DB-IP) when
 it has none. Until then the map shows countries. When the city data is more than
 a month old, the menu also offers Update city data.
@@ -20,7 +21,7 @@ the connection and country counts stand in the corner.
 The window has no bars or buttons. Drag moves the window while the whole world
 shows, and otherwise pans. The wheel zooms around the pointer, Plus/Minus zoom,
 Ctrl+Arrow pans and Ctrl+0 fits. Pointing at a place, or the
-arrow keys, shows its facts. Esc puts the map back on the desktop. The map follows
+arrow keys, shows its facts. Esc closes the window. The map follows
 Windows' light or dark colors, High Contrast and reduced motion.
 
 Preferences live in `%LOCALAPPDATA%/NetMap/preferences.txt`. The same executable is

@@ -529,9 +529,13 @@ contract. `SetParent(NULL)` alone does not establish the required position behin
 icons. Verify attachment, styles, z-order and DPI on the actual Windows 11 build
 at the start of stage 2 background work; this is not a stage 1 feasibility gate.
 
-Prefer retaining the same native map window when reparenting is reliable. If
-Windows requires a new HWND or swap chain, replace only that presentation target;
-Application, Model, Viewport and Renderer remain the same owners. Preserve
+Each chosen display has its own native desktop window, which hosting creates and
+destroys with its attachment, so the normal window keeps its map. All are
+presentation targets of the same Map: Application, Model, Viewport and Renderer
+remain the same owners, and the open window, or otherwise the first desktop, sets
+the viewport's size. Windows paints a window only when none in front of it waits,
+so the open window's paint also draws the desktops; otherwise they stand still
+during a drag. Preserve
 device caches where valid. Test cross-process DPI behavior rather than assuming
 a per-monitor-aware manifest makes reparenting safe.
 

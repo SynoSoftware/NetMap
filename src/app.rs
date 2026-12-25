@@ -21,7 +21,7 @@ use crate::{
         dataset::{Error as DatasetError, Phase},
     },
     host,
-    map::{Map, Update, model::DestinationKey},
+    map::{Frame, Map, SpeedCorner, Update, model::DestinationKey},
 };
 
 mod desktop;
@@ -642,12 +642,24 @@ impl Application {
             .unwrap_or(status)
     }
 
-    pub fn paint_map(&self, width: u32, height: u32, dpi: u32) -> Result<crate::map::Frame> {
+    pub fn paint_map(&self, width: u32, height: u32, dpi: u32) -> Result<Frame> {
+        self.settle_map();
+        let pointed = self.pointed.borrow().clone();
+        self.map.paint(width, height, dpi, pointed)
+    }
+
+    /// Draws the map on its desktop window. The speeds go to the top there,
+    /// because notifications and the icon's menu use the bottom of the screen.
+    pub fn paint_desktop(&self, window: HWND, width: u32, height: u32, dpi: u32) -> Result<Frame> {
+        self.settle_map();
+        self.map
+            .paint_surface(window, width, height, dpi, SpeedCorner::Top)
+    }
+
+    fn settle_map(&self) {
         if self.map.settle() {
             self.prepare_scene();
         }
-        let pointed = self.pointed.borrow().clone();
-        self.map.paint(width, height, dpi, pointed)
     }
 
     /// The facts of the pointed place, and where it is on the map in DIPs.

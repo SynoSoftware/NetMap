@@ -22,15 +22,14 @@ public static class Native {
     public static bool Runs { get { return Window != IntPtr.Zero; } }
     public static bool Open { get { return IsWindowVisible(Window); } }
     public static void Command(int id) { PostMessageW(Window, 0x0111, (IntPtr)id, IntPtr.Zero); }
-    // The map leaves its window for a child of Explorer's desktop window.
     static IntPtr InWindow { get { return FindWindowExW(Window, IntPtr.Zero, "NetMap.Map", IntPtr.Zero); } }
     static IntPtr OnExplorer { get {
         foreach (var kind in new[] { "Progman", "WorkerW" }) {
             for (var host = IntPtr.Zero; (host = FindWindowExW(IntPtr.Zero, host, kind, IntPtr.Zero)) != IntPtr.Zero;) {
-                var map = FindWindowExW(host, IntPtr.Zero, "NetMap.Map", IntPtr.Zero);
+                var map = FindWindowExW(host, IntPtr.Zero, "NetMap.Desktop", IntPtr.Zero);
                 if (map != IntPtr.Zero) return map;
                 for (var inner = IntPtr.Zero; (inner = FindWindowExW(host, inner, "WorkerW", IntPtr.Zero)) != IntPtr.Zero;) {
-                    map = FindWindowExW(inner, IntPtr.Zero, "NetMap.Map", IntPtr.Zero);
+                    map = FindWindowExW(inner, IntPtr.Zero, "NetMap.Desktop", IntPtr.Zero);
                     if (map != IntPtr.Zero) return map;
                 }
             }
@@ -40,7 +39,7 @@ public static class Native {
     public static bool Desktop { get { return OnExplorer != IntPtr.Zero; } }
     public static string Status { get {
         var text = new StringBuilder(8192);
-        GetWindowTextW(InWindow != IntPtr.Zero ? InWindow : OnExplorer, text, text.Capacity);
+        GetWindowTextW(InWindow, text, text.Capacity);
         return text.ToString();
     } }
 }

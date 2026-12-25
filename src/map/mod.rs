@@ -353,8 +353,20 @@ impl Map {
         let _ = self.with_renderer(|_| Ok(()));
     }
 
-    pub fn paint_surface(&self, target: HWND, width: u32, height: u32, dpi: u32) -> Result<Frame> {
+    /// Draws the same view on another window, without what belongs to the
+    /// window that takes the person's input.
+    pub fn paint_surface(
+        &self,
+        target: HWND,
+        width: u32,
+        height: u32,
+        dpi: u32,
+        corner: SpeedCorner,
+    ) -> Result<Frame> {
         let mut prepared = self.prepared(None);
+        prepared.speeds.corner = corner;
+        prepared.appearance.translucent = false;
+        prepared.hint = Arc::default();
         prepared.viewport.resize(
             f64::from(width) * 96.0 / f64::from(dpi.max(1)),
             f64::from(height) * 96.0 / f64::from(dpi.max(1)),

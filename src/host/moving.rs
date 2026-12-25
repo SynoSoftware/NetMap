@@ -1,9 +1,12 @@
-//! Moving the map that is on the desktop. It comes in front of the icons, at
-//! the size it has there, takes the mouse, and goes back behind them.
+//! Moving the map on the desktop. The window covers the screen in front of the
+//! icons, so the map takes the mouse at the size that it has behind them.
 
 use super::*;
-use crate::app::settings::Shortcut;
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use crate::{
+    app::settings::Shortcut,
+    map::{Input, SpeedCorner},
+};
+use windows::Win32::{Foundation::POINT, UI::Input::KeyboardAndMouse::*};
 
 const HINT: &str = "Drag to move  ·  Scroll to zoom  ·  Esc to finish";
 const ASK: &str = "Press a new shortcut  ·  Esc to cancel";
@@ -66,19 +69,37 @@ impl Host {
         self.fullscreen.borrow().is_some()
     }
 
+    /// The display to move the map on: the one with the pointer, if it shows the
+    /// map, and otherwise the main one of those that do.
+    fn moving_screen(&self) -> Option<RECT> {
+        let mut at = POINT::default();
+        // SAFETY: Reads the pointer's place into a local point.
+        unsafe {
+            let _ = GetCursorPos(&mut at);
+        }
+        let desktops = self.desktops.borrow();
+        let mut screens = desktops.iter().map(|desktop| desktop.monitor.rect);
+        let first = screens.next()?;
+        let pointed = std::iter::once(first).chain(screens).find(|screen| {
+            (screen.left..screen.right).contains(&at.x)
+                && (screen.top..screen.bottom).contains(&at.y)
+        });
+        Some(pointed.unwrap_or(first))
+    }
+
     pub(super) fn move_map(&self) {
-        let Some(monitor) = self.desktop_monitor.borrow().clone() else {
+        let Some(screen) = self.moving_screen() else {
             return;
         };
-        self.leave_desktop();
-        if let Err(error) = self
-            .ensure_map()
-            .and_then(|_| self.enter_fullscreen(monitor.rect))
-        {
-            self.open_map();
+        if self.moving() {
+            return;
+        }
+        self.app.hover_map(None);
+        if let Err(error) = self.enter_fullscreen(screen) {
             self.hosting_error("The map couldn't be moved", &error.to_string());
             return;
         }
+        self.app.map.set_corner(SpeedCorner::Top);
         self.show_hint(HINT);
         self.refresh_native_appearance();
         // SAFETY: The person asked to move the map, so its window comes in front.
@@ -99,9 +120,43 @@ impl Host {
         }
     }
 
+    /// Gives the window its earlier place back, and closes it if it was closed.
     pub(super) fn end_moving(&self) {
+        if !self.moving() {
+            return;
+        }
         self.choosing.set(false);
+        self.apply_map_update(self.app.map.input(Input::Cancel));
+        // The desktop draws the moved map before the window in front of it goes.
+        for desktop in &*self.desktops.borrow() {
+            desktop.in_sight.set(1.0);
+            // SAFETY: Marks only our own live window.
+            unsafe {
+                let _ = InvalidateRect(Some(desktop.window()), None, false);
+            }
+        }
+        self.draw_desktops();
+        let turned_away = activity::foreign_foreground();
+        if let Err(error) = self.restore_fullscreen() {
+            self.hosting_error("The window couldn't be restored", &error.to_string());
+        }
+        if !turned_away {
+            // Without this, Windows picks the window that was used last.
+            // SAFETY: Gives the focus to our own window or to Explorer's desktop.
+            unsafe {
+                let _ = SetForegroundWindow(if self.window_open() {
+                    self.window.get()
+                } else {
+                    GetShellWindow()
+                });
+            }
+        }
+        self.app.map.set_corner(SpeedCorner::Bottom);
         self.show_hint("");
+        self.save_window_placement();
+        self.refresh_native_appearance();
+        self.refresh_activity();
+        self.refresh_key();
     }
 
     /// Holds the key only while the person looks at the map: most of it is in
@@ -115,7 +170,9 @@ impl Host {
         let wanted = if self.moving() {
             !self.choosing.get()
         } else {
-            self.on_desktop() && (self.in_sight.get() >= 0.5 || activity::desktop_foreground())
+            let seen = |desktop: &desktop::Attached| desktop.in_sight.get() >= 0.5;
+            self.on_desktop()
+                && (self.desktops.borrow().iter().any(seen) || activity::desktop_foreground())
         };
         let key = wanted.then(|| self.app.preferences().committed.move_key);
         if let Some(refused) = self.hotkey.set(window, key) {

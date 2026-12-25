@@ -2,6 +2,9 @@ use super::{Detail, Origin, Preferences, Shortcut, Theme};
 use crate::geography::Point;
 use std::{io, path::Path};
 
+/// Stands between the names of displays, which cannot hold it.
+const NEXT: &str = "|";
+
 fn encode(value: &Preferences) -> String {
     let (origin, point) = match value.origin {
         Origin::Automatic => (
@@ -24,7 +27,7 @@ fn encode(value: &Preferences) -> String {
         point.latitude,
         point.longitude,
         value.desktop,
-        value.monitor,
+        value.monitors.join(NEXT),
         value.move_key,
         match value.theme {
             Theme::System => "system",
@@ -50,8 +53,11 @@ fn valid(value: &Preferences) -> bool {
     value.bright_seconds > 0
         && highlight.is_some()
         && placed
-        && value.monitor.len() <= 256
-        && !value.monitor.chars().any(char::is_control)
+        && value.monitors.iter().all(|monitor| {
+            monitor.len() <= 256
+                && !monitor.contains(NEXT)
+                && !monitor.chars().any(char::is_control)
+        })
 }
 
 fn decode(text: &str) -> io::Result<Preferences> {
@@ -95,7 +101,14 @@ fn decode(text: &str) -> io::Result<Preferences> {
             None => Preferences::default().desktop,
             Some(desktop) => desktop.parse().map_err(|_| invalid())?,
         },
-        monitor: fields.get("monitor").copied().unwrap_or_default().into(),
+        monitors: fields
+            .get("monitor")
+            .copied()
+            .unwrap_or_default()
+            .split(NEXT)
+            .filter(|monitor| !monitor.is_empty())
+            .map(Into::into)
+            .collect(),
         move_key: match fields.get("move_key") {
             None => Shortcut::default(),
             Some(key) => key.parse().map_err(|()| invalid())?,
@@ -171,7 +184,7 @@ mod tests {
             detail: Detail::Cities,
             theme: Theme::Dark,
             desktop: true,
-            monitor: r"\\.\DISPLAY4".into(),
+            monitors: vec![r"\\.\DISPLAY4".into(), r"\\.\DISPLAY5".into()],
             move_key: "Ctrl+Shift+F9".parse().unwrap(),
             ..Preferences::default()
         };

@@ -334,6 +334,7 @@ impl Saver {
                 client.right.max(0) as u32,
                 client.bottom.max(0) as u32,
                 dpi,
+                Default::default(),
             )
         })();
         // SAFETY: Retire the prior wake after ending the matching paint.

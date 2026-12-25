@@ -1293,15 +1293,15 @@ Setup asks two questions. Both are on by default, and an update shows the curren
 choices. The second one is under [Privileges and lifecycle](#privileges-and-lifecycle).
 The first is whether the map is the desktop background when the person signs in.
 Desktop background in the menu shows and changes the same choice, also while the
-map is open in a window. While it is on, the installed
+map is open in a window, and the desktop follows at once. While it is on, the installed
 NetMap starts with Windows, and Exit lasts until the next sign-in. While it is
 off, NetMap runs only when the person starts it, and the map opens in a window.
 A choice in Windows' own startup settings stays until the person turns the
 background on again. Copies that Setup did not install never start with Windows.
 
-A person who starts NetMap sees the map in its window, also when it is the desktop
-background. Closing the window puts it there. Only the start at sign-in, which has
-the argument `--sign-in`, goes straight behind the icons.
+A person who starts NetMap sees the map in its window, and behind the icons too
+when it is the desktop background. Only the start at sign-in, which has the
+argument `--sign-in`, opens no window.
 
 One NetMap runs in each sign-in session. Another start opens the map of the one
 that runs. While Windows signs a person in, Explorer can refuse the icon or the
@@ -1340,19 +1340,23 @@ activation is a Windows launch/lifetime path using the same compiled map modules
 
 - A new installation starts in background mode; remember the chosen mode.
   Provide Open map, Use as desktop background and Exit through the tray. A click
-  on the tray icon opens that menu while the map is on the desktop, so the
-  background never leaves by accident; otherwise it opens the map. In
+  on the tray icon opens that menu while the map is on the desktop; otherwise it
+  opens the map. In
   window mode, the title bar moves the window; dragging inside the map pans it.
 - Desktop mode is passive. Icons, icon selection, drag-and-drop, desktop menus
   and ordinary shortcuts remain Explorer's. Do not use global input hooks or
   steal focus to make the wallpaper interactive.
 - The map on the desktop stops drawing while other windows cover its screen, and
   resumes within a second when they no longer do. Collection continues.
+- The window and the desktop show the same map at the same time. What the person
+  does in the window, such as a pan or a zoom, shows on the desktop at once. Only
+  the window has the pointed place, its card and the blur behind the map.
 - The window and the desktop change with every sample, about every two seconds.
 - Move map repositions the map on the desktop. It brings the map in front of
-  the icons on the same display, at the same size, with a line that says what the
-  mouse and the keys do. Drag pans, the wheel zooms. Esc, the same key again, or
-  turning to another program puts the map back behind the icons.
+  the icons on the display with the pointer, or else on the main one of those
+  that show it, at the same size, with a line that says what the mouse and the
+  keys do. Drag pans, the wheel zooms. Esc, the same key again, or
+  turning to another program ends this. A window that was open is then open again.
 - A shortcut starts Move map, Win+Ctrl+Alt+M by default. NetMap holds it only
   while at least half of the map is in sight or the desktop has the focus, so
   other programs can use the same keys the rest of the time.
@@ -1362,15 +1366,16 @@ activation is a Windows launch/lifetime path using the same compiled map modules
   through a mode change. Resize only constrains the view as the
   existing viewport already does. Clear transient hover and end an active drag
   cleanly before moving hosts. Preserve the normal window's bounds separately.
-- When desktop background is enabled, closing the normal window returns the map
-  to the desktop. Otherwise closing it exits, as in stage 1. Exit in the tray
+- Opening or closing the window changes nothing on the desktop. Exit in the tray
   always shuts down the application. Save window placement, chosen monitor,
   map detail, and the map's zoom and centre, which the next start restores.
-- Initially show the background map on one chosen monitor, defaulting to the
-  primary monitor. The normal window can move between monitors. Verify mixed
-  DPI, negative monitor coordinates, taskbar placement and monitor removal.
-  Simultaneous independent desktop maps on every monitor are outside stage 2's
-  initial background implementation.
+- The background map shows on every monitor that the person ticks under Display
+  in the menu, and on the primary monitor without a choice. A tick shows where
+  the map is: ticking a monitor while the background is off turns it on, and
+  clearing the last one turns it off. An unplugged monitor keeps its choice.
+  Each monitor shows the whole map at its own size, and all show the same view.
+  Independent maps for each monitor are out of scope. Verify mixed DPI, negative
+  monitor coordinates, taskbar placement and monitor removal.
 - Recover desktop attachment after Explorer recreates its windows. Restore
   native window/tray resources as necessary while retaining plain map state.
   Exiting removes only NetMap's windows; the person's existing wallpaper stays

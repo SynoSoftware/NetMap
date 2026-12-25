@@ -8,7 +8,8 @@ pub(super) struct Windowed {
 }
 
 impl Host {
-    /// Covers `bounds` with the window, which is hidden until then.
+    /// Covers `bounds` with the window, which stays hidden until its caller
+    /// shows it.
     pub(super) fn enter_fullscreen(&self, bounds: RECT) -> Result<()> {
         let window = self.window.get();
         if window.is_invalid() {
@@ -22,7 +23,16 @@ impl Host {
         // saved state is installed before any call can dispatch resize messages.
         unsafe {
             GetWindowPlacement(window, &mut placement)?;
-            placement.showCmd = SW_HIDE.0 as u32;
+            if !self.window_open() {
+                placement.showCmd = SW_HIDE.0 as u32;
+            } else if IsIconic(window).as_bool() {
+                // A minimized window could not cover the screen.
+                let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+            } else if placement.showCmd == SW_SHOWNORMAL.0 as u32 {
+                // The person can have turned to another program by then.
+                placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+            }
+            let _ = ShowWindow(window, SW_HIDE);
             let style = GetWindowLongW(window, GWL_STYLE);
             let extended = GetWindowLongW(window, GWL_EXSTYLE);
             self.fullscreen.replace(Some(Windowed {
@@ -49,7 +59,7 @@ impl Host {
                 return Err(error);
             }
         }
-        self.layout()
+        self.layout_window()
     }
 
     pub(super) fn restore_fullscreen(&self) -> Result<()> {

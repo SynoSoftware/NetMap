@@ -272,7 +272,7 @@ traffic changes, including at 128x zoom. Check view continuity and settled nativ
 resource counts/memory. A desktop-host failure does not invalidate the already
 working stage 1 normal window.
 Start origin/uncached location lookup or city installation in Window, replace
-the map HWND during the move to Desktop, then complete the work. Still-current
+the map HWND, then complete the work. Still-current
 application-owned results must update origin/dataset availability/version and
 locations exactly once through the current target; a reply for a retired
 presentation-specific request must be discarded. Check completion during the
