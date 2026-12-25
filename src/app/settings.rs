@@ -47,7 +47,7 @@ impl Default for Preferences {
             bright_seconds: 10,
             fade_seconds: 20,
             origin: Origin::Automatic,
-            desktop: true,
+            desktop: false,
             monitors: Vec::new(),
             move_key: Shortcut::default(),
         }

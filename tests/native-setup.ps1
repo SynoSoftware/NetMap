@@ -22,6 +22,11 @@ public static class Native {
     public static bool Runs { get { return Window != IntPtr.Zero; } }
     public static bool Open { get { return IsWindowVisible(Window); } }
     public static void Command(int id) { PostMessageW(Window, 0x0111, (IntPtr)id, IntPtr.Zero); }
+    public static string Title { get {
+        var text = new StringBuilder(256);
+        GetWindowTextW(Window, text, text.Capacity);
+        return text.ToString();
+    } }
     static IntPtr InWindow { get { return FindWindowExW(Window, IntPtr.Zero, "NetMap.Map", IntPtr.Zero); } }
     static IntPtr OnExplorer { get {
         foreach (var kind in new[] { "Progman", "WorkerW" }) {
@@ -90,14 +95,21 @@ function Save-Desktop([string] $Choice) {
 $code = Install
 Check 'Setup ends well' ($code -eq 0) $code
 Check 'The country data is installed' (Test-Path "$folder\assets\country.mmdb") 'no file'
-Check 'NetMap starts with Windows' ((Get-Value $run) -eq "`"$program`" --sign-in") (Get-Value $run)
-Check 'The background is saved as on' ((Get-Content $preferences) -contains 'desktop=true') (Get-Content $preferences -Raw)
+Check 'The background is off' ((Get-Content $preferences) -contains 'desktop=false') (Get-Content $preferences -Raw)
+Check 'NetMap does not start with Windows' ($null -eq (Get-Value $run)) (Get-Value $run)
 $task = Get-Task
 Check 'The task runs the installed collector' ($task.Actions.Execute -eq $program -and $task.Actions.Arguments -eq '--collector') $task.Actions.Execute
 Check 'The task has administrator rights' ("$($task.Principal.RunLevel)" -eq 'Highest' -and "$($task.Principal.GroupId)" -match 'Administrators|S-1-5-32-544') "$($task.Principal.RunLevel) $($task.Principal.GroupId)"
 Check 'The task starts on battery and has no time limit' (-not $task.Settings.DisallowStartIfOnBatteries -and -not $task.Settings.StopIfGoingOnBatteries -and $task.Settings.ExecutionTimeLimit -eq 'PT0S') $task.Settings.ExecutionTimeLimit
 Check 'The task may run beside itself for a second person' ("$($task.Settings.MultipleInstances)" -eq 'Parallel') $task.Settings.MultipleInstances
 Check 'A person may start the task but not change it' ($task.SecurityDescriptor -match '\(A;;(GRGX|FRFX|0x1200a9);;;IU\)') $task.SecurityDescriptor
+
+'--- An update keeps the background that the person turns on'
+Check 'Setup ends well with it' ((Install '/MERGETASKS="nodesktop"') -eq 0) 'failed'
+Check 'The background is saved as on' ((Get-Content $preferences) -contains 'desktop=true') (Get-Content $preferences -Raw)
+Check 'The update ends well' ((Install) -eq 0) 'failed'
+Check 'The background stays on' ((Get-Content $preferences) -contains 'desktop=true') (Get-Content $preferences -Raw)
+Check 'NetMap starts with Windows' ((Get-Value $run) -eq "`"$program`" --sign-in") (Get-Value $run)
 
 '--- The task starts the collector, which ends without NetMap'
 $scheduler = New-Object -ComObject Schedule.Service
@@ -126,6 +138,7 @@ $second = Start-Process $program -PassThru
 Check 'The second start ends' ($second.WaitForExit(15000)) 'still runs'
 Check 'It ends well' ($second.ExitCode -eq 0) $second.ExitCode
 Check 'The map opens' (Wait-Until { [Native]::Open } 10) 'hidden'
+Check 'The window has its name' ([Native]::Title -eq 'NetMap') ([Native]::Title)
 Check 'One NetMap runs' (@(Get-Process netmap).Count -eq 1) @(Get-Process netmap).Count
 
 '--- A start straight after Exit'
@@ -179,15 +192,16 @@ Exit-NetMap | Out-Null
 Set-Content $preferences 'damaged'
 Remove-ItemProperty $run NetMap
 $read = (Start-Process $program -ArgumentList '--read-desktop' -PassThru -Wait).ExitCode
-Check 'Setup reads the default' ($read -eq 10) $read
+Check 'Setup reads the default' ($read -eq 11) $read
 Start-Process $program
 Check 'NetMap still starts' (Wait-Until { [Native]::Runs }) 'no window'
 Start-Sleep -Seconds 5
 Check 'Unreadable settings do not change the start' ($null -eq (Get-Value $run)) (Get-Value $run)
 Exit-NetMap | Out-Null
-Check 'Setup repairs them' ((Install) -eq 0 -and (Get-Content $preferences) -contains 'desktop=true') (Get-Content $preferences -Raw)
+Check 'Setup repairs them' ((Install) -eq 0 -and (Get-Content $preferences) -contains 'desktop=false') (Get-Content $preferences -Raw)
 
 '--- Another copy leaves the installed one alone'
+Save-Desktop on | Out-Null
 $copy = Join-Path $env:RUNNER_TEMP 'copy'
 Copy-Item $folder $copy -Recurse
 Start-Process "$copy\netmap.exe" -ArgumentList '--save-desktop', 'off' -Wait
@@ -222,7 +236,11 @@ Check 'NetMap is closed' (-not (Get-Process netmap -ErrorAction Ignore)) 'still 
 Check 'The folder is gone' (-not (Test-Path $folder)) (Get-ChildItem $folder -ErrorAction Ignore)
 Check 'The start with Windows is gone' ($null -eq (Get-Value $run)) (Get-Value $run)
 Check 'The task is gone' ($null -eq (Get-Task)) 'still there'
-Check 'The settings stay' (Test-Path $preferences) 'gone'
+Check 'The settings stay' ((Get-Content $preferences) -contains 'desktop=true') 'gone'
+
+'--- A new installation starts without the background again'
+Check 'Setup ends well' ((Install) -eq 0) 'failed'
+Check 'The background is off' ((Get-Content $preferences) -contains 'desktop=false') (Get-Content $preferences -Raw)
 
 "`n$($failures.Count) failed"
 exit [int]($failures.Count -gt 0)

@@ -22,13 +22,14 @@ only administrators can change it. Uninstall removes it.
 The pages are Inno Setup's own, set up as in Gozler's Setup: the folder, two
 settings, and the last page. Keep them standard; the person must meet the pages
 that they know from other installers. One setting is whether the map is the
-desktop background, which also starts NetMap at sign-in. The other is whether
-NetMap may run as administrator, which speeds and UDP connections need.
+desktop background, which also starts NetMap at sign-in. It is off, unless an
+update finds it on. The other is whether NetMap may run as administrator, which
+speeds and UDP connections need.
 
 Setup keeps the administrator choice itself, as Inno's previous data; without it
-there is no scheduled task. For the desktop it runs `netmap.exe --read-desktop` to
-show the current choice and `netmap.exe --save-desktop on|off` to save it. Both
-run as the person who started Setup, because the administrator who approves it can
+there is no scheduled task. For the desktop an update runs
+`netmap.exe --read-desktop` to show the current choice, and every Setup runs
+`netmap.exe --save-desktop on|off` to save it. Both run as the person who started Setup, because the administrator who approves it can
 be another account. NetMap itself owns its entry in the `Run` registry key.
 Uninstall removes that entry for everyone who is signed in.
 

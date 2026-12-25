@@ -715,10 +715,10 @@ unsafe extern "system" fn main_proc(
     // SAFETY: context follows the CREATESTRUCT/NCDESTROY lifetime described above.
     if let Some(host) = unsafe { context(window, message, lparam).as_ref() } {
         match message {
+            // Windows then keeps the title, which names the window on the taskbar.
             WM_NCCREATE => {
                 host.window.set(window);
                 host.app.set_presentation(Some(window));
-                return LRESULT(1);
             }
             WM_NCHITTEST => {
                 return LRESULT(host.edge(lparam).unwrap_or(HTCLIENT) as isize);

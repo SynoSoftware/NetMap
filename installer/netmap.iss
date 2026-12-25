@@ -195,13 +195,12 @@ var
   DesktopRead, DesktopChoice: Boolean;
   WhatsNewButton: TNewButton;
 
-{ Whether the map is the person's desktop background, which it is until the
-  person turns it off. }
+{ Whether the map is the person's desktop background. }
 function ReadDesktop: Boolean;
 var
   Code: Integer;
 begin
-  Result := True;
+  Result := False;
   try
     ExtractTemporaryFile('netmap.exe');
     { Only the account that approved Setup can use this folder, and the person
@@ -211,16 +210,17 @@ begin
       ewWaitUntilTerminated, Code);
     if ExecAsOriginalUser(ExpandConstant('{tmp}\netmap.exe'), '--read-desktop',
       ExpandConstant('{sys}'), SW_HIDE, ewWaitUntilTerminated, Code) then
-      Result := Code <> 11;
+      Result := Code = 10;
   except
     Log(GetExceptionMessage);
   end;
 end;
 
+{ Only an update opens with the background on, when the person has it on. }
 function DesktopOn: Boolean;
 begin
   if not DesktopRead then
-    DesktopChoice := ReadDesktop;
+    DesktopChoice := Update and ReadDesktop;
   DesktopRead := True;
   Result := DesktopChoice;
 end;

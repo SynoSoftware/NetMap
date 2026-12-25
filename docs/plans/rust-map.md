@@ -1289,9 +1289,11 @@ installed. Never reload the MMDB or world geometry for each connection sample.
 
 ### Setup, sign-in and one running NetMap
 
-Setup asks two questions. Both are on by default, and an update shows the current
-choices. The second one is under [Privileges and lifecycle](#privileges-and-lifecycle).
-The first is whether the map is the desktop background when the person signs in.
+Setup asks two questions, and an update shows the current choices. The first is
+whether the map is the desktop background when the person signs in. A first
+installation leaves it off, also when settings of an uninstalled NetMap have it on.
+The second one is on by default and is under
+[Privileges and lifecycle](#privileges-and-lifecycle).
 Desktop background in the menu shows and changes the same choice, also while the
 map is open in a window, and the desktop follows at once. While it is on, the installed
 NetMap starts with Windows, and Exit lasts until the next sign-in. While it is
@@ -1338,7 +1340,7 @@ Add explicit window and desktop hosting modes when both exist. One command owns
 each transition, whether invoked from the tray or the window menu. Screensaver
 activation is a Windows launch/lifetime path using the same compiled map modules.
 
-- A new installation starts in background mode; remember the chosen mode.
+- A new installation starts with the background off; remember the choice.
   Provide Open map, Use as desktop background and Exit through the tray. A click
   on the tray icon opens that menu while the map is on the desktop; otherwise it
   opens the map. In

@@ -4,9 +4,10 @@ A lightweight native Windows app that visualizes your PC's TCP/UDP connections
 and live traffic on a world map, with desktop background and screensaver modes.
 Built in Rust with Win32, porting TinyTorrent2's map without its UI framework.
 **Current state: both stages implemented; acceptance remains open.**
-The map is the desktop background by default, behind the icons. The tray icon's menu
-holds every command: open the map in a window, move it on the desktop, choose its
-displays, measure speeds, change the shortcut that moves the map, and Exit.
+The map opens in a window, and can also be the desktop background, behind the
+icons. The tray icon's menu holds every command: open the map in a window, move it
+on the desktop, choose its displays, measure speeds, change the shortcut that moves
+the map, and Exit.
 While the map is the desktop background, the installed NetMap starts with
 Windows, straight behind the icons. When the person starts it, the map also opens
 in its window. Both show the same map, and closing the window leaves the desktop
