@@ -8,7 +8,8 @@ use windows::{
 
 use super::{
     ProcessId, Window,
-    etw::{Clock, ProcessFact, ProcessKind},
+    clock::Clock,
+    etw::{ProcessFact, ProcessKind},
 };
 
 // SDK winternl.h (10.0.28000): windows-rs does not yet expose class 252 or

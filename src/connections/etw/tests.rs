@@ -136,22 +136,6 @@ fn unsupported_relevant_schemas_and_short_payloads_are_errors_but_unrelated_even
 }
 
 #[test]
-fn qpc_conversion_uses_integer_elapsed_ticks_and_rejects_pre_epoch_events() {
-    assert_eq!(CLOCK.at(100), Some(Duration::ZERO));
-    assert_eq!(CLOCK.at(101), Some(Duration::from_nanos(100)));
-    assert_eq!(CLOCK.at(10_000_101), Some(Duration::new(1, 100)));
-    assert_eq!(CLOCK.at(99), None);
-    let extreme = Clock {
-        epoch: i64::MIN,
-        frequency: 1,
-    };
-    assert_eq!(extreme.at(i64::MAX), Some(Duration::from_secs(u64::MAX)));
-    let clock = Clock::new().unwrap();
-    let first = clock.now().unwrap();
-    assert!(clock.now().unwrap() >= first);
-}
-
-#[test]
 fn callback_copies_payload_pid_and_reports_queue_overflow_and_malformed_events() {
     let (sender, receiver) = mpsc::sync_channel(1);
     let control = Arc::new(Control {

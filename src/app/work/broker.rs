@@ -76,7 +76,7 @@ pub(super) fn serve(latest: Latest, retired: Arc<AtomicBool>) -> Result<(), Stri
                 .map_err(|error| error.to_string())?;
             last_sample = Some(publication.sampled);
         }
-        server.poll(&retired).map_err(|error| error.to_string())?;
+        server.poll().map_err(|error| error.to_string())?;
         if server.has_clients() {
             last_client = Instant::now();
             had_client = true;

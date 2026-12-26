@@ -1,4 +1,5 @@
 mod adapters;
+pub(crate) mod clock;
 mod collector;
 pub(crate) mod etw;
 mod model;

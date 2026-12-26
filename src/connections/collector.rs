@@ -9,7 +9,8 @@ use std::{
 use super::{
     Bytes, Coverage, Highlight, Model, Protocol, Snapshot, Table, TcpRow, Tuple,
     adapters::Adapters,
-    etw::{self, Clock, Kind},
+    clock::Clock,
+    etw::{self, Kind},
     processes::{Census, Processes},
     tables,
 };

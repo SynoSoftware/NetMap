@@ -1,7 +1,8 @@
 use super::*;
 use crate::connections::{
     Bytes, Collector, Coverage, Endpoint, Highlight, Life, Protocol,
-    etw::{Clock, Fact, Kind, ProcessFact, ProcessKind, Record, Session},
+    clock::Clock,
+    etw::{Fact, Kind, ProcessFact, ProcessKind, Record, Session},
 };
 use std::{
     collections::{HashMap, HashSet},

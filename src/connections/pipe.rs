@@ -34,7 +34,6 @@ use windows::{
         },
         System::{
             IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
-            Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
             Pipes::{
                 ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe,
                 GetNamedPipeServerProcessId, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -48,7 +47,7 @@ use windows::{
     core::{GUID, PCWSTR, PWSTR},
 };
 
-use super::Publication;
+use super::{Publication, clock::Clock};
 
 const CLIENTS: u32 = 4;
 // Three publication intervals allow a briefly busy presentation to catch up.
@@ -171,19 +170,6 @@ fn pipe_name(sid: &str) -> Vec<u16> {
         .encode_utf16()
         .chain(Some(0))
         .collect()
-}
-
-fn counter() -> io::Result<(i64, i64)> {
-    let (mut now, mut frequency) = (0, 0);
-    // SAFETY: Both outputs are live exclusively borrowed i64 storage.
-    unsafe {
-        native(QueryPerformanceFrequency(&mut frequency))?;
-        native(QueryPerformanceCounter(&mut now))?;
-    }
-    if now < 0 || frequency <= 0 {
-        return Err(wire::invalid());
-    }
-    Ok((now, frequency))
 }
 
 enum Buffer {
@@ -412,17 +398,14 @@ impl Slot {
         Ok(())
     }
 
-    fn poll(&mut self, latest: &Option<(u64, Arc<[u8]>)>, cancelled: bool) -> io::Result<()> {
-        if cancelled
-            || matches!(self.state, State::Writing { deadline, .. } if Instant::now() >= deadline)
-        {
+    fn poll(&mut self, latest: &Option<(u64, Arc<[u8]>)>) -> io::Result<()> {
+        if matches!(self.state, State::Writing { deadline, .. } if Instant::now() >= deadline) {
             self.operation.cancel();
             self.state = State::Cancelling;
         }
         match self.operation.complete() {
             Ok(false) => return Ok(()),
-            Err(_) if !cancelled => return self.reset(),
-            Err(error) => return Err(error),
+            Err(_) => return self.reset(),
             Ok(true) => (),
         }
         match self.state {
@@ -437,8 +420,7 @@ impl Slot {
                     Err(_) => self.reset(),
                 };
             }
-            State::Cancelling if !cancelled => return self.reset(),
-            State::Cancelling => return Ok(()),
+            State::Cancelling => return self.reset(),
             State::Idle { .. } => (),
         }
         if let State::Idle { sent } = self.state
@@ -461,7 +443,7 @@ impl Slot {
 
 pub(crate) struct Server {
     epoch: GUID,
-    sequence: u64,
+    /// The newest frame and its sequence number.
     latest: Option<(u64, Arc<[u8]>)>,
     slots: Vec<Slot>,
 }
@@ -533,37 +515,42 @@ impl Server {
         }
         Ok(Self {
             epoch: native(GUID::new())?,
-            sequence: 0,
             latest: None,
             slots,
         })
     }
 
     pub(crate) fn publish(&mut self, publication: &Publication) -> io::Result<()> {
-        let sequence = self.sequence.checked_add(1).ok_or_else(wire::invalid)?;
-        let (now, frequency) = counter()?;
+        let last = self.latest.as_ref().map_or(0, |(sequence, _)| *sequence);
+        let sequence = last.checked_add(1).ok_or_else(wire::invalid)?;
+        let now = Clock::new()?;
         let age = publication
             .sampled
             .elapsed()
             .as_nanos()
-            .checked_mul(frequency as u128)
+            .checked_mul(now.frequency as u128)
             .ok_or_else(wire::invalid)?
             / 1_000_000_000;
         let sampled_qpc = now
+            .epoch
             .checked_sub(i64::try_from(age).map_err(|_| wire::invalid())?)
             .ok_or_else(wire::invalid)?;
-        let frame = wire::encode(publication, self.epoch, sequence, sampled_qpc, frequency)?;
-        self.sequence = sequence;
+        let frame = wire::encode(
+            publication,
+            self.epoch,
+            sequence,
+            sampled_qpc,
+            now.frequency,
+        )?;
         self.latest = Some((sequence, frame));
         Ok(())
     }
 
     /// Call regularly on the collector worker; never waits for clients or holds
     /// borrowed snapshots. One latest frame plus at most four in-flight frames.
-    pub(crate) fn poll(&mut self, cancelled: &AtomicBool) -> io::Result<()> {
-        let cancelled = cancelled.load(Ordering::Acquire);
+    pub(crate) fn poll(&mut self) -> io::Result<()> {
         for slot in &mut self.slots {
-            slot.poll(&self.latest, cancelled)?;
+            slot.poll(&self.latest)?;
         }
         Ok(())
     }
@@ -682,15 +669,17 @@ impl Client {
         {
             return Err(wire::invalid());
         }
-        let (now, frequency) = counter()?;
-        if frequency != decoded.frequency || decoded.sampled_qpc > now {
+        let now = Clock::new()?;
+        if now.frequency != decoded.frequency {
             return Err(wire::invalid());
         }
-        let elapsed = u64::try_from(now - decoded.sampled_qpc).map_err(|_| wire::invalid())?;
-        let age = Duration::new(
-            elapsed / frequency as u64,
-            ((u128::from(elapsed % frequency as u64) * 1_000_000_000) / frequency as u128) as u32,
-        );
+        // A sample from the future has no age.
+        let age = Clock {
+            epoch: decoded.sampled_qpc,
+            ..now
+        }
+        .at(now.epoch)
+        .ok_or_else(wire::invalid)?;
         if age > MAX_AGE {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,

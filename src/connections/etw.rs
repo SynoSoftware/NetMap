@@ -15,62 +15,18 @@ use windows::{
             ERROR_CANCELLED, ERROR_CTX_CLOSE_PENDING, ERROR_INVALID_HANDLE, ERROR_SUCCESS,
             GetLastError,
         },
-        System::{
-            Diagnostics::Etw::*,
-            Performance::{QueryPerformanceCounter, QueryPerformanceFrequency},
-        },
+        System::Diagnostics::Etw::*,
     },
     core::{GUID, PCWSTR, PWSTR},
 };
 
-use super::{Bytes, Endpoint, Protocol};
+use super::{Bytes, Endpoint, Protocol, clock::Clock};
 
 const TCP: GUID = GUID::from_u128(0x9a280ac0_c8e0_11d1_84e2_00c04fb998a2);
 const UDP: GUID = GUID::from_u128(0xbf3a50c5_a9c9_4988_a005_2df0b7c80f80);
 const PROCESS: GUID = GUID::from_u128(0x3d6fa8d0_fe05_11d0_9dda_00c04fd7ba7c);
 const INVALID_TRACE: u64 = u64::MAX;
 const QUEUED_EVENTS: usize = 4096;
-
-#[derive(Clone, Copy)]
-pub(crate) struct Clock {
-    epoch: i64,
-    frequency: i64,
-}
-
-impl Clock {
-    pub(crate) fn new() -> io::Result<Self> {
-        let (mut epoch, mut frequency) = (0, 0);
-        // SAFETY: Both native outputs point to live exclusively borrowed i64s.
-        unsafe {
-            QueryPerformanceFrequency(&mut frequency)
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            QueryPerformanceCounter(&mut epoch)
-                .map_err(|error| io::Error::other(error.to_string()))?;
-        }
-        if frequency <= 0 {
-            return Err(io::Error::other("Invalid performance-counter frequency"));
-        }
-        Ok(Self { epoch, frequency })
-    }
-
-    pub(crate) fn now(self) -> io::Result<Duration> {
-        let mut ticks = 0;
-        // SAFETY: Native output points to a live exclusively borrowed i64.
-        unsafe { QueryPerformanceCounter(&mut ticks) }
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        self.at(ticks)
-            .ok_or_else(|| io::Error::other("Performance counter preceded its epoch"))
-    }
-
-    fn at(self, ticks: i64) -> Option<Duration> {
-        let ticks = u64::try_from(i128::from(ticks) - i128::from(self.epoch)).ok()?;
-        let frequency = self.frequency as u64;
-        Some(Duration::new(
-            ticks / frequency,
-            ((u128::from(ticks % frequency) * 1_000_000_000) / u128::from(frequency)) as u32,
-        ))
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
