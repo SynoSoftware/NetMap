@@ -3,10 +3,7 @@
 // If a copy was not distributed with this file, obtain one at https://mozilla.org/MPL/2.0/.
 
 use super::{GLIDE, device::Device, routes::Shown};
-use crate::{
-    geography::Point,
-    map::{Appearance, viewport::Viewport},
-};
+use crate::map::{Appearance, PixelSize, viewport::Viewport};
 use std::time::Duration;
 use windows::{Win32::Graphics::Direct2D::ID2D1Bitmap1, core::Result};
 use windows_numerics::Vector2;
@@ -17,8 +14,7 @@ use windows_numerics::Vector2;
 pub(super) struct Picture {
     pub land: ID2D1Bitmap1,
     pub arcs: ID2D1Bitmap1,
-    /// The window's size in pixels and its DPI.
-    pub size: (u32, u32, u32),
+    pub size: PixelSize,
     margin: Vector2,
     drawn: Option<Drawn>,
     /// The arcs from before a change, and when it came. They glide into the new
@@ -39,7 +35,6 @@ pub(super) struct Drawn {
 #[derive(PartialEq)]
 pub(super) struct Facts {
     pub appearance: Appearance,
-    pub origin: Option<Point>,
     /// The activity's arrangement, which gives the two lists below their meaning.
     pub arrangement: u64,
     /// How much of the download color each country's land takes.
@@ -48,8 +43,8 @@ pub(super) struct Facts {
 }
 
 impl Picture {
-    pub fn new(device: &Device, size: (u32, u32, u32)) -> Result<Self> {
-        let (width, height, dpi) = size;
+    pub fn new(device: &Device, size: PixelSize) -> Result<Self> {
+        let PixelSize { width, height, dpi } = size;
         let margin = (width / 8, height / 8);
         let create = || device.bitmap(width + 2 * margin.0, height + 2 * margin.1);
         Ok(Self {
@@ -89,11 +84,11 @@ impl Picture {
         now: Duration,
     ) -> Result<()> {
         // Only arcs in the same place and colors can glide.
-        let Some(drawn) = self.drawn.as_ref().filter(|drawn| {
-            drawn.view == *view
-                && drawn.facts.appearance == facts.appearance
-                && drawn.facts.origin == facts.origin
-        }) else {
+        let Some(drawn) = self
+            .drawn
+            .as_ref()
+            .filter(|drawn| drawn.view == *view && drawn.facts.appearance == facts.appearance)
+        else {
             self.earlier = None;
             return Ok(());
         };

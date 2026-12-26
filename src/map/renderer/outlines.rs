@@ -13,11 +13,11 @@ use std::{
 use windows::{
     Win32::Graphics::Direct2D::{
         Common::D2D1_COLOR_F, D2D1_PRIMITIVE_BLEND_ADD, D2D1_PRIMITIVE_BLEND_SOURCE_OVER,
-        ID2D1GeometryRealization, ID2D1PathGeometry1,
+        ID2D1GeometryRealization, ID2D1PathGeometry1, ID2D1SolidColorBrush,
     },
     core::Result,
 };
-use windows_numerics::{Matrix3x2, Vector2};
+use windows_numerics::Vector2;
 
 use super::{
     Budget,
@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     geography::{Country, World},
-    map::viewport::Viewport,
+    map::{Appearance, Palette, viewport::Viewport},
 };
 
 // A border's opacity follows its width error, so it looks right further from
@@ -59,10 +59,6 @@ impl Paths {
         }
     }
 
-    pub fn matches(&self, world: &Arc<World>, meridian: f32) -> bool {
-        Arc::ptr_eq(&self.world, world) && self.meridian == meridian
-    }
-
     fn trace(&mut self, country: usize, detail: f32) -> Rc<Shape> {
         let paths = &mut self.land[country];
         if let Some(shape) = paths.get(&detail.to_bits()).and_then(Weak::upgrade) {
@@ -80,7 +76,11 @@ impl Paths {
     }
 }
 
+/// One window's countries.
 pub struct Outlines {
+    land_brush: ID2D1SolidColorBrush,
+    edge_brush: ID2D1SolidColorBrush,
+    /// Empty until the first drawing.
     land: Vec<Option<Outline>>,
     window: Extent,
     window_detail: f32,
@@ -118,13 +118,31 @@ impl Outlines {
         }
     }
 
-    pub fn new() -> Self {
-        Self {
+    pub fn new(device: &Device) -> Result<Self> {
+        let palette = Palette::default();
+        // SAFETY: The brushes stay on this render thread, with their device.
+        let (land_brush, edge_brush) = unsafe {
+            (
+                device.context.CreateSolidColorBrush(&palette.land, None)?,
+                device.context.CreateSolidColorBrush(&palette.edge, None)?,
+            )
+        };
+        Ok(Self {
+            land_brush,
+            edge_brush,
             land: Vec::new(),
             window: Extent::empty(),
             window_detail: 0.0,
             stale: Vec::new(),
-        }
+        })
+    }
+
+    /// Drops what it made, so the next drawing is a first one again.
+    pub fn clear(&mut self) {
+        self.land.clear();
+        self.window = Extent::empty();
+        self.window_detail = 0.0;
+        self.stale.clear();
     }
 
     /// Makes the shapes, fills and borders that the view shows. The first call
@@ -226,13 +244,14 @@ impl Outlines {
         device: &Device,
         world: &World,
         view: &Viewport,
-        land: D2D1_COLOR_F,
+        appearance: Appearance,
         tints: &HashMap<&str, D2D1_COLOR_F>,
     ) {
         let visible = super::visible(view);
-        let width = device.border_width();
+        let colors = appearance.colors();
         // SAFETY: BeginDraw is live, and every resource belongs to this thread.
         unsafe {
+            self.edge_brush.SetColor(&colors.edge);
             // Neighbors add up their smooth edges to full cover, so no seam
             // shows between them.
             device.context.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
@@ -245,10 +264,10 @@ impl Outlines {
                         && let Some(geometry) = &fill.geometry
                     {
                         let tint = tints.get(country.code.as_ref()).copied();
-                        device.land.SetColor(&tint.unwrap_or(land));
+                        self.land_brush.SetColor(&tint.unwrap_or(colors.land));
                         device
                             .context
-                            .DrawGeometryRealization(geometry, &device.land);
+                            .DrawGeometryRealization(geometry, &self.land_brush);
                     }
                 }
             }
@@ -256,6 +275,9 @@ impl Outlines {
                 .context
                 .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
         }
+        let scale = view.axis_scale();
+        // A border carries half a DIP of ink whatever width it draws at.
+        let ink = 0.5 / border_width(device);
         for turn in -1..=1 {
             let transform = view.turned(turn);
             for piece in self
@@ -267,7 +289,15 @@ impl Outlines {
                 .filter(|piece| piece.shape.extent.shows(visible, turn))
             {
                 if let Some(stroke) = &piece.stroke {
-                    draw_border(device, view.axis_scale(), &transform, width, stroke);
+                    let opacity = if appearance.contrast.is_some() {
+                        1.0
+                    } else {
+                        let widened = scale / stroke.scale;
+                        ink * 2.0 / (widened.X + widened.Y)
+                    };
+                    // SAFETY: The brush belongs to this render thread's device.
+                    unsafe { self.edge_brush.SetOpacity(opacity) };
+                    stroke.draw(device, &transform, &self.edge_brush);
                 }
             }
         }
@@ -534,31 +564,14 @@ impl Piece {
     }
 
     fn restroke(&mut self, device: &Device, scale: Vector2) -> Result<()> {
-        let width = device.border_width();
-        self.stroke = Some(device.stroke(&self.line(device)?, scale, width)?);
+        self.stroke = Some(device.stroke(&self.line(device)?, scale, border_width(device))?);
         Ok(())
     }
 }
 
-fn draw_border(
-    device: &Device,
-    scale: Vector2,
-    transform: &Matrix3x2,
-    width: f32,
-    stroke: &Stroke,
-) {
-    // A border carries half a DIP of ink whatever width it draws at.
-    let ink = 0.5 / width;
-    let widened = scale / stroke.scale;
-    // SAFETY: The brush belongs to this render thread's device.
-    unsafe {
-        device.edge.SetOpacity(if device.contrast {
-            1.0
-        } else {
-            ink * 2.0 / (widened.X + widened.Y)
-        });
-    }
-    stroke.draw(device, transform, &device.edge);
+/// Half a DIP, but at least one pixel.
+fn border_width(device: &Device) -> f32 {
+    0.5f32.max(96.0 / device.dpi())
 }
 
 struct Fill {

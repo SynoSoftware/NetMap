@@ -3,18 +3,21 @@
 // If a copy was not distributed with this file, obtain one at https://mozilla.org/MPL/2.0/.
 
 use super::{
-    Frame, Prepared,
+    Frame, PixelSize, Prepared,
     model::{Destination, DestinationKey},
     viewport::Viewport,
 };
+use crate::geography::Point;
 use extent::Extent;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
+    sync::Arc,
     time::{Duration, Instant},
 };
 use windows::Win32::{
     Foundation::D2DERR_RECREATE_TARGET,
     Graphics::{
+        Direct2D::ID2D1SolidColorBrush,
         Dxgi::{DXGI_ERROR_DEVICE_HUNG, DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET},
         Gdi::InvalidateRect,
     },
@@ -45,14 +48,19 @@ pub struct Renderer {
     outlines: Option<outlines::Paths>,
     guides: guides::Guides,
     activity: activity::Activity,
+    /// The origin and meridian that the paths, guides and arcs are made for.
+    origin: Option<Point>,
+    meridian: f32,
 }
 
-#[derive(Default)]
+/// What one window draws with.
 struct Target {
     picture: Option<picture::Picture>,
-    outlines: Option<outlines::Outlines>,
+    outlines: outlines::Outlines,
     routes: routes::Routes,
-    speeds: Option<speeds::Speeds>,
+    /// Draws the origin, the pointed arcs and the High Contrast arcs.
+    ink: ID2D1SolidColorBrush,
+    speeds: speeds::Speeds,
 }
 
 // Identities are observed only while these resources remain owned by a live
@@ -88,9 +96,7 @@ impl Renderer {
             glow: 0,
             lights: 0,
         };
-        if let Some(outlines) = &target.outlines {
-            outlines.native_rendering(&mut value);
-        }
+        target.outlines.native_rendering(&mut value);
         target.routes.native_rendering(&mut value);
         Some(value)
     }
@@ -165,8 +171,12 @@ impl Renderer {
         if self.device.is_none() {
             self.device = Some(device::Device::new()?);
         }
-        self.device.as_mut().unwrap().attach(window)?;
-        self.targets.entry(window.0 as isize).or_default();
+        if let Entry::Vacant(place) = self.targets.entry(window.0 as isize) {
+            let device = self.device.as_mut().unwrap();
+            let target = Target::new(device)?;
+            device.attach(window)?;
+            place.insert(target);
+        }
         Ok(())
     }
 
@@ -178,12 +188,19 @@ impl Renderer {
             device.retain_targets(|window| self.targets.contains_key(&(window.0 as isize)));
         }
         if self.targets.is_empty() {
-            self.outlines = None;
-            self.guides = guides::Guides::default();
+            self.release_device();
             self.activity = activity::Activity::default();
-            self.device = None;
         }
         removed
+    }
+
+    /// Releases the device after everything that was made from it, so new chains
+    /// can be made for the same windows.
+    fn release_device(&mut self) {
+        self.outlines = None;
+        self.guides = guides::Guides::default();
+        self.targets.clear();
+        self.device = None;
     }
 
     pub fn trim(&self) {
@@ -200,22 +217,20 @@ impl Renderer {
         height: u32,
         dpi: u32,
     ) -> Result<Frame> {
-        self.paint_target(self.window, prepared, width, height, dpi)
+        self.paint_target(self.window, prepared, PixelSize { width, height, dpi })
     }
 
     pub fn paint_target(
         &mut self,
         window: HWND,
         prepared: &Prepared,
-        width: u32,
-        height: u32,
-        dpi: u32,
+        size: PixelSize,
     ) -> Result<Frame> {
-        if width == 0 || height == 0 {
+        if size.width == 0 || size.height == 0 {
             return Ok(Frame::Idle);
         }
         let established = self.device.is_some();
-        let result = self.draw(window, prepared, width, height, dpi);
+        let result = self.draw(window, prepared, size);
         if let Err(error) = &result
             && established
             && [
@@ -227,12 +242,7 @@ impl Renderer {
             .contains(&error.code())
         {
             let windows: Vec<_> = self.targets.keys().copied().collect();
-            // Every target and retained realization depends on this device.
-            // Release all old chains before recreating any on these HWNDs.
-            self.outlines = None;
-            self.guides = guides::Guides::default();
-            self.targets.clear();
-            self.device = None;
+            self.release_device();
             for window in windows {
                 // SAFETY: Invalidating is asynchronous; retired HWNDs are harmless.
                 // Idle targets also need a frame on the replacement shared device.
@@ -245,148 +255,44 @@ impl Renderer {
         result
     }
 
-    fn draw(
-        &mut self,
-        window: HWND,
-        prepared: &Prepared,
-        width: u32,
-        height: u32,
-        dpi: u32,
-    ) -> Result<Frame> {
+    fn draw(&mut self, window: HWND, prepared: &Prepared, size: PixelSize) -> Result<Frame> {
         self.attach(window)?;
-        let target = self.targets.get_mut(&(window.0 as isize)).unwrap();
+        let key = window.0 as isize;
+        let target = self.targets.get_mut(&key).unwrap();
         let device = self.device.as_mut().unwrap();
         #[cfg(test)]
         let capture = device
             .observations
             .as_ref()
             .is_some_and(|observations| observations.capture.borrow().is_some());
-        device.apply_appearance(prepared.appearance);
-        if device.select(window, width, height, dpi)? {
+        if device.select(window, size)? {
             // Borders are widened for one pixel size. The first drawing of new
             // outlines makes all that show, so no border goes missing.
-            target.outlines = None;
+            target.outlines.clear();
             target.routes.invalidate_dpi();
         }
-        if let Some(world) = &prepared.world
-            && self
-                .outlines
-                .as_ref()
-                .is_none_or(|outlines| !outlines.matches(world, prepared.viewport.meridian))
-        {
-            self.outlines = Some(outlines::Paths::new(
-                world.clone(),
-                prepared.viewport.meridian,
-            ));
-            for target in self.targets.values_mut() {
-                target.outlines = None;
-                target.picture = None;
-            }
-        }
-        let target = self.targets.get_mut(&(window.0 as isize)).unwrap();
+        self.drop_outdated(prepared);
+
         let mut budget = Budget::new(Duration::from_millis(6));
-        let view = prepared.viewport;
-        let drawable = view.view_scale() > 0.0;
+        let drawable = prepared.viewport.view_scale() > 0.0;
         let mut next = prepared.rest;
         let mut redraw = None;
         let mut dots = None;
         if drawable {
-            let size = (width, height, dpi);
-            if target
-                .picture
-                .as_ref()
-                .is_none_or(|picture| picture.size != size)
-            {
-                target.picture = Some(picture::Picture::new(device, size)?);
-            }
-            let picture = target.picture.as_mut().unwrap();
-            let raster = picture.raster(&view);
             let visibility = Visibility::new(prepared);
-            self.guides.update(prepared.origin, view.meridian);
-            self.activity.accept(&prepared.model);
-            target.routes.prepare_marks(device)?;
-            target.routes.arrange(
-                device,
-                &self.activity,
-                prepared,
-                &visibility,
-                &mut self.guides,
-            )?;
-            let passed = target.routes.advance(prepared.now);
-            // How much of a whole change this frame may show.
-            let step = if prepared.glides() {
-                passed.div_duration_f32(GLIDE)
-            } else {
-                1.0
-            };
-            let lights_glide = target.routes.glide_lights(step);
-            match prepared.dots {
-                Some(speed) => {
-                    dots = target
-                        .routes
-                        .dots(&self.activity, prepared, speed, passed, step);
-                }
-                None => target.routes.stop_dots(),
-            }
-            let facts = picture::Facts {
-                appearance: prepared.appearance,
-                origin: prepared.origin,
-                arrangement: self.activity.arrangement,
-                countries: self
-                    .activity
-                    .countries
-                    .iter()
-                    .map(|country| {
-                        let amount = if country.active {
-                            0.1 + 0.35 * country.strength
-                        } else {
-                            0.08
-                        };
-                        amount * visibility.groups[country.group]
-                    })
-                    .collect(),
-                arcs: target.routes.arcs.clone(),
-            };
-            let moving = prepared.rest.is_some();
-            let outlines = target.outlines.get_or_insert_with(outlines::Outlines::new);
-            let mut kept = picture.shows(&view, &facts, moving);
-            if kept && (outlines.stale() || target.routes.stale()) {
-                outlines.restroke(device, &view, &mut budget)?;
-                target.routes.restyle(device, &view, moving, &mut budget)?;
-                kept = outlines.stale() || target.routes.stale();
-            }
-            if !kept {
-                if let Some(paths) = &mut self.outlines {
-                    outlines.prepare(device, paths, &raster, moving, &mut budget)?;
-                }
-                target.routes.prepare(
-                    device,
-                    &self.activity,
-                    prepared,
-                    &raster,
-                    &mut self.guides,
-                    &mut budget,
-                )?;
-                if prepared.glides() {
-                    picture.keep_earlier(device, &view, &facts, prepared.now)?;
-                } else {
-                    picture.drop_earlier();
-                }
-                redraw = Some(picture::Drawn {
-                    view,
-                    facts,
-                    unfinished: budget.pending,
-                    waits: budget.waits,
-                });
-            }
-            budget.pending |= outlines.stale() || target.routes.stale();
+            let (sprites, lights_glide) = self.advance(window, prepared, &visibility)?;
+            dots = sprites;
+            redraw = self.prepare_picture(window, prepared, &visibility, size, &mut budget)?;
+            let target = &self.targets[&key];
+            budget.pending |= target.stale();
+            let picture = target.picture.as_ref().unwrap();
             let glides = lights_glide || picture.gliding(prepared.now).is_some();
             let moves = (dots.is_some() || glides).then_some(dots::FRAME);
             next = [next, visibility.next, moves].into_iter().flatten().min();
         }
-        if target.speeds.is_none() {
-            target.speeds = Some(speeds::Speeds::new(device)?);
-        }
+
+        let target = self.targets.get_mut(&key).unwrap();
+        let device = self.device.as_ref().unwrap();
         device.begin(prepared.appearance);
         let drawing = (|| -> Result<()> {
             if drawable {
@@ -394,7 +300,7 @@ impl Renderer {
                 let dots = dots.unwrap_or_default();
                 target.draw_map(device, paths, &self.activity, prepared, redraw, &dots)?;
             }
-            target.speeds.as_mut().unwrap().draw(device, prepared)
+            target.speeds.draw(device, prepared)
         })();
         let ended = device.end();
         #[cfg(test)]
@@ -406,7 +312,7 @@ impl Renderer {
                 target: window,
                 revision: prepared.revision,
                 at: prepared.now,
-                model: std::sync::Arc::as_ptr(&prepared.model) as usize,
+                model: Arc::as_ptr(&prepared.model) as usize,
             };
             observations.latest.set(Some(frame));
             if capture {
@@ -420,9 +326,175 @@ impl Renderer {
             next.map_or(Frame::Idle, Frame::After)
         })
     }
+
+    /// Drops what every window made for another world, origin or meridian.
+    fn drop_outdated(&mut self, prepared: &Prepared) {
+        let meridian = prepared.viewport.meridian;
+        if self.meridian != meridian {
+            self.outlines = None;
+        }
+        if self.origin != prepared.origin || self.meridian != meridian {
+            self.origin = prepared.origin;
+            self.meridian = meridian;
+            self.guides = guides::Guides::default();
+            for target in self.targets.values_mut() {
+                target.routes.clear_paints();
+                target.picture = None;
+            }
+        }
+        if let Some(world) = &prepared.world
+            && self
+                .outlines
+                .as_ref()
+                .is_none_or(|paths| !Arc::ptr_eq(&paths.world, world))
+        {
+            self.outlines = Some(outlines::Paths::new(Arc::clone(world), meridian));
+            for target in self.targets.values_mut() {
+                target.outlines.clear();
+                target.picture = None;
+            }
+        }
+    }
+
+    /// Takes the current places and traffic, and moves the window's lights and
+    /// dots on. Returns the dots, and whether some lights still change.
+    fn advance(
+        &mut self,
+        window: HWND,
+        prepared: &Prepared,
+        visibility: &Visibility,
+    ) -> Result<(Option<Vec<marks::Sprite>>, bool)> {
+        let device = self.device.as_ref().unwrap();
+        let routes = &mut self.targets.get_mut(&(window.0 as isize)).unwrap().routes;
+        self.guides.sweep();
+        self.activity.accept(&prepared.model);
+        routes.prepare_marks(device)?;
+        routes.arrange(
+            device,
+            &self.activity,
+            prepared,
+            visibility,
+            &mut self.guides,
+        )?;
+        let passed = routes.advance(prepared.now);
+        // How much of a whole change this frame may show.
+        let step = if prepared.glides() {
+            passed.div_duration_f32(GLIDE)
+        } else {
+            1.0
+        };
+        let lights_glide = routes.glide_lights(step);
+        let dots = match prepared.dots {
+            Some(speed) => routes.dots(&self.activity, prepared, speed, passed, step),
+            None => {
+                routes.stop_dots();
+                None
+            }
+        };
+        Ok((dots, lights_glide))
+    }
+
+    /// Makes what a new drawing of the window's picture needs. Returns none
+    /// while the kept picture still shows.
+    fn prepare_picture(
+        &mut self,
+        window: HWND,
+        prepared: &Prepared,
+        visibility: &Visibility,
+        size: PixelSize,
+        budget: &mut Budget,
+    ) -> Result<Option<picture::Drawn>> {
+        let device = self.device.as_ref().unwrap();
+        let target = self.targets.get_mut(&(window.0 as isize)).unwrap();
+        let view = prepared.viewport;
+        let moving = prepared.rest.is_some();
+        let facts = picture::Facts {
+            appearance: prepared.appearance,
+            arrangement: self.activity.arrangement,
+            countries: self
+                .activity
+                .countries
+                .iter()
+                .map(|country| {
+                    let amount = if country.active {
+                        0.1 + 0.35 * country.strength
+                    } else {
+                        0.08
+                    };
+                    amount * visibility.groups[country.group]
+                })
+                .collect(),
+            arcs: target.routes.arcs.clone(),
+        };
+        if target
+            .picture
+            .as_ref()
+            .is_none_or(|picture| picture.size != size)
+        {
+            target.picture = Some(picture::Picture::new(device, size)?);
+        }
+        if target
+            .picture
+            .as_ref()
+            .is_some_and(|picture| picture.shows(&view, &facts, moving))
+        {
+            if !target.stale() {
+                return Ok(None);
+            }
+            // The picture is drawn again once, when no stroke is stale.
+            target.outlines.restroke(device, &view, budget)?;
+            target.routes.restyle(device, &view, moving, budget)?;
+            if target.stale() {
+                return Ok(None);
+            }
+        }
+        let picture = target.picture.as_mut().unwrap();
+        let raster = picture.raster(&view);
+        if let Some(paths) = &mut self.outlines {
+            target
+                .outlines
+                .prepare(device, paths, &raster, moving, budget)?;
+        }
+        target.routes.prepare(
+            device,
+            &self.activity,
+            prepared,
+            &raster,
+            &mut self.guides,
+            budget,
+        )?;
+        if prepared.glides() {
+            picture.keep_earlier(device, &view, &facts, prepared.now)?;
+        } else {
+            picture.drop_earlier();
+        }
+        Ok(Some(picture::Drawn {
+            view,
+            facts,
+            unfinished: budget.pending,
+            waits: budget.waits,
+        }))
+    }
 }
 
 impl Target {
+    fn new(device: &device::Device) -> Result<Self> {
+        let color = super::Palette::default().ink;
+        Ok(Self {
+            picture: None,
+            outlines: outlines::Outlines::new(device)?,
+            routes: routes::Routes::default(),
+            // SAFETY: The brush stays on this render thread, with its device.
+            ink: unsafe { device.context.CreateSolidColorBrush(&color, None)? },
+            speeds: speeds::Speeds::new(device)?,
+        })
+    }
+
+    /// Whether some drawn strokes were made for another scale or width.
+    fn stale(&self) -> bool {
+        self.outlines.stale() || self.routes.stale()
+    }
+
     fn draw_map(
         &mut self,
         device: &device::Device,
@@ -433,33 +505,38 @@ impl Target {
         dots: &[marks::Sprite],
     ) -> Result<()> {
         let view = &prepared.viewport;
+        let colors = prepared.appearance.colors();
+        let ink = &self.ink;
+        // SAFETY: The brush belongs to this render thread's device.
+        unsafe { ink.SetColor(&colors.ink) };
         let picture = self.picture.as_mut().unwrap();
         if let Some(drawn) = redraw {
             let raster = picture.raster(view);
-            let colors = prepared.appearance.colors();
             let mut tints = HashMap::new();
-            if !device.contrast {
+            if prepared.appearance.contrast.is_none() {
                 for (country, &amount) in activity.countries.iter().zip(&drawn.facts.countries) {
                     let tint = outlines::blend(colors.land, colors.download, amount);
                     tints.insert(country.code.as_ref(), tint);
                 }
             }
             device.draw_into(&picture.land, || {
-                if let (Some(paths), Some(outlines)) = (paths, &self.outlines) {
-                    outlines.draw(device, &paths.world, &raster, colors.land, &tints);
+                if let Some(paths) = paths {
+                    self.outlines
+                        .draw(device, &paths.world, &raster, prepared.appearance, &tints);
                 }
                 Ok(())
             })?;
             device.draw_into(&picture.arcs, || {
-                self.routes.draw_arcs(device, activity, prepared, &raster)
+                self.routes
+                    .draw_arcs(device, activity, prepared, &raster, ink)
             })?;
             picture.finish(drawn);
         }
         picture.draw_land(device, view);
-        self.routes.draw_lights(device, prepared)?;
+        self.routes.draw_lights(device, prepared, ink)?;
         picture.draw_arcs(device, view, prepared.now);
         self.routes.draw_dots(device, dots)?;
-        self.routes.draw_pointed(device, prepared);
+        self.routes.draw_pointed(device, prepared, ink);
         Ok(())
     }
 }

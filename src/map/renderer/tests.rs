@@ -58,10 +58,9 @@ fn settle(
     height: u32,
     dpi: u32,
 ) -> Frame {
+    let size = PixelSize { width, height, dpi };
     for _ in 0..256 {
-        let frame = renderer
-            .paint_target(window, prepared, width, height, dpi)
-            .unwrap();
+        let frame = renderer.paint_target(window, prepared, size).unwrap();
         if !matches!(frame, Frame::Again) {
             return frame;
         }

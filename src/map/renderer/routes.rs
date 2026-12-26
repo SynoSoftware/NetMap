@@ -43,8 +43,6 @@ const LANDING_RADIUS: f32 = 30.0;
 #[derive(Default)]
 pub(super) struct Routes {
     model: Arc<Model>,
-    origin: Option<Point>,
-    meridian: f32,
     paints: HashMap<DestinationKey, Paint>,
     // The arcs that left the map last, newest first. Each keeps its guide and
     // brush for its return; its strokes hold most of the memory.
@@ -60,7 +58,6 @@ pub(super) struct Routes {
     glow: Option<Glow>,
     halos: Vec<(D2D1_COLOR_F, ID2D1RadialGradientBrush)>,
     mask: Option<(f32, ID2D1RadialGradientBrush)>,
-    ink: Option<ID2D1SolidColorBrush>,
     marks: Option<Marks>,
     /// The time of the last frame.
     advanced: Duration,
@@ -156,6 +153,14 @@ impl Routes {
         }
     }
 
+    /// Drops the arcs that start at another origin or lie on another meridian's
+    /// map.
+    pub fn clear_paints(&mut self) {
+        self.paints.clear();
+        self.departed.clear();
+        self.glow = None;
+    }
+
     /// Takes the current places and traffic: which arcs and lights show, and
     /// how clearly.
     pub fn arrange(
@@ -167,13 +172,6 @@ impl Routes {
         guides: &mut Guides,
     ) -> Result<()> {
         let view = &prepared.viewport;
-        if self.origin != prepared.origin || self.meridian != view.meridian {
-            self.paints.clear();
-            self.departed.clear();
-            self.glow = None;
-            self.origin = prepared.origin;
-            self.meridian = view.meridian;
-        }
         let model = &prepared.model;
         if !Arc::ptr_eq(&self.model, model) {
             if prepared.glides() {
@@ -187,7 +185,7 @@ impl Routes {
             light.target = visibility.of(destination);
         }
         self.arcs.clear();
-        let Some(origin) = self.origin else {
+        let Some(origin) = prepared.origin else {
             return Ok(());
         };
 
@@ -296,7 +294,8 @@ impl Routes {
                 Some((_, paint)) => paint,
                 None => {
                     let end = destination.landing.point;
-                    Paint::new(guides.guide(device, key, origin, end, view.scale)?)
+                    let (meridian, scale) = (view.meridian, view.scale);
+                    Paint::new(guides.guide(device, key, origin, end, meridian, scale)?)
                 }
             };
             self.paints.insert(key.clone(), paint);
@@ -316,7 +315,7 @@ impl Routes {
         budget: &mut Budget,
     ) -> Result<()> {
         self.stale.clear();
-        let Some(origin) = self.origin else {
+        let Some(origin) = prepared.origin else {
             self.glow = None;
             return Ok(());
         };
@@ -343,7 +342,8 @@ impl Routes {
                 } else if budget.allows() {
                     let detail = 2.0f32.powf(view.view_scale().log2().ceil());
                     let end = self.model.destinations[route.destination].landing.point;
-                    paint.guide = guides.guide(device, &route.key, origin, end, detail)?;
+                    paint.guide =
+                        guides.guide(device, &route.key, origin, end, view.meridian, detail)?;
                     paint.line = None;
                     paint.halo = None;
                 }
@@ -500,12 +500,12 @@ impl Routes {
         activity: &Activity,
         prepared: &Prepared,
         view: &Viewport,
+        ink: &ID2D1SolidColorBrush,
     ) -> Result<()> {
-        let Some(origin) = self.origin.filter(|_| !self.paints.is_empty()) else {
+        let Some(origin) = prepared.origin.filter(|_| !self.paints.is_empty()) else {
             return Ok(());
         };
         let contrast = prepared.appearance.contrast.is_some();
-        self.set_ink(device, prepared)?;
         let opacity = self.origin_opacity();
         if self.mask.as_ref().is_none_or(|(made, _)| *made != opacity) {
             // The mask uses only the opacity of its color.
@@ -520,7 +520,6 @@ impl Routes {
             let brush = device.radial(Vector2::zero(), radius, &device.stops(&stops)?)?;
             self.mask = Some((opacity, brush));
         }
-        let ink = self.ink.as_ref().unwrap();
         let mask = &self.mask.as_ref().unwrap().1;
         // Halfway around the world from an origin, the next turn's copy begins.
         // Both share the edge, so their glows leave no gap and never overlap.
@@ -604,10 +603,14 @@ impl Routes {
     }
 
     /// Draws the origin and one light at each destination, under the arcs.
-    pub fn draw_lights(&mut self, device: &Device, prepared: &Prepared) -> Result<()> {
-        self.set_ink(device, prepared)?;
+    pub fn draw_lights(
+        &self,
+        device: &Device,
+        prepared: &Prepared,
+        ink: &ID2D1SolidColorBrush,
+    ) -> Result<()> {
         let view = &prepared.viewport;
-        if let Some(origin) = self.origin {
+        if let Some(origin) = prepared.origin {
             for point in view.copies(origin) {
                 // SAFETY: BeginDraw is live, and the brush belongs to this device.
                 unsafe {
@@ -617,12 +620,12 @@ impl Routes {
                             radiusX: 3.0,
                             radiusY: 3.0,
                         },
-                        self.ink.as_ref().unwrap(),
+                        ink,
                     );
                 }
             }
         }
-        let ink = prepared.appearance.colors().ink;
+        let color = prepared.appearance.colors().ink;
         let pointed = prepared.pointed.as_ref();
         let mut lights = Vec::new();
         let landings = self.model.destinations.iter().map(|to| &to.landing);
@@ -639,7 +642,7 @@ impl Routes {
             let copies = view.copies(point).into_iter();
             lights.extend(copies.filter(|&point| near(view, point, 8.0)).map(|point| {
                 let place = Matrix3x2::translation(point.X, point.Y);
-                Sprite::new(ink, opacity, Matrix3x2::scale(size, size) * place)
+                Sprite::new(color, opacity, Matrix3x2::scale(size, size) * place)
             }));
         }
         let marks = self.marks.as_ref().unwrap();
@@ -701,13 +704,12 @@ impl Routes {
 
     /// Draws the pointed place's lines again in ink, over the kept picture, so
     /// pointing never draws that picture anew.
-    pub fn draw_pointed(&self, device: &Device, prepared: &Prepared) {
+    pub fn draw_pointed(&self, device: &Device, prepared: &Prepared, ink: &ID2D1SolidColorBrush) {
         let view = &prepared.viewport;
-        let paint = prepared
-            .pointed
-            .as_ref()
-            .and_then(|key| self.paints.get(key));
-        let (Some(paint), Some(ink)) = (paint, &self.ink) else {
+        let Some(key) = &prepared.pointed else {
+            return;
+        };
+        let Some(paint) = self.paints.get(key) else {
             return;
         };
         let Some((_, stroke)) = &paint.line else {
@@ -771,18 +773,6 @@ impl Routes {
         let arcs = self.paints.len() as f32;
         let target = (0.8 * (5.0 / arcs.max(1.0)).sqrt()).clamp(0.1, 0.8);
         1.0 - (1.0 - target) * smooth((arcs - 8.0) / 12.0)
-    }
-
-    fn set_ink(&mut self, device: &Device, prepared: &Prepared) -> Result<()> {
-        let color = prepared.appearance.colors().ink;
-        // SAFETY: The brush belongs to this render thread and device.
-        unsafe {
-            match &self.ink {
-                Some(ink) => ink.SetColor(&color),
-                None => self.ink = Some(device.context.CreateSolidColorBrush(&color, None)?),
-            }
-        }
-        Ok(())
     }
 }
 

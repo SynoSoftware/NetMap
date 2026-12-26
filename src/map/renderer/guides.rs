@@ -227,21 +227,15 @@ impl Guide {
     }
 }
 
-/// The guides in use, shared by every window.
+/// The guides in use, shared by every window. All have one origin and meridian.
 #[derive(Default)]
 pub(super) struct Guides {
-    origin: Option<Point>,
-    meridian: f32,
     guides: HashMap<DestinationKey, Weak<Guide>>,
 }
 
 impl Guides {
-    pub fn update(&mut self, origin: Option<Point>, meridian: f32) {
-        if self.origin != origin || self.meridian != meridian {
-            self.guides.clear();
-            self.origin = origin;
-            self.meridian = meridian;
-        }
+    /// Forgets the guides that no window uses.
+    pub fn sweep(&mut self) {
         self.guides.retain(|_, guide| guide.strong_count() > 0);
     }
 
@@ -252,6 +246,7 @@ impl Guides {
         key: &DestinationKey,
         origin: Point,
         end: Point,
+        meridian: f32,
         scale: f32,
     ) -> Result<Rc<Guide>> {
         if let Some(guide) = self.guides.get(key).and_then(Weak::upgrade)
@@ -259,7 +254,7 @@ impl Guides {
         {
             return Ok(guide);
         }
-        let guide = Rc::new(Guide::new(device, origin, end, self.meridian, scale)?);
+        let guide = Rc::new(Guide::new(device, origin, end, meridian, scale)?);
         self.guides.insert(key.clone(), Rc::downgrade(&guide));
         Ok(guide)
     }

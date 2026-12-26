@@ -1488,12 +1488,16 @@ fn cold_contribution(directory: &Path, fixture: &Fixture, dpi: u32, arm: &str) {
         "presentation" | "text" => {
             let mut device = device::Device::new().unwrap();
             device.attach(window.0).unwrap();
-            device.select(window.0, 3840, 2160, dpi).unwrap();
+            let size = PixelSize {
+                width: 3840,
+                height: 2160,
+                dpi,
+            };
+            device.select(window.0, size).unwrap();
             let appearance = Appearance {
                 palette: fixture.palette,
                 ..Default::default()
             };
-            device.apply_appearance(appearance);
             if arm == "text" {
                 let prepared = {
                     let map = crate::map::Map::default();

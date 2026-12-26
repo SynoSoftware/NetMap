@@ -2,6 +2,7 @@
 // This Source Code Form is subject to the Mozilla Public License, v. 2.0.
 // If a copy was not distributed with this file, obtain one at https://mozilla.org/MPL/2.0/.
 
+use crate::map::PixelSize;
 use std::collections::HashMap;
 use windows::{
     Win32::{
@@ -23,8 +24,7 @@ use windows::{
                 D2D1_STROKE_STYLE_PROPERTIES1, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
                 D2D1CreateFactory, ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext3, ID2D1Factory1,
                 ID2D1GeometryRealization, ID2D1GradientStopCollection1, ID2D1Image, ID2D1Layer,
-                ID2D1PathGeometry1, ID2D1RadialGradientBrush, ID2D1SolidColorBrush,
-                ID2D1StrokeStyle1,
+                ID2D1PathGeometry1, ID2D1RadialGradientBrush, ID2D1StrokeStyle1,
             },
             Direct3D::{
                 D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -52,11 +52,8 @@ use windows::{
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub struct Device {
-    pub contrast: bool,
     pub context: ID2D1DeviceContext3,
     pub factory: ID2D1Factory1,
-    pub land: ID2D1SolidColorBrush,
-    pub edge: ID2D1SolidColorBrush,
     rounded: ID2D1StrokeStyle1,
     d3d: ID3D11Device,
     swap_factory: IDXGIFactory2,
@@ -64,7 +61,7 @@ pub struct Device {
     immediate: ID3D11DeviceContext,
     targets: HashMap<isize, Target>,
     target: isize,
-    size: (u32, u32, u32),
+    dpi: u32,
     #[cfg(test)]
     pub(super) gpu: Option<super::resource_checks::Gpu>,
     #[cfg(test)]
@@ -76,7 +73,7 @@ struct Target {
     swap_chain: IDXGISwapChain1,
     /// Shows the swap chain in its window for as long as it lives.
     _shown: IDCompositionTarget,
-    size: (u32, u32, u32),
+    size: PixelSize,
 }
 
 impl Device {
@@ -125,9 +122,6 @@ impl Device {
             context.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let swap_factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
             let composition = DCompositionCreateDevice(&dxgi)?;
-            let palette = crate::map::Palette::default();
-            let land = context.CreateSolidColorBrush(&palette.land, None)?;
-            let edge = context.CreateSolidColorBrush(&palette.edge, None)?;
             let rounded = factory.CreateStrokeStyle(
                 &D2D1_STROKE_STYLE_PROPERTIES1 {
                     lineJoin: D2D1_LINE_JOIN_ROUND,
@@ -136,11 +130,8 @@ impl Device {
                 None,
             )?;
             Ok(Self {
-                contrast: false,
                 context,
                 factory,
-                land,
-                edge,
                 rounded,
                 d3d: device,
                 swap_factory,
@@ -148,7 +139,7 @@ impl Device {
                 immediate: immediate.unwrap(),
                 targets: HashMap::new(),
                 target: 0,
-                size: (0, 0, 0),
+                dpi: 0,
                 #[cfg(test)]
                 gpu: None,
                 #[cfg(test)]
@@ -197,7 +188,11 @@ impl Device {
                 swap_chain,
                 _shown: shown,
                 bitmap: None,
-                size: (1, 1, 0),
+                size: PixelSize {
+                    width: 1,
+                    height: 1,
+                    dpi: 0,
+                },
             },
         );
         Ok(())
@@ -223,20 +218,21 @@ impl Device {
         }
     }
 
-    pub fn select(&mut self, window: HWND, width: u32, height: u32, dpi: u32) -> Result<bool> {
+    /// Draws on the window from now on. Returns whether its DPI changed.
+    pub fn select(&mut self, window: HWND, size: PixelSize) -> Result<bool> {
         let key = window.0 as isize;
         let target = self.targets.get_mut(&key).unwrap();
-        let dpi_changed = target.size.2 != dpi;
+        let dpi_changed = target.size.dpi != size.dpi;
         // SAFETY: Release the context and retained bitmap references before
         // ResizeBuffers. All other HWND targets retain their own buffers.
         unsafe {
-            if target.size != (width, height, dpi) {
+            if target.size != size {
                 self.context.SetTarget(None::<&ID2D1Image>);
                 target.bitmap = None;
                 target.swap_chain.ResizeBuffers(
                     2,
-                    width,
-                    height,
+                    size.width,
+                    size.height,
                     DXGI_FORMAT_B8G8R8A8_UNORM,
                     DXGI_SWAP_CHAIN_FLAG(0),
                 )?;
@@ -250,30 +246,20 @@ impl Device {
                             format: DXGI_FORMAT_B8G8R8A8_UNORM,
                             alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                         },
-                        dpiX: dpi as f32,
-                        dpiY: dpi as f32,
+                        dpiX: size.dpi as f32,
+                        dpiY: size.dpi as f32,
                         bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
                         ..Default::default()
                     }),
                 )?);
             }
             self.context.SetTarget(target.bitmap.as_ref().unwrap());
-            self.context.SetDpi(dpi as f32, dpi as f32);
+            self.context.SetDpi(size.dpi as f32, size.dpi as f32);
         }
-        target.size = (width, height, dpi);
+        target.size = size;
         self.target = key;
-        self.size = (width, height, dpi);
+        self.dpi = size.dpi;
         Ok(dpi_changed)
-    }
-
-    pub fn apply_appearance(&mut self, appearance: crate::map::Appearance) {
-        self.contrast = appearance.contrast.is_some();
-        let colors = appearance.colors();
-        // SAFETY: Brush updates stay on their owning render thread.
-        unsafe {
-            self.land.SetColor(&colors.land);
-            self.edge.SetColor(&colors.edge);
-        }
     }
 
     pub fn begin(&self, appearance: crate::map::Appearance) {
@@ -492,15 +478,11 @@ impl Device {
     }
 
     pub fn dpi(&self) -> f32 {
-        self.size.2 as f32
-    }
-
-    pub fn border_width(&self) -> f32 {
-        0.5f32.max(96.0 / self.size.2 as f32)
+        self.dpi as f32
     }
 
     pub fn tolerance(&self, scale: f32) -> f32 {
-        0.25 * 96.0 / self.size.2 as f32 / scale
+        0.25 * 96.0 / self.dpi as f32 / scale
     }
 
     pub fn path<'a>(

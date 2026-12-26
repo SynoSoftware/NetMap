@@ -169,12 +169,22 @@ pub struct View {
     pub zoom: f32,
 }
 
-fn dips(width: u32, height: u32, dpi: u32) -> Vector2 {
-    let scale = 96.0 / f64::from(dpi.max(1));
-    Vector2::new(
-        (f64::from(width) * scale) as f32,
-        (f64::from(height) * scale) as f32,
-    )
+/// A window's size in pixels, and its DPI.
+#[derive(Clone, Copy, PartialEq)]
+struct PixelSize {
+    width: u32,
+    height: u32,
+    dpi: u32,
+}
+
+impl PixelSize {
+    fn dips(self) -> Vector2 {
+        let scale = 96.0 / f64::from(self.dpi.max(1));
+        Vector2::new(
+            (f64::from(self.width) * scale) as f32,
+            (f64::from(self.height) * scale) as f32,
+        )
+    }
 }
 
 pub enum Frame {
@@ -555,14 +565,15 @@ impl Map {
         prepared.appearance.translucent = false;
         prepared.help = None;
         prepared.hint = Arc::default();
-        let size = dips(width, height, dpi);
+        let size = PixelSize { width, height, dpi };
+        let dips = size.dips();
         prepared
             .viewport
-            .resize(f64::from(size.X), f64::from(size.Y));
+            .resize(f64::from(dips.X), f64::from(dips.Y));
         if !self.surfaces.borrow().contains(&(target.0 as isize)) {
             return Ok(Frame::Idle);
         }
-        self.with_renderer(|renderer| renderer.paint_target(target, &prepared, width, height, dpi))
+        self.with_renderer(|renderer| renderer.paint_target(target, &prepared, size))
             .map(|frame| {
                 if self.state.borrow().revision != prepared.revision {
                     Frame::Again
@@ -684,7 +695,8 @@ impl Map {
 
     /// Takes the size of the desktop that shows the map; none while none does.
     pub fn set_desktop(&self, size: Option<(u32, u32, u32)>) {
-        self.state.borrow_mut().desktop = size.map(|(width, height, dpi)| dips(width, height, dpi));
+        self.state.borrow_mut().desktop =
+            size.map(|(width, height, dpi)| PixelSize { width, height, dpi }.dips());
     }
 
     /// Takes the scale of a view that has come to rest. Returns whether it
@@ -802,7 +814,7 @@ impl Map {
 
     pub fn resize(&self, width: u32, height: u32, dpi: u32) -> Update {
         let mut state = self.state.borrow_mut();
-        let size = dips(width, height, dpi);
+        let size = PixelSize { width, height, dpi }.dips();
         if state.viewport.size == size {
             return Update {
                 changed: false,
@@ -836,7 +848,8 @@ impl Map {
         let Some(target) = target else {
             return Ok(Frame::Idle);
         };
-        self.with_renderer(|renderer| renderer.paint_target(target, &prepared, width, height, dpi))
+        let size = PixelSize { width, height, dpi };
+        self.with_renderer(|renderer| renderer.paint_target(target, &prepared, size))
             .map(|frame| {
                 if self.state.borrow().revision != prepared.revision {
                     Frame::Again
