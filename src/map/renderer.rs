@@ -499,6 +499,7 @@ impl Visibility {
         let late = since >= 4 * step;
         let into = Duration::from_nanos((since.as_nanos() % step.as_nanos()) as u64);
         let seen = if late { now - into } else { sampled };
+        let next_step = if late { step - into } else { 4 * step - since };
         let mut next: Option<Duration> = None;
         let groups = prepared
             .model
@@ -518,10 +519,10 @@ impl Visibility {
                 };
                 let wait = if static_marks {
                     deadline - now
-                } else if late {
-                    step - into
                 } else {
-                    4 * step - since
+                    // The steps before a group starts to fade change nothing.
+                    let fades = group.introduced.saturating_add(highlight.bright);
+                    next_step.max(fades.saturating_sub(now))
                 };
                 next = Some(next.map_or(wait, |next| next.min(wait)));
                 highlight.opacity(group.introduced, shown, static_marks)

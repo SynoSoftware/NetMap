@@ -133,6 +133,50 @@ fn closing_the_last_window_releases_the_model() {
 }
 
 #[test]
+fn a_bright_idle_place_asks_for_no_frame_before_it_fades() {
+    let mut observation = crate::app::native_checks::observations().remove(0);
+    observation.introduced = Duration::from_secs(100);
+    observation.rates = None;
+    let location = Location {
+        code: "US".into(),
+        country: "United States".into(),
+        city: None,
+        point: Some(Point {
+            longitude: 10.0,
+            latitude: 0.0,
+        }),
+    };
+    let world = World {
+        sections: Box::new([]),
+        countries: Box::new([]),
+    };
+    let mut model = Model::arrange(
+        &world,
+        [Located {
+            observation: &observation,
+            location: Some(&location),
+        }],
+        true,
+        0.0,
+        1.0,
+    );
+    model.sampled = Duration::from_secs(100);
+    let mut prepared = crate::map::Map::default().prepared(None);
+    prepared.model = Arc::new(model);
+    let mut next = |fade, now| {
+        prepared.highlight = Some(Highlight {
+            bright: Duration::from_secs(10),
+            fade: Duration::from_secs(fade),
+        });
+        prepared.now = Duration::from_secs(now);
+        Visibility::new(&prepared).next
+    };
+    assert_eq!(next(0, 101), Some(Duration::from_secs(9)));
+    // Fading, it changes every two seconds.
+    assert_eq!(next(20, 111), Some(Duration::from_secs(1)));
+}
+
+#[test]
 #[ignore = "Creates an owned hidden D3D/D2D window; checks native sprite/effect/static rendering"]
 fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
     let window = Window::new(640, 360);
@@ -238,8 +282,8 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         settle(renderer, window.0, prepared, 640, 360, 96)
     };
     assert!(
-        matches!(settled(&mut renderer, &prepared), Frame::After(delay) if delay < Duration::from_secs(1)),
-        "A mark that will fade must schedule its next step"
+        matches!(settled(&mut renderer, &prepared), Frame::After(delay) if delay == Duration::from_secs(1)),
+        "A mark that will fade must schedule the end of its bright time"
     );
     prepared.appearance.animations = false;
     assert!(
