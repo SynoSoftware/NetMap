@@ -374,7 +374,9 @@ impl Live {
             }
             // The picture is drawn again once, when no stroke is stale.
             target.outlines.restroke(device, &view, budget)?;
-            target.routes.restyle(device, &view, moving, budget)?;
+            target
+                .routes
+                .restyle(device, activity, &view, moving, budget)?;
             if target.stale() {
                 return Ok(None);
             }
@@ -552,10 +554,6 @@ struct Budget {
     pending: bool,
     /// Whether work waits for the view to rest.
     waits: bool,
-}
-
-fn strength(rate: f64) -> f32 {
-    ((1.0 + rate / 1024.0).ln() / (1.0_f64 + 5.0 * 1024.0).ln()).clamp(0.0, 1.0) as f32
 }
 
 impl Budget {

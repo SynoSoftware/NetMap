@@ -53,8 +53,8 @@ pub(super) struct Routes {
     lights: Vec<Light>,
     /// The lights that left the map and still fade.
     fading: Vec<Fading>,
-    /// The drawn arcs that were made for another width or scale.
-    stale: Vec<DestinationKey>,
+    /// The arcs in `arcs` that were drawn for another width or scale.
+    stale: Vec<usize>,
     glow: Option<Glow>,
     halos: Vec<(D2D1_COLOR_F, ID2D1RadialGradientBrush)>,
     mask: Option<(f32, ID2D1RadialGradientBrush)>,
@@ -84,9 +84,9 @@ pub(super) struct Shown {
     style: Style,
 }
 
+/// What was made to draw an arc.
 struct Paint {
     guide: Rc<Guide>,
-    style: Style,
     line: Option<(f32, Stroke)>,
     halo: Option<(f32, Stroke)>,
     core: Option<Core>,
@@ -158,6 +158,7 @@ impl Routes {
     pub fn clear_paints(&mut self) {
         self.paints.clear();
         self.departed.clear();
+        self.stale.clear();
         self.glow = None;
     }
 
@@ -194,8 +195,7 @@ impl Routes {
             let shown = if opacity > 0.0 {
                 let destination = &model.destinations[route.destination];
                 let style = Style::new(prepared, route.sending, route.strength);
-                self.paint(device, guides, &route.key, origin, destination, view)?
-                    .style = style;
+                self.add_paint(device, guides, &route.key, origin, destination, view)?;
                 Some(Shown { opacity, style })
             } else {
                 None
@@ -279,7 +279,8 @@ impl Routes {
         self.lights.iter().any(changes) || !self.fading.is_empty()
     }
 
-    fn paint(
+    /// Gives an arc its paint: the one it left the map with, or a new one.
+    fn add_paint(
         &mut self,
         device: &Device,
         guides: &mut Guides,
@@ -287,20 +288,21 @@ impl Routes {
         origin: Point,
         destination: &Destination,
         view: &Viewport,
-    ) -> Result<&mut Paint> {
-        if !self.paints.contains_key(key) {
-            let kept = self.departed.iter().position(|(kept, _)| kept == key);
-            let paint = match kept.and_then(|index| self.departed.remove(index)) {
-                Some((_, paint)) => paint,
-                None => {
-                    let end = destination.landing.point;
-                    let (meridian, scale) = (view.meridian, view.scale);
-                    Paint::new(guides.guide(device, key, origin, end, meridian, scale)?)
-                }
-            };
-            self.paints.insert(key.clone(), paint);
+    ) -> Result<()> {
+        if self.paints.contains_key(key) {
+            return Ok(());
         }
-        Ok(self.paints.get_mut(key).unwrap())
+        let kept = self.departed.iter().position(|(kept, _)| kept == key);
+        let paint = match kept.and_then(|index| self.departed.remove(index)) {
+            Some((_, paint)) => paint,
+            None => {
+                let end = destination.landing.point;
+                let (meridian, scale) = (view.meridian, view.scale);
+                Paint::new(guides.guide(device, key, origin, end, meridian, scale)?)
+            }
+        };
+        self.paints.insert(key.clone(), paint);
+        Ok(())
     }
 
     /// Makes what the arcs in `view` need. Runs before the frame's drawing
@@ -329,7 +331,10 @@ impl Routes {
         // moving view carries the glow of the same arcs along.
         let carried = moving && self.glow.as_ref().is_some_and(|glow| glow.fits(&glowing));
         let mut replaced = false;
-        for (route, _) in showing(activity, &self.arcs) {
+        for (index, (route, shown)) in activity.routes.iter().zip(&self.arcs).enumerate() {
+            let Some(Shown { style, .. }) = *shown else {
+                continue;
+            };
             let paint = self.paints.get_mut(&route.key).unwrap();
             if !paint.guide.shows(view) {
                 continue;
@@ -348,20 +353,20 @@ impl Routes {
                     paint.halo = None;
                 }
             }
-            let current = paint.current(scale, carried);
+            let current = paint.current(style, scale, carried);
             if paint.line.is_none() || !current && budget.lasts() {
-                replaced |= paint.restyle(device, scale, carried)?;
+                replaced |= paint.restyle(device, style, scale, carried)?;
             } else if !current {
-                self.stale.push(route.key.clone());
+                self.stale.push(index);
             }
             // The strokes of a carried glow wait for the view to rest.
-            budget.waits |= carried && !fits(&paint.halo, paint.style.halo, scale);
+            budget.waits |= carried && !fits(&paint.halo, style.halo, scale);
             if paint
                 .core
                 .as_ref()
-                .is_none_or(|core| core.color != paint.style.color)
+                .is_none_or(|core| core.color != style.color)
             {
-                paint.core = Some(Core::new(device, &paint.guide, paint.style.color, scale)?);
+                paint.core = Some(Core::new(device, &paint.guide, style.color, scale)?);
             }
         }
         if let Some(glow) = &mut self.glow {
@@ -393,19 +398,21 @@ impl Routes {
     }
 
     /// Replaces the stale strokes within the budget, so the picture is drawn
-    /// again once for all of them.
+    /// again once for all of them. The arcs must be those of the last `prepare`.
     pub fn restyle(
         &mut self,
         device: &Device,
+        activity: &Activity,
         view: &Viewport,
         moving: bool,
         budget: &mut Budget,
     ) -> Result<()> {
-        while let Some(key) = self.stale.last()
+        while let Some(&index) = self.stale.last()
             && budget.allows()
         {
-            if let Some(paint) = self.paints.get_mut(key)
-                && paint.restyle(device, view.axis_scale(), moving)?
+            if let Some(shown) = self.arcs[index]
+                && let Some(paint) = self.paints.get_mut(&activity.routes[index].key)
+                && paint.restyle(device, shown.style, view.axis_scale(), moving)?
                 && let Some(glow) = &mut self.glow
             {
                 glow.stale = true;
@@ -825,12 +832,6 @@ impl Paint {
     fn new(guide: Rc<Guide>) -> Self {
         Self {
             guide,
-            style: Style {
-                strength: 0.0,
-                line: 1.0,
-                halo: None,
-                color: D2D1_COLOR_F::default(),
-            },
             line: None,
             halo: None,
             core: None,
@@ -871,29 +872,35 @@ impl Paint {
         }
     }
 
-    /// Whether everything it draws fits its style and the scale. The halo does
+    /// Whether everything it draws fits the style and the scale. The halo does
     /// not count while the glow is `carried`.
-    fn current(&self, scale: Vector2, carried: bool) -> bool {
-        fits(&self.line, Some(self.style.line), scale)
-            && (carried || fits(&self.halo, self.style.halo, scale))
+    fn current(&self, style: Style, scale: Vector2, carried: bool) -> bool {
+        fits(&self.line, Some(style.line), scale)
+            && (carried || fits(&self.halo, style.halo, scale))
             && self.core.as_ref().is_none_or(|core| core.current(scale))
     }
 
     /// Returns whether it replaced the glow's stroke, which it leaves alone
     /// while the glow is `carried`.
-    fn restyle(&mut self, device: &Device, scale: Vector2, carried: bool) -> Result<bool> {
+    fn restyle(
+        &mut self,
+        device: &Device,
+        style: Style,
+        scale: Vector2,
+        carried: bool,
+    ) -> Result<bool> {
         let make = |width: f32| -> Result<_> {
             Ok((width, device.stroke(&self.guide.path, scale, width)?))
         };
-        if !fits(&self.line, Some(self.style.line), scale) {
-            self.line = Some(make(self.style.line)?);
+        if !fits(&self.line, Some(style.line), scale) {
+            self.line = Some(make(style.line)?);
         }
-        let replaced = !carried && !fits(&self.halo, self.style.halo, scale);
+        let replaced = !carried && !fits(&self.halo, style.halo, scale);
         if replaced {
-            self.halo = self.style.halo.map(make).transpose()?;
+            self.halo = style.halo.map(make).transpose()?;
         }
         if self.core.as_ref().is_some_and(|core| !core.current(scale)) {
-            self.core = Some(Core::new(device, &self.guide, self.style.color, scale)?);
+            self.core = Some(Core::new(device, &self.guide, style.color, scale)?);
         }
         Ok(replaced)
     }

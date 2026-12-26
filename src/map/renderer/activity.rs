@@ -2,7 +2,6 @@
 // This Source Code Form is subject to the Mozilla Public License, v. 2.0.
 // If a copy was not distributed with this file, obtain one at https://mozilla.org/MPL/2.0/.
 
-use super::strength;
 use crate::{
     connections::Rates,
     map::model::{DestinationKey, Model},
@@ -118,6 +117,10 @@ impl Country {
     fn arrangement(&self) -> (&str, bool) {
         (&self.code, self.active)
     }
+}
+
+fn strength(rate: f64) -> f32 {
+    ((1.0 + rate / 1024.0).ln() / (1.0_f64 + 5.0 * 1024.0).ln()).clamp(0.0, 1.0) as f32
 }
 
 /// The strength to show: the old one until the difference is visible.
