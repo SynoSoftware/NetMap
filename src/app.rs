@@ -247,7 +247,7 @@ impl Application {
         self.work.borrow_mut().native_broker_traffic(body)
     }
 
-    fn finish(&self) {
+    pub fn finish(&self) {
         if let Some(publication) = self.connections.take() {
             self.work.borrow().retire_publication(publication);
         }
@@ -569,15 +569,16 @@ impl Application {
         };
         self.map.settle();
         let shown = self.map.shown();
-        let viewport = self.map.viewport();
+        let scale = self.map.fitted_scale();
+        let meridian = self.map.viewport().meridian;
         let cities = self.settings.borrow().committed.detail == settings::Detail::Cities;
         let key = SceneKey {
             snapshot: Arc::as_ptr(&snapshot) as usize,
             world: Arc::as_ptr(&world) as usize,
             version,
             cities,
-            meridian: viewport.meridian,
-            scale: viewport.scale,
+            meridian,
+            scale,
             shown,
         };
         if self.scene.get() == Some(key) {
@@ -592,8 +593,8 @@ impl Application {
                 snapshot,
                 sampled,
                 cities,
-                meridian: viewport.meridian,
-                scale: viewport.scale,
+                meridian,
+                scale,
                 shown,
                 version,
             },

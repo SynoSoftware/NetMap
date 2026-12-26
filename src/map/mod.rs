@@ -65,6 +65,8 @@ impl Default for Map {
 #[derive(Default)]
 struct State {
     viewport: Viewport,
+    /// The size in DIPs of the desktop that shows the map.
+    desktop: Option<Vector2>,
     // When the view last moved, and the scale it last rested at.
     moved: Option<Instant>,
     shown: Vector2,
@@ -87,6 +89,16 @@ struct State {
 const REST: Duration = Duration::from_millis(250);
 
 impl State {
+    /// The view whose scale groups the places. The window and the desktop show
+    /// the same places, and opening the window changes none on the desktop.
+    fn grouping(&self) -> Viewport {
+        let mut view = self.viewport;
+        if let Some(size) = self.desktop {
+            view.resize(f64::from(size.X), f64::from(size.Y));
+        }
+        view
+    }
+
     /// The time left until a moving view rests.
     fn rest(&self) -> Option<Duration> {
         REST.checked_sub(self.moved?.elapsed())
@@ -124,6 +136,14 @@ pub struct Update {
 pub struct View {
     pub center: Point,
     pub zoom: f32,
+}
+
+fn dips(width: u32, height: u32, dpi: u32) -> Vector2 {
+    let scale = 96.0 / f64::from(dpi.max(1));
+    Vector2::new(
+        (f64::from(width) * scale) as f32,
+        (f64::from(height) * scale) as f32,
+    )
 }
 
 pub enum Frame {
@@ -211,16 +231,19 @@ impl Map {
 
     #[cfg(test)]
     pub(crate) fn observe_presentations(&self) -> Result<std::rc::Rc<Presentations>> {
-        let observations = std::rc::Rc::new(Presentations::default());
-        let attached = self.with_renderer(|renderer| {
-            renderer.observe_presentations(std::rc::Rc::clone(&observations))
-        })?;
-        if attached.is_none() {
-            return Err(windows::core::Error::new(
+        let unattached = || {
+            windows::core::Error::new(
                 windows::Win32::Foundation::E_FAIL,
                 "Native check requires an attached map renderer",
-            ));
-        }
+            )
+        };
+        let target = self.target.get().ok_or_else(unattached)?;
+        let observations = std::rc::Rc::new(Presentations::default());
+        self.with_renderer(|renderer| {
+            renderer.attach(target)?;
+            renderer.observe_presentations(std::rc::Rc::clone(&observations))
+        })?
+        .ok_or_else(unattached)?;
         Ok(observations)
     }
 
@@ -264,7 +287,7 @@ impl Map {
         } = &mut *state;
         let capture = navigation.input(viewport, Input::Cancel);
         viewport.show(view.center, view.zoom);
-        state.shown = state.viewport.axis_scale();
+        state.shown = state.grouping().axis_scale();
         state.revision += 1;
         Update {
             changed: true,
@@ -321,10 +344,10 @@ impl Map {
         state.revision += 1;
         true
     }
-    pub fn attach(&self, target: HWND) -> Result<()> {
+    /// Draws on `target` from its next paint on, which can also recover a lost
+    /// device.
+    pub fn attach(&self, target: HWND) {
         self.target.set(Some(target));
-        self.with_renderer(|renderer| renderer.attach(target))
-            .map(|_| ())
     }
 
     #[cfg(test)]
@@ -345,10 +368,8 @@ impl Map {
         });
     }
 
-    pub fn attach_surface(&self, target: HWND) -> Result<()> {
+    pub fn attach_surface(&self, target: HWND) {
         self.surfaces.borrow_mut().insert(target.0 as isize);
-        self.with_renderer(|renderer| renderer.attach(target))
-            .map(|_| ())
     }
 
     pub fn detach_surface(&self, target: HWND) {
@@ -370,10 +391,10 @@ impl Map {
         prepared.speeds.corner = corner;
         prepared.appearance.translucent = false;
         prepared.hint = Arc::default();
-        prepared.viewport.resize(
-            f64::from(width) * 96.0 / f64::from(dpi.max(1)),
-            f64::from(height) * 96.0 / f64::from(dpi.max(1)),
-        );
+        let size = dips(width, height, dpi);
+        prepared
+            .viewport
+            .resize(f64::from(size.X), f64::from(size.Y));
         if !self.surfaces.borrow().contains(&(target.0 as isize)) {
             return Ok(Frame::Idle);
         }
@@ -492,11 +513,21 @@ impl Map {
         self.state.borrow().shown
     }
 
+    /// The scale of the whole world, which groups the parts of a country.
+    pub fn fitted_scale(&self) -> f32 {
+        self.state.borrow().grouping().scale
+    }
+
+    /// Takes the size of the desktop that shows the map; none while none does.
+    pub fn set_desktop(&self, size: Option<(u32, u32, u32)>) {
+        self.state.borrow_mut().desktop = size.map(|(width, height, dpi)| dips(width, height, dpi));
+    }
+
     /// Takes the scale of a view that has come to rest. Returns whether it
     /// changed, so the places must be merged again.
     pub fn settle(&self) -> bool {
         let mut state = self.state.borrow_mut();
-        let shown = state.viewport.axis_scale();
+        let shown = state.grouping().axis_scale();
         if state.shown == shown || state.navigation.panning() || state.rest().is_some() {
             return false;
         }
@@ -616,10 +647,7 @@ impl Map {
 
     pub fn resize(&self, width: u32, height: u32, dpi: u32) -> Update {
         let mut state = self.state.borrow_mut();
-        let size = windows_numerics::Vector2::new(
-            (f64::from(width) * 96.0 / f64::from(dpi)) as f32,
-            (f64::from(height) * 96.0 / f64::from(dpi)) as f32,
-        );
+        let size = dips(width, height, dpi);
         if state.viewport.size == size {
             return Update {
                 changed: false,
@@ -632,11 +660,8 @@ impl Map {
             ..
         } = &mut *state;
         let capture = navigation.input(viewport, Input::Cancel);
-        state.viewport.resize(
-            f64::from(width) * 96.0 / f64::from(dpi),
-            f64::from(height) * 96.0 / f64::from(dpi),
-        );
-        state.shown = state.viewport.axis_scale();
+        state.viewport.resize(f64::from(size.X), f64::from(size.Y));
+        state.shown = state.grouping().axis_scale();
         state.revision += 1;
         Update {
             changed: true,

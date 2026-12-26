@@ -578,7 +578,7 @@ fn replace_map(host: &Host) -> Result<HWND> {
     };
     host.map_window.set(map);
     host.accessibility.attach(map)?;
-    host.app.map.attach(map)?;
+    host.app.map.attach(map);
     host.layout()?;
     Ok(map)
 }

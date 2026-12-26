@@ -122,9 +122,9 @@ impl Host {
 
     /// Gives the window its earlier place back, and closes it if it was closed.
     pub(super) fn end_moving(&self) {
-        if !self.moving() {
+        let Some(front) = self.fullscreen.borrow().map(|saved| saved.front) else {
             return;
-        }
+        };
         self.choosing.set(false);
         self.apply_map_update(self.app.map.input(Input::Cancel));
         // The desktop draws the moved map before the window in front of it goes.
@@ -141,14 +141,16 @@ impl Host {
             self.hosting_error("The window couldn't be restored", &error.to_string());
         }
         if !turned_away {
-            // Without this, Windows picks the window that was used last.
-            // SAFETY: Gives the focus to our own window or to Explorer's desktop.
+            // SAFETY: Reads and activates windows by their handles, which Windows
+            // checks. The desktop takes the focus when nothing else can.
             unsafe {
-                let _ = SetForegroundWindow(if self.window_open() {
-                    self.window.get()
+                if front != self.window.get() && IsWindowVisible(front).as_bool() {
+                    let _ = SetForegroundWindow(front);
+                } else if self.window_open() {
+                    self.bring_to_front();
                 } else {
-                    GetShellWindow()
-                });
+                    let _ = SetForegroundWindow(GetShellWindow());
+                }
             }
         }
         self.app.map.set_corner(SpeedCorner::Bottom);
@@ -167,13 +169,12 @@ impl Host {
         if window.is_invalid() {
             return;
         }
-        let wanted = if self.moving() {
-            !self.choosing.get()
-        } else {
-            let seen = |desktop: &desktop::Attached| desktop.in_sight.get() >= 0.5;
+        let seen = |desktop: &desktop::Attached| desktop.in_sight.get() >= 0.5;
+        let looks = || {
             self.on_desktop()
                 && (self.desktops.borrow().iter().any(seen) || activity::desktop_foreground())
         };
+        let wanted = !self.choosing.get() && (self.moving() || looks());
         let key = wanted.then(|| self.app.preferences().committed.move_key);
         if let Some(refused) = self.hotkey.set(window, key) {
             self.hosting_error(
@@ -183,21 +184,46 @@ impl Host {
         }
     }
 
-    /// Asks for the key in the line that says how to move the map.
+    /// Asks for the key in a line on the map: in its window, or on the desktop
+    /// when the window is closed.
     pub(super) fn change_key(&self) {
         if !self.moving() {
-            self.move_map();
+            if self.window_open() {
+                self.open_map();
+            } else {
+                self.move_map();
+            }
         }
-        if self.moving() {
+        if self.window_open() {
             self.choosing.set(true);
             self.refresh_key();
             self.show_hint(ASK);
         }
     }
 
+    /// Keeps the key as it is, when the window asks for a new one.
+    pub(super) fn stop_choosing(&self) {
+        if self.choosing.replace(false) {
+            self.show_hint("");
+            self.refresh_key();
+        }
+    }
+
+    /// Takes the answer about a new key off the window.
+    pub(super) fn clear_hint(&self) {
+        // SAFETY: Ends only our own window's timer.
+        unsafe {
+            let _ = KillTimer(Some(self.window.get()), HINT_TIMER);
+        }
+        if !self.choosing.get() {
+            self.show_hint("");
+        }
+    }
+
     pub(super) fn choose_key(&self, key: u16) {
         match VIRTUAL_KEY(key) {
-            VK_ESCAPE => return self.close_map(),
+            VK_ESCAPE if self.moving() => return self.close_map(),
+            VK_ESCAPE => return self.stop_choosing(),
             VK_CONTROL | VK_MENU | VK_SHIFT | VK_LWIN | VK_RWIN => return,
             _ => {}
         }
@@ -221,7 +247,11 @@ impl Host {
         Hotkey::unregister(window);
         self.app.change_preferences([Change::MoveKey(shortcut)]);
         self.choosing.set(false);
-        self.show_hint(&format!("{shortcut} now moves the map  ·  {HINT}"));
+        self.show_hint(&format!("{shortcut} now moves the map on the desktop"));
+        // SAFETY: The timer belongs to our live window.
+        unsafe {
+            SetTimer(Some(window), HINT_TIMER, 4000, None);
+        }
         self.refresh_key();
     }
 }

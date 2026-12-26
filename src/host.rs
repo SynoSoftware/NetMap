@@ -48,6 +48,7 @@ mod tray;
 const TRAY_MESSAGE: u32 = WM_APP + 12;
 const SIGHT_TIMER: usize = 3;
 const DESKTOP_TIMER: usize = 4;
+const HINT_TIMER: usize = 5;
 
 pub(crate) fn shell_apartment() -> Result<impl Drop> {
     accessibility::Apartment::new(windows::Win32::System::Com::COINIT_APARTMENTTHREADED)
@@ -68,7 +69,10 @@ struct Host {
     activity: RefCell<Option<activity::Activity>>,
     foreground: RefCell<Option<activity::Foreground>>,
     saver_covered: Cell<bool>,
-    started: Instant,
+    /// Whether other windows leave any part of the open window in sight.
+    in_sight: Cell<bool>,
+    /// When the running attempts to put the map on the desktop began.
+    desktop_since: Cell<Instant>,
     opens: bool,
     failure: RefCell<Option<Error>>,
     hosting_preferences: RefCell<Option<(bool, Vec<String>)>>,
@@ -110,7 +114,8 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
         activity: RefCell::new(None),
         foreground: RefCell::new(None),
         saver_covered: Cell::new(false),
-        started: Instant::now(),
+        in_sight: Cell::new(true),
+        desktop_since: Cell::new(Instant::now()),
         opens,
         failure: RefCell::new(None),
         hosting_preferences: RefCell::new(None),
@@ -349,9 +354,9 @@ impl Host {
             if !restored {
                 let _ = ShowWindow(window, show);
             }
-            if self.opens {
-                let _ = SetForegroundWindow(window);
-            }
+        }
+        if self.opens {
+            self.bring_to_front();
         }
         self.saved_view.set(placement.and_then(|saved| saved.view));
         if show != SW_HIDE || self.on_desktop() {
@@ -419,6 +424,8 @@ impl Host {
     /// Gives the map the size of the place that the person looks at: the window
     /// while it is open, and otherwise the desktop.
     fn layout(&self) -> Result<()> {
+        self.app.map.set_desktop(self.desktop_size());
+        self.watch_sight();
         if self.on_desktop() && !self.window_open() {
             self.layout_desktop();
             return Ok(());
@@ -433,7 +440,7 @@ impl Host {
         if window.is_invalid() || map.is_invalid() {
             return Ok(());
         }
-        self.app.map.attach(map)?;
+        self.app.map.attach(map);
         // SAFETY: The map child and both rectangles belong to this UI thread.
         unsafe {
             if IsIconic(window).as_bool() {
@@ -577,6 +584,9 @@ impl Host {
                 }
             }
             Ok(_) => {}
+            Err(error) if on_desktop => {
+                self.desktop_lost(&error.to_string());
+            }
             Err(error) => self.fail(error),
         }
         if !on_desktop {
@@ -616,15 +626,32 @@ impl Host {
     fn can_draw(&self) -> bool {
         let window = self.window.get();
         self.screen_available()
+            && self.in_sight.get()
             && !window.is_invalid()
             // SAFETY: These non-messaging queries borrow our live UI-thread HWND.
             && unsafe { IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool() }
     }
 
-    /// Follows what the person can see of the map on each display: it stops
-    /// while nothing of it shows, and its key works while most of one does.
+    /// Looks every second at what the person can see, while a map shows.
+    fn watch_sight(&self) {
+        let window = self.window.get();
+        // SAFETY: The timer belongs to our own window.
+        unsafe {
+            if self.on_desktop() || self.window_open() {
+                SetTimer(Some(window), SIGHT_TIMER, 1000, None);
+            } else {
+                let _ = KillTimer(Some(window), SIGHT_TIMER);
+            }
+        }
+    }
+
+    /// Follows what the person can see of the map in the window and on each
+    /// display: it stops while nothing of it shows, and its key works while most
+    /// of one display does.
     fn refresh_sight(&self) {
-        let mut changed = false;
+        let window = self.window.get();
+        let in_sight = !self.window_open() || covering::window_in_sight(window);
+        let mut changed = self.in_sight.replace(in_sight) != in_sight;
         for desktop in &*self.desktops.borrow() {
             let in_sight = covering::in_sight(desktop.monitor.rect);
             changed |= (desktop.in_sight.replace(in_sight) > 0.0) != (in_sight > 0.0);
@@ -797,14 +824,21 @@ unsafe extern "system" fn main_proc(
                     host.refresh_activity();
                 }
                 // The person went on with something else, so the map goes back.
-                if host.moving() && activity::foreign_foreground() {
-                    host.close_map();
+                if activity::foreign_foreground() {
+                    if host.moving() {
+                        host.close_map();
+                    }
+                    host.stop_choosing();
                 }
                 host.refresh_sight();
                 return LRESULT(0);
             }
             WM_TIMER if wparam.0 == SIGHT_TIMER => {
                 host.refresh_sight();
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == HINT_TIMER => {
+                host.clear_hint();
                 return LRESULT(0);
             }
             WM_TIMER if wparam.0 == DESKTOP_TIMER => {
@@ -865,6 +899,15 @@ unsafe extern "system" fn main_proc(
                     let _ = DestroyWindow(window);
                 }
                 return LRESULT(0);
+            }
+            WM_ENDSESSION if wparam.0 != 0 => {
+                // Windows can end this process as soon as this returns.
+                host.leave_desktop();
+                host.save_window_placement();
+                // The drawing holds facts that the workers wait to free.
+                host.app.map.detach();
+                host.app.finish();
+                std::process::exit(0);
             }
             WM_DESTROY => {
                 host.foreground.take();

@@ -1,4 +1,4 @@
-use std::{cell::Cell, marker::PhantomData, mem::size_of, rc::Rc};
+use std::{cell::Cell, marker::PhantomData, mem::size_of, rc::Rc, time::Instant};
 use windows::{
     Win32::{
         Foundation::{
@@ -300,6 +300,8 @@ pub(crate) struct Attached {
     pub(crate) monitor: Monitor,
     /// The share of it that other windows leave in sight.
     pub(crate) in_sight: Cell<f32>,
+    /// When it went there.
+    pub(crate) since: Instant,
     ui_thread: PhantomData<Rc<()>>,
 }
 
@@ -310,6 +312,7 @@ pub(crate) fn attach(map: HWND, attachment: &Attachment, monitor: &Monitor) -> R
         attachment: attachment.clone(),
         monitor: monitor.clone(),
         in_sight: Cell::new(1.0),
+        since: Instant::now(),
         ui_thread: PhantomData,
     };
     if !attachment.valid() {

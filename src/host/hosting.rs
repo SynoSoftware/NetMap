@@ -17,8 +17,10 @@ static THEMES: [(u16, &str, Theme); 3] = [
     (ids::IDM_THEME_LIGHT, "Light", Theme::Light),
     (ids::IDM_THEME_DARK, "Dark", Theme::Dark),
 ];
-/// How long a new NetMap waits for Explorer to accept its icon and its map.
+/// How long NetMap waits for Explorer to accept its icon and its map.
 const EXPLORER_WAIT: Duration = Duration::from_secs(15);
+/// How long a map stays on the desktop before an error there is a new one.
+const STEADY: Duration = Duration::from_secs(5);
 
 impl Host {
     pub(super) fn background_enabled(&self) -> bool {
@@ -44,6 +46,7 @@ impl Host {
             }
             return;
         }
+        self.stop_choosing();
         self.apply_map_update(self.app.map.input(Input::Cancel));
         self.save_window_placement();
         // SAFETY: Hides only our own window. Its icon opens it again.
@@ -77,6 +80,7 @@ impl Host {
         self.hosting_preferences.replace(Some(choice.clone()));
         self.end_moving();
         if choice.0 {
+            self.desktop_since.set(Instant::now());
             self.use_desktop();
         } else {
             self.leave_desktop();
@@ -159,10 +163,6 @@ impl Host {
         let result = result.and_then(|(attachment, monitors)| {
             let refused = self.attach_desktops(&attachment, &monitors);
             if self.on_desktop() {
-                // SAFETY: The timer belongs to our live window.
-                unsafe {
-                    SetTimer(Some(self.window.get()), SIGHT_TIMER, 1000, None);
-                }
                 self.layout().map_err(|error| error.to_string())?;
                 self.show_saved_view();
                 self.refresh_activity();
@@ -226,10 +226,7 @@ impl Host {
                 Some(instance),
                 Some((self as *const Host).cast()),
             )?;
-            if let Err(error) = self.app.map.attach_surface(window) {
-                let _ = DestroyWindow(window);
-                return Err(error);
-            }
+            self.app.map.attach_surface(window);
             Ok(window)
         }
     }
@@ -239,10 +236,10 @@ impl Host {
         unsafe { IsWindowVisible(self.window.get()).as_bool() }
     }
 
-    /// Explorer can be busy while Windows signs a person in, which is when it
-    /// starts NetMap. So the person hears of it only after some tries.
+    /// Explorer can be busy while Windows signs a person in or while it starts
+    /// again. So the person hears of it only after some tries.
     fn desktop_failed(&self, error: &str) {
-        if self.started.elapsed() < EXPLORER_WAIT {
+        if self.desktop_since.get().elapsed() < EXPLORER_WAIT {
             // SAFETY: The timer belongs to our live window.
             unsafe {
                 SetTimer(Some(self.window.get()), DESKTOP_TIMER, 1000, None);
@@ -259,6 +256,19 @@ impl Host {
         );
     }
 
+    /// Takes the map off the desktop when it can't be drawn there, and tries
+    /// again. An error that comes back soon belongs to the same tries, so these
+    /// end.
+    pub(super) fn desktop_lost(&self, error: &str) {
+        let steady = |desktop: &desktop::Attached| desktop.since.elapsed() > STEADY;
+        let new = self.desktops.borrow().iter().any(steady);
+        self.leave_desktop();
+        if new {
+            self.desktop_since.set(Instant::now());
+        }
+        self.desktop_failed(error);
+    }
+
     pub(super) fn retry_desktop(&self) {
         // SAFETY: Ends only our own window's timer.
         unsafe {
@@ -269,31 +279,60 @@ impl Host {
         }
     }
 
-    /// Gives the map the size of its first desktop, and lets go of what only the
-    /// closed window needs for drawing.
-    pub(super) fn layout_desktop(&self) {
-        let first = |desktop: &desktop::Attached| (desktop.window(), desktop.monitor.rect);
-        let Some((window, screen)) = self.desktops.borrow().first().map(first) else {
-            return;
-        };
-        self.app.map.detach();
+    /// The width, height and DPI of the first desktop that shows the map.
+    pub(super) fn desktop_size(&self) -> Option<(u32, u32, u32)> {
+        let desktops = self.desktops.borrow();
+        let first = desktops.first()?;
+        let screen = first.monitor.rect;
         // SAFETY: Reads our own live window. Its attachment already placed it.
-        let dpi = unsafe { GetDpiForWindow(window) }.max(96);
-        self.apply_map_update(self.app.map.resize(
+        let dpi = unsafe { GetDpiForWindow(first.window()) }.max(96);
+        Some((
             (screen.right - screen.left).max(0) as u32,
             (screen.bottom - screen.top).max(0) as u32,
             dpi,
-        ));
+        ))
+    }
+
+    /// Gives the map the size of its first desktop, and lets go of what only the
+    /// closed window needs for drawing.
+    pub(super) fn layout_desktop(&self) {
+        if let Some((width, height, dpi)) = self.desktop_size() {
+            self.app.map.detach();
+            self.apply_map_update(self.app.map.resize(width, height, dpi));
+        }
     }
 
     pub(super) fn leave_desktop(&self) {
         self.background_requested.set(false);
         self.desktops.take();
-        // SAFETY: Ends only our own window's timer.
-        unsafe {
-            let _ = KillTimer(Some(self.window.get()), SIGHT_TIMER);
-        }
+        self.app.map.set_desktop(None);
+        self.watch_sight();
         self.refresh_activity();
+    }
+
+    /// Puts the window in front of the others and gives it the focus. Windows can
+    /// refuse that to a program that the person did not use last. A window that is
+    /// topmost for a moment then still comes in front, without the focus.
+    pub(super) fn bring_to_front(&self) {
+        let window = self.window.get();
+        // SAFETY: Activates and reorders only our own live window.
+        unsafe {
+            let _ = SetForegroundWindow(window);
+            if GetForegroundWindow() == window {
+                return;
+            }
+            for place in [HWND_TOPMOST, HWND_NOTOPMOST] {
+                let _ = SetWindowPos(
+                    window,
+                    Some(place),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+        }
     }
 
     pub(super) fn open_map(&self) {
@@ -307,13 +346,14 @@ impl Host {
             } else if IsIconic(window).as_bool() {
                 let _ = ShowWindow(window, SW_RESTORE);
             }
-            let _ = SetForegroundWindow(window);
         }
+        self.bring_to_front();
         if let Err(error) = self.layout() {
             self.fail(error);
             return;
         }
         self.show_saved_view();
+        self.refresh_sight();
         self.refresh_activity();
     }
 
@@ -321,14 +361,12 @@ impl Host {
         if let Some(tray) = self.tray.get() {
             let _ = tray.readd();
         }
-        // Recovery notifications can arrive again after detachment but before
-        // the same outstanding discovery completes. Preserve that intent;
-        // Application already coalesces discovery while its worker is pending.
-        let requested = self.on_desktop() || self.background_requested.get();
         self.leave_desktop();
-        if self.background_enabled() && requested {
-            self.background_requested.set(true);
-            self.app.discover_desktop();
+        if self.background_enabled() {
+            // Also after NetMap gave up: a new Explorer can accept the map.
+            // Application coalesces discovery while its worker is pending.
+            self.desktop_since.set(Instant::now());
+            self.use_desktop();
         }
     }
 

@@ -355,7 +355,8 @@ a host transition instead. Screensaver dismissal retires that presentation and
 its subscriptions; it does not stop a collector still owned by another live
 presentation. Actual process shutdown gives off-UI cleanup the
 [specified deadline](../plans/rust-map.md#responsiveness-and-exit); it never
-joins from close/destroy handlers. The deadline check must remain runnable when
+joins from close/destroy handlers. `WM_ENDSESSION` is the exception: Windows can
+end the process as soon as that handler returns, so it finishes there. The deadline check must remain runnable when
 a cleanup call stalls. After cooperative cleanup, exit
 normally; if own workers remain uncooperative at the deadline, initiate
 `TerminateProcess` for the current process rather than returning from `main`
@@ -535,7 +536,8 @@ Each chosen display has its own native desktop window, which hosting creates and
 destroys with its attachment, so the normal window keeps its map. All are
 presentation targets of the same Map: Application, Model, Viewport and Renderer
 remain the same owners, and the open window, or otherwise the first desktop, sets
-the viewport's size. Windows paints a window only when none in front of it waits,
+the viewport's size. The first desktop sets the scale that groups the places, and
+the window only while there is no desktop. Windows paints a window only when none in front of it waits,
 so the open window's paint also draws the desktops; otherwise they stand still
 during a drag. Preserve
 device caches where valid. Test cross-process DPI behavior rather than assuming

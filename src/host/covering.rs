@@ -1,5 +1,6 @@
-//! How much of the map on the desktop other windows leave in sight. Windows does
-//! not report this for a window under Explorer's icons.
+//! How much of the map other windows leave in sight. Windows does not report
+//! this for a window under Explorer's icons, and does not stop the drawing of one
+//! that others cover.
 
 use std::mem::size_of;
 use windows::{
@@ -8,9 +9,9 @@ use windows::{
         Graphics::{
             Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
             Gdi::{
-                CombineRgn, CreateRectRgnIndirect, DeleteObject, GetMonitorInfoW, GetRegionData,
-                HRGN, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, NULLREGION, RGN_DIFF,
-                RGNDATA,
+                CombineRgn, CreateRectRgnIndirect, DeleteObject, EnumDisplayMonitors,
+                GetMonitorInfoW, GetRegionData, HDC, HMONITOR, HRGN, MONITOR_DEFAULTTONEAREST,
+                MONITORINFO, MonitorFromRect, NULLREGION, RGN_AND, RGN_DIFF, RGN_OR, RGNDATA,
             },
         },
         UI::WindowsAndMessaging::*,
@@ -36,16 +37,57 @@ pub(super) fn in_sight(screen: RECT) -> f32 {
         {
             return 1.0;
         }
-        let mut open = Region(CreateRectRgnIndirect(&info.rcWork));
+        let open = Region(CreateRectRgnIndirect(&info.rcWork));
         if open.0.is_invalid() {
             return 1.0;
         }
         let all = open.area();
-        // The callback ends the enumeration when nothing stays open, which
-        // EnumWindows reports as a failure.
-        let _ = EnumWindows(Some(subtract), LPARAM((&mut open as *mut Region) as isize));
-        open.area() / all.max(1.0)
+        uncovered(open, HWND::default()).area() / all.max(1.0)
     }
+}
+
+/// Whether the windows in front of `window` leave any part of it in sight. One
+/// that lies outside every screen, or is minimized, counts as in sight.
+pub(super) fn window_in_sight(window: HWND) -> bool {
+    // SAFETY: These calls only read our own window into local values. The
+    // regions stay owned here, and the callback borrows one while it runs.
+    unsafe {
+        if IsIconic(window).as_bool() {
+            return true;
+        }
+        if cloaked(window) {
+            return false;
+        }
+        let Some(bounds) = frame(window) else {
+            return true;
+        };
+        let own = Region(CreateRectRgnIndirect(&bounds));
+        let mut open = Region(CreateRectRgnIndirect(&RECT::default()));
+        let _ = EnumDisplayMonitors(
+            None,
+            Some(&bounds),
+            Some(add_work_area),
+            LPARAM((&mut open as *mut Region) as isize),
+        );
+        CombineRgn(Some(open.0), Some(open.0), Some(own.0), RGN_AND);
+        open.area() == 0.0 || uncovered(open, window).area() > 0.0
+    }
+}
+
+/// What stays of `region` without the windows in front of `last`.
+fn uncovered(region: Region, last: HWND) -> Region {
+    let mut open = Open { region, last };
+    // SAFETY: The callback borrows the local record only while this runs. It ends
+    // early on purpose, which EnumWindows reports as a failure.
+    unsafe {
+        let _ = EnumWindows(Some(subtract), LPARAM((&mut open as *mut Open) as isize));
+    }
+    open.region
+}
+
+struct Open {
+    region: Region,
+    last: HWND,
 }
 
 struct Region(HRGN);
@@ -80,51 +122,94 @@ impl Drop for Region {
     }
 }
 
+/// Adds a screen without its taskbar, which `subtract` does not count.
+unsafe extern "system" fn add_work_area(
+    monitor: HMONITOR,
+    _: HDC,
+    _: *mut RECT,
+    open: LPARAM,
+) -> BOOL {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `window_in_sight` owns the region through this synchronous
+    // enumeration, and Windows fills the local record.
+    unsafe {
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let open = &*(open.0 as *const Region);
+            let work = Region(CreateRectRgnIndirect(&info.rcWork));
+            CombineRgn(Some(open.0), Some(open.0), Some(work.0), RGN_OR);
+        }
+    }
+    true.into()
+}
+
 unsafe extern "system" fn subtract(window: HWND, open: LPARAM) -> BOOL {
-    // SAFETY: `in_sight` owns the region through this synchronous enumeration,
+    // SAFETY: `uncovered` owns the record through this synchronous enumeration,
     // and every other call only reads the window.
     unsafe {
+        let open = &*(open.0 as *const Open);
+        if window == open.last {
+            return false.into();
+        }
         if !IsWindowVisible(window).as_bool() || IsIconic(window).as_bool() || !opaque(window) {
             return true.into();
         }
-        let mut bounds = RECT::default();
-        if DwmGetWindowAttribute(
+        let Some(bounds) = frame(window) else {
+            return true.into();
+        };
+        let open = open.region.0;
+        let hidden = Region(CreateRectRgnIndirect(&bounds));
+        (CombineRgn(Some(open), Some(open), Some(hidden.0), RGN_DIFF) != NULLREGION).into()
+    }
+}
+
+/// What a window shows of itself on the screen, without its shadow.
+fn frame(window: HWND) -> Option<RECT> {
+    let mut bounds = RECT::default();
+    // SAFETY: Windows fills the local rectangle.
+    unsafe {
+        DwmGetWindowAttribute(
             window,
             DWMWA_EXTENDED_FRAME_BOUNDS,
             (&mut bounds as *mut RECT).cast(),
             size_of::<RECT>() as u32,
         )
-        .is_err()
-        {
-            return true.into();
-        }
-        let open = &*(open.0 as *const Region);
-        let hidden = Region(CreateRectRgnIndirect(&bounds));
-        (CombineRgn(Some(open.0), Some(open.0), Some(hidden.0), RGN_DIFF) != NULLREGION).into()
     }
+    .is_ok()
+    .then_some(bounds)
 }
 
-/// Whether a visible window hides what lies behind it. Full-screen overlays
-/// have one of these styles, and the desktop itself is a window too.
-fn opaque(window: HWND) -> bool {
-    let clear = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+/// Whether Windows hides a window that counts as visible, such as one on another
+/// virtual desktop.
+fn cloaked(window: HWND) -> bool {
     let mut cloaked = 0u32;
-    let mut class = [0u16; 16];
-    // SAFETY: These calls only read the window into local values.
-    let length = unsafe {
-        if GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & clear.0 != 0 {
-            return false;
-        }
-        // A window on another virtual desktop is visible but cloaked.
+    // SAFETY: Windows fills the local value.
+    unsafe {
         let _ = DwmGetWindowAttribute(
             window,
             DWMWA_CLOAKED,
             (&mut cloaked as *mut u32).cast(),
             size_of::<u32>() as u32,
         );
+    }
+    cloaked != 0
+}
+
+/// Whether a visible window hides what lies behind it. Full-screen overlays
+/// have one of these styles, and the desktop itself is a window too.
+fn opaque(window: HWND) -> bool {
+    let clear = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+    let mut class = [0u16; 16];
+    // SAFETY: These calls only read the window into local values.
+    let length = unsafe {
+        if GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & clear.0 != 0 {
+            return false;
+        }
         GetClassNameW(window, &mut class).max(0) as usize
     };
-    cloaked == 0
+    !cloaked(window)
         && !["Progman", "WorkerW"]
             .iter()
             .any(|desktop| class[..length].iter().copied().eq(desktop.encode_utf16()))

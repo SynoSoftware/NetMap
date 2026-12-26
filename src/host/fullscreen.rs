@@ -3,6 +3,8 @@ use super::*;
 #[derive(Clone, Copy)]
 pub(super) struct Windowed {
     pub(super) placement: WINDOWPLACEMENT,
+    /// The window that the person used before this one covered the screen.
+    pub(super) front: HWND,
     style: i32,
     extended: i32,
 }
@@ -23,6 +25,7 @@ impl Host {
         // saved state is installed before any call can dispatch resize messages.
         unsafe {
             GetWindowPlacement(window, &mut placement)?;
+            let front = GetForegroundWindow();
             if !self.window_open() {
                 placement.showCmd = SW_HIDE.0 as u32;
             } else if IsIconic(window).as_bool() {
@@ -37,6 +40,7 @@ impl Host {
             let extended = GetWindowLongW(window, GWL_EXSTYLE);
             self.fullscreen.replace(Some(Windowed {
                 placement,
+                front,
                 style,
                 extended,
             }));

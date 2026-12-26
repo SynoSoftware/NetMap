@@ -1349,6 +1349,9 @@ pending I/O completes or is cancelled; it is measured separately. Closing a
 desktop-enabled window or dismissing a screensaver follows the stage 2 lifetime
 rules rather than stopping a collector still in use.
 
+When Windows shuts down or Setup closes NetMap, NetMap saves the window's place
+and ends within the same deadline.
+
 Cancellation, replacement failure or fallback preserves the last committed
 settings and a usable dataset. A pending settings choice may not have been
 saved. Dataset updates retain the previous usable data until the new reader
@@ -1381,21 +1384,28 @@ activation is a Windows launch/lifetime path using the same compiled map modules
 - The window and the desktop change with every sample, about every two seconds.
 - Move map repositions the map on the desktop. It brings the map in front of
   the icons on the display with the pointer, or else on the main one of those
-  that show it, at the same size, with a line that says what the mouse and the
-  keys do. Drag pans, the wheel zooms. Esc, the same key again, or
-  turning to another program ends this. A window that was open is then open again.
+  that show it, at the same size, with [help](#zoom-and-pan-help) for the mouse
+  and Esc. Drag pans, the wheel zooms. Esc, the same key again, or
+  turning to another program ends this. A window that was open is then open
+  again, and the window that the person used before is in front again.
+- Starting NetMap by hand and Open map bring the window in front of all others,
+  also when Windows does not let NetMap take the focus.
 - A shortcut starts Move map, Win+Ctrl+Alt+M by default. NetMap holds it only
   while at least half of the map is in sight or the desktop has the focus, so
   other programs can use the same keys the rest of the time.
   Change shortcut in the menu takes the next keys pressed: Win, Ctrl or Alt with
-  a letter, a digit or F1 to F24, unless another program holds them.
+  a letter, a digit or F1 to F24, unless another program holds them. An open
+  window asks for them itself and keeps its place. Without one, the map on the
+  desktop asks.
 - The map, its window and its menus follow the theme of Windows, or stay light or
   dark when the person selects that under Theme in the menu.
 - Preserve zoom, geographic centre, map detail and the pointed destination
   through a mode change. Resize only constrains the view as the
   existing viewport already does. Clear transient hover and end an active drag
   cleanly before moving hosts. Preserve the normal window's bounds separately.
-- Opening or closing the window changes nothing on the desktop. Exit in the tray
+- Opening or closing the window changes nothing on the desktop. Places merge for
+  the size of the first desktop that shows the map, so the window shows the same
+  places. Exit
   always shuts down the application. Save window placement, chosen monitor,
   map detail, and the map's zoom and centre, which the next start restores.
 - The background map shows on every monitor that the person ticks under Display

@@ -179,7 +179,7 @@ impl Saver {
                 Some((self as *const Self).cast()),
             )?
         };
-        self.app.map.attach_surface(window)?;
+        self.app.map.attach_surface(window);
         Ok(window)
     }
 
