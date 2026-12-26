@@ -7,12 +7,10 @@
 Question: how should NetMap expose temporary filters, process grouping and
 traffic volume without filling the map with text or repeating process totals?
 
-The interactive primary source is on branch
-`prototype/connection-filters-20261024`, at
-`src/host/connection-filters.prototype.html`. The working preview is the ignored
-`artifacts/prototypes/connection-filters.html`; double-click it, or serve that
-folder with `python -m http.server 8766 --bind 127.0.0.1`. It contains illustrative
-facts and memory-only interactions. The user selected **B for F4 Table mode**.
+The interactive prototype was an HTML page with illustrative facts and memory-only
+interactions. Its branch was deleted on 2026-12-26, after commit `fd249cf` had
+built the chosen design and `e15812e` had removed it again. The user selected **B
+for F4 Table mode**.
 F2 remains Map and F3 remains Map + Table. Implement its native process tree and
 connection table with Gozler-style hide/reveal/menu behavior, rather than adding
 a sidebar to every map mode.

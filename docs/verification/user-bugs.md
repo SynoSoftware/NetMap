@@ -146,8 +146,7 @@ Final package: `artifacts/packages/20261024-193155-572-ad02e62d/`.
 | Compiled setup | `DD8D68BD1D29F9A478C73C676096489B79F6E7ABACC8CE02DC615EB57C43CB3A` |
 
 The original wrapping filter prototype was rejected. Its replacement was
-inspected at normal/narrow widths and captured on branch
-`prototype/connection-filters-20261024` (`5b08759`). The user then selected B for
+inspected at normal/narrow widths. The user then selected B for
 Table mode; native tree/pane implementation is the next authorized batch, not an
 already accepted result. No UAC, screen saver installation or physical desktop
 acceptance was run in this follow-up.
