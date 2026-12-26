@@ -1,15 +1,19 @@
 # Writing What's new
 
 [docs/WHATS-NEW.md](../WHATS-NEW.md) tells a person why to install a release.
-It has one entry for each version, the newest first, under a heading such as
-`## NetMap 0.1.0`. Write it from the person's side, in the Fluent 2 tone: plain,
-short and task-first.
+It holds only the version that comes next, under a heading such as
+`## NetMap 0.1.1`. Each release overwrites the text of the one before, which
+stays in Git and on its GitHub release. Write it from the person's side, in the
+Fluent 2 tone: plain, short and task-first.
 
-1. **Read first.** Read every earlier entry for its form, and every commit since
-   the last release's tag. The first release has no tag before it, so its entry
-   says what the program does.
+1. **Read first.** Read the text that you replace for its form, and every commit
+   since the last release's tag. The first release has no tag before
+   it, so its entry says what the program does.
 2. **Open with the reason to install,** in one sentence that names the two or
-   three biggest gains.
+   three biggest gains. Setup shows the entry only on an update, so the
+   reader already has the program: say what they notice after this update. What
+   only new people gain, such as another Windows version, comes just before the
+   fixes.
 3. **Start each point with what the person gains,** in bold. Then say what to
    select or press. Leave out how it works inside.
 4. **Put the most important first,** both the sections and the points in them.

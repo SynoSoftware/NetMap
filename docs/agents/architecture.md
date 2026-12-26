@@ -169,7 +169,7 @@ NetMap/
     |   `-- whats-new.md          # How to write the release notes
     |-- BUILDING.md               # Build, check and package instructions
     |-- images/                   # Pictures in README.md
-    |-- WHATS-NEW.md              # Release notes, one entry for each version
+    |-- WHATS-NEW.md              # Release notes of the next version only
     `-- plans/
         |-- rust-map.md           # Map and product specification
         |-- settings.md           # The removed Settings window
