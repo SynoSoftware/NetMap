@@ -7,7 +7,7 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, UpdateWindow},
+        Graphics::Gdi::{InvalidateRect, UpdateWindow},
         System::LibraryLoader::GetModuleHandleW,
         UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
     },
@@ -42,6 +42,7 @@ mod native_lifetime;
 #[cfg(test)]
 mod native_shutdown;
 mod navigation;
+mod painting;
 pub(crate) mod screensaver;
 mod tray;
 
@@ -514,13 +515,9 @@ impl Host {
                 self.paint(window);
                 Some(LRESULT(0))
             }
-            WM_TIMER if wparam.0 == 1 => {
-                // SAFETY: This is the window's one-shot frame wake. A paint that
-                // nobody could see draws nothing.
-                unsafe {
-                    let _ = KillTimer(Some(window), 1);
-                    let _ = InvalidateRect(Some(window), None, false);
-                }
+            WM_TIMER if wparam.0 == painting::FRAME_TIMER => {
+                // A paint that nobody could see draws nothing.
+                painting::wake(window, true);
                 Some(LRESULT(0))
             }
             _ => None,
@@ -528,65 +525,27 @@ impl Host {
     }
 
     fn paint(&self, window: HWND) {
-        let mut paint = PAINTSTRUCT::default();
-        // SAFETY: Begin/EndPaint are paired even when drawing fails or reenters.
-        unsafe {
-            let _ = BeginPaint(window, &mut paint);
-        }
         let on_desktop = window != self.map_window.get();
-        let drawing = (|| {
+        let painted = painting::paint(window, |width, height, dpi| {
             let visible = if on_desktop {
                 self.can_draw_desktop(window)
             } else {
                 self.can_draw()
             };
-            if !visible {
-                return Ok(crate::map::Frame::Idle);
-            }
-            let mut client = RECT::default();
-            // SAFETY: The callback supplied this live map HWND.
-            unsafe {
-                GetClientRect(window, &mut client)?;
-            }
-            // SAFETY: The callback supplied this live map HWND.
-            let dpi = unsafe { GetDpiForWindow(window) };
-            let (width, height) = (client.right.max(0) as u32, client.bottom.max(0) as u32);
-            if on_desktop {
+            let drawing = if !visible {
+                Ok(crate::map::Frame::Idle)
+            } else if on_desktop {
                 self.app.paint_desktop(window, width, height, dpi)
             } else {
                 self.app.paint_map(width, height, dpi)
-            }
-        })();
-        #[cfg(test)]
-        native_dynamics::painted(&drawing);
-        // SAFETY: paint is the same live stack record passed to BeginPaint.
-        unsafe {
-            let _ = EndPaint(window, &paint);
-            let _ = KillTimer(Some(window), 1);
-        }
-        match drawing {
-            Ok(crate::map::Frame::Again) if !self.window.get().is_invalid() => {
-                // SAFETY: A new revision arrived during drawing; request its frame.
-                unsafe {
-                    let _ = InvalidateRect(Some(window), None, false);
-                }
-            }
-            Ok(crate::map::Frame::After(delay)) if !self.window.get().is_invalid() => {
-                // SAFETY: One timer belongs to this map HWND; it is retired on
-                // firing or destruction and never keeps a static bright hold busy.
-                unsafe {
-                    SetTimer(
-                        Some(window),
-                        1,
-                        delay.as_millis().max(1).min(u128::from(u32::MAX)) as u32,
-                        None,
-                    );
-                }
-            }
-            Ok(_) => {}
-            Err(error) if on_desktop => {
-                self.desktop_lost(&error.to_string());
-            }
+            };
+            #[cfg(test)]
+            native_dynamics::painted(&drawing);
+            drawing
+        });
+        match painted {
+            Ok(()) => {}
+            Err(error) if on_desktop => self.desktop_lost(&error.to_string()),
             Err(error) => self.fail(error),
         }
         if !on_desktop {
@@ -668,14 +627,9 @@ impl Host {
         let desktops = self.desktop_windows().into_iter();
         let desktops = desktops.map(|desktop| (desktop, self.can_draw_desktop(desktop)));
         for (window, draws) in maps.into_iter().chain(desktops) {
-            // SAFETY: Retire the one-shot frame wake while unavailable. Native
-            // resume/visibility notifications request a fresh current-age frame.
-            unsafe {
-                let _ = KillTimer(Some(window), 1);
-                if draws {
-                    let _ = InvalidateRect(Some(window), None, false);
-                }
-            }
+            // Native resume/visibility notifications come here again, and then
+            // request a fresh current-age frame.
+            painting::wake(window, draws);
         }
     }
 

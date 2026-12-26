@@ -1,4 +1,7 @@
-use super::activity::Activity;
+use super::{
+    activity::Activity,
+    painting::{self, FRAME_TIMER},
+};
 use crate::{
     app::{Application, REFRESH_MESSAGE},
     map::Frame,
@@ -10,14 +13,13 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, SC_SCREENSAVE},
+        Graphics::Gdi::SC_SCREENSAVE,
         System::LibraryLoader::GetModuleHandleW,
         UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*},
     },
     core::{Error, Result, w},
 };
 
-const FRAME_TIMER: usize = 1;
 const PREVIEW_TIMER: usize = 2;
 const DISPLAYS_CHANGED: u32 = WM_APP + 31;
 
@@ -41,18 +43,25 @@ pub(crate) fn configure(owner: Option<usize>) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Phase {
+    /// Its windows appear, and no input ends it yet.
+    Starting,
+    Running,
+    Closing,
+}
+
 struct Saver {
     app: Rc<Application>,
     mode: Mode,
     instance: HINSTANCE,
+    /// One for each display, or the one in the preview.
     windows: RefCell<Vec<HWND>>,
-    first: Cell<HWND>,
     activity: RefCell<Option<Activity>>,
     mouse_origin: Cell<POINT>,
     cursor: HCURSOR,
     display_change_pending: Cell<bool>,
-    running: Cell<bool>,
-    closing: Cell<bool>,
+    phase: Cell<Phase>,
     failure: RefCell<Option<Error>>,
 }
 
@@ -80,14 +89,12 @@ pub(crate) fn run(app: Rc<Application>, mode: Mode) -> Result<()> {
         mode,
         instance,
         windows: RefCell::new(Vec::new()),
-        first: Cell::new(HWND::default()),
         activity: RefCell::new(None),
         mouse_origin: Cell::new(POINT::default()),
         // SAFETY: Borrow the current cursor; no ownership is transferred.
         cursor: unsafe { GetCursor() },
         display_change_pending: Cell::new(false),
-        running: Cell::new(false),
-        closing: Cell::new(false),
+        phase: Cell::new(Phase::Starting),
         failure: RefCell::new(None),
     });
     match mode {
@@ -105,7 +112,7 @@ pub(crate) fn run(app: Rc<Application>, mode: Mode) -> Result<()> {
             saver.resize_preview(parent)?;
         }
     }
-    let first = saver.first.get();
+    let first = saver.first();
     saver.app.set_presentation(Some(first));
     saver.activity.replace(Some(Activity::new(first)));
     super::appearance::refresh(&saver.app);
@@ -130,7 +137,10 @@ pub(crate) fn run(app: Rc<Application>, mode: Mode) -> Result<()> {
             return Err(Error::from_thread());
         }
     }
-    saver.running.set(true);
+    // It can close already while it starts.
+    if saver.phase.get() == Phase::Starting {
+        saver.phase.set(Phase::Running);
+    }
     saver.invalidate();
     let mut message = MSG::default();
     loop {
@@ -152,6 +162,12 @@ pub(crate) fn run(app: Rc<Application>, mode: Mode) -> Result<()> {
 }
 
 impl Saver {
+    /// The window that takes the messages meant for the whole saver, and sets the
+    /// map's size.
+    fn first(&self) -> HWND {
+        self.windows.borrow().first().copied().unwrap_or_default()
+    }
+
     fn create(&self, parent: Option<HWND>, bounds: RECT) -> Result<HWND> {
         let style = if parent.is_some() { WS_CHILD } else { WS_POPUP };
         let extended = if parent.is_some() {
@@ -211,7 +227,7 @@ impl Saver {
                     bounds.bottom - bounds.top,
                     SWP_NOACTIVATE,
                 )?;
-                if self.running.get() {
+                if self.phase.get() == Phase::Running {
                     let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
                 }
             }
@@ -225,7 +241,7 @@ impl Saver {
     }
 
     fn resize_preview(&self, parent: HWND) -> Result<()> {
-        let window = self.first.get();
+        let window = self.first();
         let mut parent_client = RECT::default();
         let mut client = RECT::default();
         // SAFETY: This child never reads or changes parent state beyond its
@@ -267,7 +283,7 @@ impl Saver {
     }
 
     fn resize(&self, window: HWND) -> Result<()> {
-        if window == self.first.get() {
+        if window == self.first() {
             let mut client = RECT::default();
             // SAFETY: This first surface defines the common fitted grouping
             // scale. Other targets derive their own viewport from those facts.
@@ -288,76 +304,29 @@ impl Saver {
     fn invalidate(&self) {
         let windows = self.windows.borrow().clone();
         for window in windows {
-            // SAFETY: Frame wakes belong only to these owned surfaces. A static
-            // map gets no repeating render timer; resume requests current ages.
-            unsafe {
-                let _ = KillTimer(Some(window), FRAME_TIMER);
-                if self.available(window) {
-                    let _ = InvalidateRect(Some(window), None, false);
-                }
-            }
+            painting::wake(window, self.available(window));
         }
     }
 
     fn paint(&self, window: HWND) {
-        let mut paint = PAINTSTRUCT::default();
-        // SAFETY: Each WM_PAINT has a paired native paint lifetime, including
-        // unavailable surfaces and renderer failure.
-        unsafe {
-            let _ = BeginPaint(window, &mut paint);
-        }
-        let result = (|| {
+        let painted = painting::paint(window, |width, height, dpi| {
             if !self.available(window) {
                 return Ok(Frame::Idle);
             }
-            let mut client = RECT::default();
-            // SAFETY: Query only this callback's live surface on its UI thread.
-            unsafe {
-                GetClientRect(window, &mut client)?;
-            }
-            // SAFETY: DPI comes from the actual presentation target.
-            let dpi = unsafe { GetDpiForWindow(window) }.max(96);
-            self.app.map.paint_surface(
-                window,
-                client.right.max(0) as u32,
-                client.bottom.max(0) as u32,
-                dpi,
-                Default::default(),
-            )
-        })();
-        // SAFETY: Retire the prior wake after ending the matching paint.
-        unsafe {
-            let _ = EndPaint(window, &paint);
-            let _ = KillTimer(Some(window), FRAME_TIMER);
-        }
-        if self.closing.get() || !self.windows.borrow().contains(&window) {
-            return;
-        }
-        match result {
-            Ok(Frame::Again) => {
-                // SAFETY: Request the newest revision through normal painting.
-                unsafe {
-                    let _ = InvalidateRect(Some(window), None, false);
-                }
-            }
-            Ok(Frame::After(delay)) => {
-                // SAFETY: One bounded one-shot frame timer per live surface.
-                unsafe {
-                    SetTimer(
-                        Some(window),
-                        FRAME_TIMER,
-                        delay.as_millis().clamp(1, u128::from(u32::MAX)) as u32,
-                        None,
-                    );
-                }
-            }
-            Ok(Frame::Idle) => {}
-            Err(error) => self.fail(error),
+            self.app
+                .map
+                .paint_surface(window, width, height, dpi, Default::default())
+        });
+        if let Err(error) = painted
+            && self.phase.get() != Phase::Closing
+            && self.windows.borrow().contains(&window)
+        {
+            self.fail(error);
         }
     }
 
     fn close(&self) {
-        if self.closing.replace(true) {
+        if self.phase.replace(Phase::Closing) == Phase::Closing {
             return;
         }
         // SAFETY: Posting avoids destroying HWNDs in a borrowed message handler.
@@ -391,8 +360,7 @@ impl Saver {
 
 impl Drop for Saver {
     fn drop(&mut self) {
-        self.running.set(false);
-        self.closing.set(true);
+        self.phase.set(Phase::Closing);
         self.app.set_presentation(None);
         self.app.cancel_work();
         self.activity.take();
@@ -430,7 +398,7 @@ unsafe extern "system" fn window_proc(
         // before that Box can drop, including during initialization failure.
         unsafe { (GetWindowLongPtrW(window, GWLP_USERDATA) as *const Saver).as_ref() }
     {
-        if matches!(saver.mode, Mode::FullScreen) && saver.running.get() {
+        if matches!(saver.mode, Mode::FullScreen) && saver.phase.get() == Phase::Running {
             match message {
                 WM_KEYDOWN | WM_SYSKEYDOWN | WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN
                 | WM_XBUTTONDOWN | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | WM_POINTERDOWN => saver.close(),
@@ -442,9 +410,6 @@ unsafe extern "system" fn window_proc(
         match message {
             WM_NCCREATE => {
                 saver.windows.borrow_mut().push(window);
-                if saver.first.get().is_invalid() {
-                    saver.first.set(window);
-                }
                 return LRESULT(1);
             }
             WM_PAINT => {
@@ -460,13 +425,7 @@ unsafe extern "system" fn window_proc(
             WM_SHOWWINDOW => saver.invalidate(),
             REFRESH_MESSAGE if wparam.0 != 0 => saver.invalidate(),
             WM_TIMER if wparam.0 == FRAME_TIMER => {
-                // SAFETY: Consume this surface's one-shot wake once.
-                unsafe {
-                    let _ = KillTimer(Some(window), FRAME_TIMER);
-                    if saver.available(window) {
-                        let _ = InvalidateRect(Some(window), None, false);
-                    }
-                }
+                painting::wake(window, saver.available(window));
                 return LRESULT(0);
             }
             WM_TIMER if wparam.0 == PREVIEW_TIMER => {
@@ -483,7 +442,7 @@ unsafe extern "system" fn window_proc(
                     // SAFETY: The first surface remains the coordinating HWND.
                     unsafe {
                         let _ = PostMessageW(
-                            Some(saver.first.get()),
+                            Some(saver.first()),
                             DISPLAYS_CHANGED,
                             WPARAM(0),
                             LPARAM(0),
@@ -509,7 +468,7 @@ unsafe extern "system" fn window_proc(
                 saver.invalidate();
             }
             WM_WTSSESSION_CHANGE | WM_POWERBROADCAST => {
-                if window == saver.first.get() {
+                if window == saver.first() {
                     let idle = saver
                         .activity
                         .borrow_mut()
@@ -540,11 +499,11 @@ unsafe extern "system" fn window_proc(
             }
             WM_NCDESTROY => {
                 saver.app.map.detach_surface(window);
+                let first = window == saver.first();
                 saver.windows.borrow_mut().retain(|owned| *owned != window);
-                if window == saver.first.get() {
+                if first {
                     saver.activity.take();
                     saver.app.set_presentation(None);
-                    saver.first.set(HWND::default());
                     saver.close();
                 }
                 // SAFETY: Retire the borrowed owner before returning to Windows.
