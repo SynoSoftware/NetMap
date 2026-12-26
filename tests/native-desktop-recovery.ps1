@@ -67,7 +67,7 @@ try {
     }
     $disabled, $coalesced, $attached, $restored = $phases
     if ($disabled.id -le 0 -or $coalesced.obsolete_id -le $disabled.id -or
-        $coalesced.current_id -le ($coalesced.obsolete_id + 1) -or $attached.id -ne $coalesced.current_id -or
+        $coalesced.current_id -ne ($coalesced.obsolete_id + 1) -or $attached.id -ne $coalesced.current_id -or
         $coalesced.recoveries -ne 3 -or $restored.desktop -ne $false) {
         throw 'Desktop result did not establish distinct obsolete/current requests and final disablement.'
     }

@@ -1,11 +1,15 @@
 //! One scoped gate before an actual registered Desktop discovery reply.
 
 use super::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
-thread_local! { static NEXT: RefCell<Option<DiscoveryGate>> = const { RefCell::new(None) }; }
+thread_local! {
+    static NEXT: RefCell<Option<DiscoveryGate>> = const { RefCell::new(None) };
+    static STARTED: Cell<u64> = const { Cell::new(0) };
+}
 
 pub(crate) struct Ready {
+    /// How many discoveries had started, this one included.
     pub(crate) id: u64,
     pub(crate) monitors: usize,
     pub(crate) error: Option<String>,
@@ -50,7 +54,10 @@ pub(crate) fn arm_next() -> io::Result<Gate> {
     })
 }
 
-pub(crate) fn take_next(id: u64) -> Option<DiscoveryGate> {
+/// Counts each discovery, also one that no gate holds.
+pub(crate) fn take_next() -> Option<DiscoveryGate> {
+    let id = STARTED.get() + 1;
+    STARTED.set(id);
     NEXT.with(|next| next.borrow_mut().take()).map(|mut gate| {
         gate.id = id;
         gate
@@ -58,16 +65,7 @@ pub(crate) fn take_next(id: u64) -> Option<DiscoveryGate> {
 }
 
 impl DiscoveryGate {
-    pub(crate) fn before_reply(
-        &self,
-        result: &std::result::Result<
-            (
-                crate::host::desktop::Attachment,
-                Vec<crate::host::desktop::Monitor>,
-            ),
-            String,
-        >,
-    ) -> bool {
+    pub(crate) fn before_reply(&self, result: &DesktopResult) -> bool {
         let ready = Ready {
             id: self.id,
             monitors: result.as_ref().map_or(0, |(_, monitors)| monitors.len()),

@@ -142,7 +142,7 @@ fn journey(host: &Host) -> Result<()> {
     let current = ready(host, &current_gate)?;
     require(
         obsolete_gate.passed()
-            && current.id > obsolete.id + 1
+            && current.id == obsolete.id + 1
             && host.background_requested.get()
             && !host.on_desktop()
             && parent(map)? == host.window.get(),

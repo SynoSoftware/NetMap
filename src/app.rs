@@ -34,6 +34,7 @@ pub(crate) mod settings;
 mod status;
 mod storage;
 pub(crate) mod work;
+use desktop::{DesktopResult, Discovery};
 pub(crate) use launch::unattended;
 use launch::{Launch, Mode};
 
@@ -44,17 +45,13 @@ pub const UPDATE_CITIES: &str = "Update city data";
 /// checkbox has the same words.
 pub const MEASURE_CONNECTIONS: &str = "Show traffic for each connection";
 
-type DesktopResult =
-    std::result::Result<(host::desktop::Attachment, Vec<host::desktop::Monitor>), String>;
-
 pub struct Application {
     pub map: Map,
     assets: PathBuf,
     /// Whether a native check lets the collection start.
     #[cfg(test)]
     collection_allowed: Cell<bool>,
-    desktop_discovery: RefCell<desktop::Discovery>,
-    desktop_result: RefCell<Option<DesktopResult>>,
+    desktop: RefCell<Discovery>,
     capture: Cell<CaptureRequest>,
     /// The identity of the last request, which its replies carry.
     capture_generation: Cell<u64>,
@@ -247,8 +244,7 @@ impl Application {
             assets,
             #[cfg(test)]
             collection_allowed: Cell::new(true),
-            desktop_discovery: RefCell::new(desktop::Discovery::default()),
-            desktop_result: RefCell::new(None),
+            desktop: RefCell::new(Discovery::default()),
             capture: Cell::new(CaptureRequest::Idle),
             capture_generation: Cell::new(0),
             palettes: Cell::new(work::Palettes::default()),
@@ -312,7 +308,7 @@ impl Application {
         let mut redraw = false;
         match reply {
             work::Reply::Capture { id, result } => self.accept_capture(id, result),
-            work::Reply::Desktop { id, result } => self.receive_desktop(id, result),
+            work::Reply::Desktop(result) => self.receive_desktop(result),
             work::Reply::Placement(result) => {
                 let value = match result {
                     Ok(value) => value,
@@ -682,39 +678,31 @@ impl Application {
     }
 
     pub fn discover_desktop(&self) {
-        // A ready answer may still be awaiting Host's posted refresh. Retire it
-        // before accepting a new topology request, not just while Work is busy.
-        self.desktop_result.take();
-        let next = self.desktop_discovery.borrow_mut().request();
-        if let Some(id) = next {
-            self.start_desktop_discovery(id);
+        let starts = self.desktop.borrow_mut().request();
+        if starts {
+            self.start_desktop_discovery();
         }
     }
 
-    fn start_desktop_discovery(&self, id: u64) {
-        let result = self.work.borrow_mut().discover_desktop(id);
+    /// A worker that can't start is an answer too, and only an answer makes Host
+    /// try again.
+    fn start_desktop_discovery(&self) {
+        let result = self.work.borrow_mut().discover_desktop();
         if let Err(error) = result {
-            self.receive_desktop(id, Err(error.to_string()));
+            self.receive_desktop(Err(error.to_string()));
             self.refresh_presentation(false);
         }
     }
 
-    fn receive_desktop(&self, id: u64, result: DesktopResult) {
-        let completion = self.desktop_discovery.borrow_mut().complete(id);
-        match completion {
-            desktop::Completion::Ignore => {}
-            desktop::Completion::Refresh(next) => self.start_desktop_discovery(next),
-            desktop::Completion::Publish => {
-                self.desktop_result.replace(Some(result));
-            }
+    fn receive_desktop(&self, result: DesktopResult) {
+        let again = self.desktop.borrow_mut().complete(result);
+        if again {
+            self.start_desktop_discovery();
         }
     }
 
-    pub fn take_desktop_result(
-        &self,
-    ) -> Option<std::result::Result<(host::desktop::Attachment, Vec<host::desktop::Monitor>), String>>
-    {
-        self.desktop_result.take()
+    pub fn take_desktop_result(&self) -> Option<DesktopResult> {
+        self.desktop.borrow_mut().take()
     }
 
     pub fn point_next(&self, backwards: bool) -> Update {

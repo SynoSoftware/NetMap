@@ -25,7 +25,9 @@ use windows::{
 };
 
 use super::{
-    Application, installation,
+    Application,
+    desktop::DesktopResult,
+    installation,
     origin::{self, Request},
     placement::{self, Placement},
     settings::{Change, Preferences, storage},
@@ -72,16 +74,7 @@ pub enum Reply {
         id: u64,
         result: std::result::Result<(), String>,
     },
-    Desktop {
-        id: u64,
-        result: std::result::Result<
-            (
-                crate::host::desktop::Attachment,
-                Vec<crate::host::desktop::Monitor>,
-            ),
-            String,
-        >,
-    },
+    Desktop(DesktopResult),
     Palette(Palettes),
     Connections(std::result::Result<ConnectionUpdate, String>),
     Scene {
@@ -275,10 +268,11 @@ impl Work {
         result
     }
 
-    pub fn discover_desktop(&mut self, id: u64) -> io::Result<()> {
+    /// The caller starts one at a time.
+    pub fn discover_desktop(&mut self) -> io::Result<()> {
         let reporter = self.reporter();
         #[cfg(test)]
-        let gate = native_desktop::take_next(id);
+        let gate = native_desktop::take_next();
         self.spawn("NetMap desktop discovery", move || {
             let result = crate::host::desktop::discover()
                 .and_then(|attachment| match crate::host::desktop::monitors() {
@@ -294,7 +288,7 @@ impl Work {
             {
                 return;
             }
-            reporter.send(Reply::Desktop { id, result });
+            reporter.send(Reply::Desktop(result));
         })
     }
 

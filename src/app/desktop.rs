@@ -1,36 +1,51 @@
-#[derive(Default)]
-pub(super) struct Discovery {
-    requested: u64,
-    running: Option<u64>,
-}
+use crate::host::desktop::{Attachment, Monitor};
 
-pub(super) enum Completion {
-    Ignore,
-    Publish,
-    Refresh(u64),
+/// Where Explorer lets the map go and every display, or why they can't be read.
+pub(super) type DesktopResult = Result<(Attachment, Vec<Monitor>), String>;
+
+/// The search for the desktop and its displays. One worker runs at a time, so
+/// its answer needs no identity.
+#[derive(Default)]
+pub(super) enum Discovery {
+    #[default]
+    Idle,
+    /// `again` says that a newer request makes the answer of this worker old.
+    Running { again: bool },
+    /// The answer waits for Host.
+    Ready(DesktopResult),
 }
 
 impl Discovery {
-    pub fn request(&mut self) -> Option<u64> {
-        self.requested = self.requested.wrapping_add(1);
-        if self.running.is_some() {
-            None
-        } else {
-            self.running = Some(self.requested);
-            Some(self.requested)
-        }
+    /// Asks for the desktop as it is now, and drops an answer that still waits.
+    /// Returns whether the caller must start a worker.
+    #[must_use]
+    pub fn request(&mut self) -> bool {
+        let starts = !matches!(self, Self::Running { .. });
+        *self = Self::Running { again: !starts };
+        starts
     }
 
-    pub fn complete(&mut self, id: u64) -> Completion {
-        if self.running != Some(id) {
-            return Completion::Ignore;
-        }
-        if id != self.requested {
-            self.running = Some(self.requested);
-            Completion::Refresh(self.requested)
+    /// Takes the answer of the worker, unless a newer request made it old.
+    /// Returns whether the caller must start another worker.
+    #[must_use]
+    pub fn complete(&mut self, result: DesktopResult) -> bool {
+        let again = matches!(self, Self::Running { again: true });
+        *self = if again {
+            Self::Running { again: false }
         } else {
-            self.running = None;
-            Completion::Publish
+            Self::Ready(result)
+        };
+        again
+    }
+
+    /// The answer, once.
+    pub fn take(&mut self) -> Option<DesktopResult> {
+        match std::mem::take(self) {
+            Self::Ready(result) => Some(result),
+            state => {
+                *self = state;
+                None
+            }
         }
     }
 }
@@ -41,18 +56,25 @@ mod tests {
 
     #[test]
     fn display_changes_during_discovery_publish_only_the_latest_topology() {
+        let answer = |name: &str| DesktopResult::Err(name.into());
+        let taken = |discovery: &mut Discovery| discovery.take().and_then(Result::err);
         let mut discovery = Discovery::default();
-        let first = discovery.request().unwrap();
-        assert!(discovery.request().is_none());
-        assert!(discovery.request().is_none());
-        let Completion::Refresh(latest) = discovery.complete(first) else {
-            panic!("An obsolete discovery must refresh, not publish");
-        };
-        assert!(matches!(discovery.complete(first), Completion::Ignore));
-        assert!(matches!(discovery.complete(latest), Completion::Publish));
-        let next = discovery.request().unwrap();
-        assert_ne!(next, latest);
-        assert!(matches!(discovery.complete(latest), Completion::Ignore));
-        assert!(matches!(discovery.complete(next), Completion::Publish));
+        assert!(discovery.request());
+        assert!(!discovery.request());
+        assert!(!discovery.request());
+        // Both changes together start one more worker.
+        assert!(discovery.complete(answer("old")));
+        assert_eq!(taken(&mut discovery), None);
+        assert!(!discovery.complete(answer("latest")));
+        assert_eq!(taken(&mut discovery).as_deref(), Some("latest"));
+        assert_eq!(taken(&mut discovery), None);
+
+        // A change also makes an answer old that Host has not taken yet.
+        assert!(discovery.request());
+        assert!(!discovery.complete(answer("waiting")));
+        assert!(discovery.request());
+        assert_eq!(taken(&mut discovery), None);
+        assert!(!discovery.complete(answer("next")));
+        assert_eq!(taken(&mut discovery).as_deref(), Some("next"));
     }
 }
