@@ -36,17 +36,17 @@ impl<'a> File<'a> {
     }
 
     pub fn read(&self) -> io::Result<String> {
-        match read(&self.directory.join(format!("{}.rollback", self.name))) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                read(&self.directory.join(format!("{}.txt", self.name)))
-            }
-            result => result,
-        }
+        Self::peek(self.directory, self.name)
     }
 
     /// Reads without the lock, and so without creating or writing anything.
     pub fn peek(directory: &Path, name: &str) -> io::Result<String> {
-        read(&directory.join(format!("{name}.txt")))
+        match read(&directory.join(format!("{name}.rollback"))) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                read(&directory.join(format!("{name}.txt")))
+            }
+            result => result,
+        }
     }
 
     pub fn commit(&self, previous: &str, desired: &str) -> io::Result<()> {

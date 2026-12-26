@@ -254,6 +254,7 @@ mod tests {
         // Even a new canonical file cannot win before rollback removal.
         fs::write(directory.join(FILE_NAME), encode(&desired)).unwrap();
         assert_eq!(load(&directory).unwrap(), previous);
+        assert_eq!(peek(&directory).unwrap(), previous);
         assert_eq!(save(&desired).unwrap(), desired);
         assert_eq!(load(&directory).unwrap(), desired);
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
