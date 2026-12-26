@@ -89,8 +89,8 @@ struct State {
     usage: Option<Usage>,
     help: Option<Help>,
     hint: Arc<str>,
-    dots: Dots,
-    dot_speed: DotSpeed,
+    /// Where dots move, and how fast.
+    dots: (Dots, DotSpeed),
     revision: u64,
 }
 
@@ -261,10 +261,20 @@ pub struct Usage {
     pub netmap: f64,
 }
 
+impl Usage {
+    /// The two parts as percentages, the PC's first.
+    fn percentages(self) -> (String, String) {
+        (
+            format!("{:.0}%", 100.0 * self.pc),
+            format!("{:.1}%", 100.0 * self.netmap),
+        )
+    }
+}
+
 impl std::fmt::Display for Usage {
     fn fmt(&self, text: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let (pc, netmap) = (100.0 * self.pc, 100.0 * self.netmap);
-        write!(text, "CPU {pc:.0}% · NetMap {netmap:.1}%")
+        let (pc, netmap) = self.percentages();
+        write!(text, "CPU {pc} · NetMap {netmap}")
     }
 }
 
@@ -384,47 +394,35 @@ impl Map {
         Ok(observations)
     }
 
+    /// Gives a part of the state a new value. Returns whether it differs from
+    /// the old one, so the map must be drawn again.
+    fn change<T: PartialEq>(&self, part: fn(&mut State) -> &mut T, value: T) -> bool {
+        let mut state = self.state.borrow_mut();
+        let current = part(&mut state);
+        if *current == value {
+            return false;
+        }
+        *current = value;
+        state.revision += 1;
+        true
+    }
+
     /// Shows a note in place of the counts under the speeds; empty for the
     /// counts.
     pub fn set_note(&self, note: &str) -> bool {
-        let mut state = self.state.borrow_mut();
-        if *state.note == *note {
-            return false;
-        }
-        state.note = note.into();
-        state.revision += 1;
-        true
+        self.change(|state| &mut state.note, note.into())
     }
 
     pub fn set_help(&self, help: Option<Help>) -> bool {
-        let mut state = self.state.borrow_mut();
-        if state.help == help {
-            return false;
-        }
-        state.help = help;
-        state.revision += 1;
-        true
+        self.change(|state| &mut state.help, help)
     }
 
     pub fn set_hint(&self, hint: &str) -> bool {
-        let mut state = self.state.borrow_mut();
-        if *state.hint == *hint {
-            return false;
-        }
-        state.hint = hint.into();
-        state.revision += 1;
-        true
+        self.change(|state| &mut state.hint, hint.into())
     }
 
     pub fn set_dots(&self, dots: Dots, speed: DotSpeed) -> bool {
-        let mut state = self.state.borrow_mut();
-        if (state.dots, state.dot_speed) == (dots, speed) {
-            return false;
-        }
-        state.dots = dots;
-        state.dot_speed = speed;
-        state.revision += 1;
-        true
+        self.change(|state| &mut state.dots, (dots, speed))
     }
 
     /// What the map shows; nothing while that is the whole world.
@@ -454,45 +452,19 @@ impl Map {
     }
 
     pub fn set_corner(&self, corner: SpeedCorner) {
-        let mut state = self.state.borrow_mut();
-        if state.speeds.corner != corner {
-            state.speeds.corner = corner;
-            state.revision += 1;
-        }
+        self.change(|state| &mut state.speeds.corner, corner);
     }
     pub fn set_rates(&self, rates: Option<Rates>) -> bool {
-        let mut state = self.state.borrow_mut();
-        let speeds = Speeds {
-            corner: state.speeds.corner,
-            rates,
-        };
-        if state.speeds == speeds {
-            return false;
-        }
-        state.speeds = speeds;
-        state.revision += 1;
-        true
+        self.change(|state| &mut state.speeds.rates, rates)
     }
     pub fn rates(&self) -> Option<Rates> {
         self.state.borrow().speeds.rates
     }
     pub fn set_traffic(&self, traffic: Option<Traffic>) -> bool {
-        let mut state = self.state.borrow_mut();
-        if state.traffic == traffic {
-            return false;
-        }
-        state.traffic = traffic;
-        state.revision += 1;
-        true
+        self.change(|state| &mut state.traffic, traffic)
     }
     pub fn set_usage(&self, usage: Option<Usage>) -> bool {
-        let mut state = self.state.borrow_mut();
-        if state.usage == usage {
-            return false;
-        }
-        state.usage = usage;
-        state.revision += 1;
-        true
+        self.change(|state| &mut state.usage, usage)
     }
     pub fn usage(&self) -> Option<Usage> {
         self.state.borrow().usage
@@ -506,13 +478,7 @@ impl Map {
     }
 
     pub fn set_appearance(&self, appearance: Appearance) -> bool {
-        let mut state = self.state.borrow_mut();
-        if state.appearance == appearance {
-            return false;
-        }
-        state.appearance = appearance;
-        state.revision += 1;
-        true
+        self.change(|state| &mut state.appearance, appearance)
     }
     /// Draws on `target` from its next paint on, which can also recover a lost
     /// device.
@@ -557,9 +523,12 @@ impl Map {
         dpi: u32,
         corner: SpeedCorner,
     ) -> Result<Frame> {
+        if !self.surfaces.borrow().contains(&(target.0 as isize)) {
+            return Ok(Frame::Idle);
+        }
         let mut prepared = self.prepared(None);
         prepared.speeds.corner = corner;
-        if self.state.borrow().dots != Dots::Everywhere {
+        if self.state.borrow().dots.0 != Dots::Everywhere {
             prepared.dots = None;
         }
         prepared.appearance.translucent = false;
@@ -570,17 +539,7 @@ impl Map {
         prepared
             .viewport
             .resize(f64::from(dips.X), f64::from(dips.Y));
-        if !self.surfaces.borrow().contains(&(target.0 as isize)) {
-            return Ok(Frame::Idle);
-        }
-        self.with_renderer(|renderer| renderer.paint_target(target, &prepared, size))
-            .map(|frame| {
-                if self.state.borrow().revision != prepared.revision {
-                    Frame::Again
-                } else {
-                    frame.unwrap_or(Frame::Idle)
-                }
-            })
+        self.present(target, &prepared, size)
     }
 
     pub fn set_world(&self, world: Arc<World>) {
@@ -624,16 +583,7 @@ impl Map {
     }
 
     pub fn set_highlight(&self, highlight: Highlight) -> bool {
-        let mut state = self.state.borrow_mut();
-        if state
-            .highlight
-            .is_some_and(|old| old.bright == highlight.bright && old.fade == highlight.fade)
-        {
-            return false;
-        }
-        state.highlight = Some(highlight);
-        state.revision += 1;
-        true
+        self.change(|state| &mut state.highlight, Some(highlight))
     }
 
     pub fn set_origin(&self, origin: Option<Point>) -> Update {
@@ -843,20 +793,21 @@ impl Map {
         dpi: u32,
         pointed: Option<model::DestinationKey>,
     ) -> Result<Frame> {
-        let prepared = self.prepared(pointed);
-        let target = self.target.get();
-        let Some(target) = target else {
+        let Some(target) = self.target.get() else {
             return Ok(Frame::Idle);
         };
         let size = PixelSize { width, height, dpi };
-        self.with_renderer(|renderer| renderer.paint_target(target, &prepared, size))
-            .map(|frame| {
-                if self.state.borrow().revision != prepared.revision {
-                    Frame::Again
-                } else {
-                    frame.unwrap_or(Frame::Idle)
-                }
-            })
+        self.present(target, &self.prepared(pointed), size)
+    }
+
+    /// Draws `prepared` on an attached window. Another frame must follow when
+    /// the map changed while this one was drawn.
+    fn present(&self, target: HWND, prepared: &Prepared, size: PixelSize) -> Result<Frame> {
+        let frame = self.with_renderer(|renderer| renderer.paint_target(target, prepared, size))?;
+        if self.state.borrow().revision != prepared.revision {
+            return Ok(Frame::Again);
+        }
+        Ok(frame.unwrap_or(Frame::Idle))
     }
 
     fn with_renderer<T>(
@@ -881,6 +832,7 @@ impl Map {
 
     fn prepared(&self, pointed: Option<model::DestinationKey>) -> Prepared {
         let state = self.state.borrow();
+        let (dots, speed) = state.dots;
         Prepared {
             viewport: state.viewport,
             rest: state.rest(),
@@ -897,7 +849,7 @@ impl Map {
             usage: state.usage,
             help: state.help,
             hint: Arc::clone(&state.hint),
-            dots: (state.dots != Dots::Off).then_some(state.dot_speed),
+            dots: (dots != Dots::Off).then_some(speed),
             revision: state.revision,
         }
     }

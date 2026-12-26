@@ -67,22 +67,20 @@ pub struct Group {
     pub rates: Option<Rates>,
     pub partial: bool,
     pub introduced: Duration,
-    pub regions: Vec<Region>,
 }
 
 impl Group {
-    fn new(location: &Location, point: Point, cities: bool) -> Self {
+    fn new(location: &Location, point: Point, city: bool, estimated: bool) -> Self {
         Self {
             location: location.clone(),
-            city: cities,
+            city,
             point,
-            estimated: !cities,
+            estimated,
             observations: Vec::new(),
             active: 0,
             rates: None,
             partial: false,
             introduced: Duration::ZERO,
-            regions: Vec::new(),
         }
     }
 
@@ -94,12 +92,7 @@ impl Group {
             self.active += 1;
         }
         if let Some(rates) = observation.rates {
-            let total = self.rates.get_or_insert(Rates {
-                received: 0.0,
-                sent: 0.0,
-            });
-            total.received += rates.received;
-            total.sent += rates.sent;
+            rates.add_to(&mut self.rates);
         } else {
             self.partial = true;
         }
@@ -154,10 +147,9 @@ impl Destination {
     }
 }
 
-#[derive(Clone, Debug)]
-pub struct Region {
-    pub name: Box<str>,
-    pub point: Point,
+struct Region {
+    name: Box<str>,
+    point: Point,
     population: f64,
 }
 
@@ -188,8 +180,8 @@ impl Model {
             .collect();
         let mut model = Self::default();
         let mut locations = HashMap::new();
-        let mut country_order = Vec::new();
-        let mut location_order = Vec::new();
+        // The groups that get destinations.
+        let mut placed = Vec::new();
         for Located {
             observation,
             location,
@@ -215,10 +207,12 @@ impl Model {
                         location,
                         country.map_or(point, |country| country.anchor),
                         false,
+                        !cities,
                     ));
-                    model.groups[group].estimated = !cities;
                     model.countries.insert(location.code.clone(), group);
-                    country_order.push(group);
+                    if !cities {
+                        placed.push(group);
+                    }
                     group
                 }
             };
@@ -229,27 +223,25 @@ impl Model {
             let key = (location.code.as_ref(), location.point.map(coordinates));
             let group = *locations.entry(key).or_insert_with(|| {
                 let group = model.groups.len();
-                model.groups.push(Group::new(location, point, true));
-                location_order.push(group);
+                model.groups.push(Group::new(location, point, true, false));
+                placed.push(group);
                 group
             });
             model.groups[group].add(observation, location);
         }
-        for index in if cities {
-            location_order
-        } else {
-            country_order
-        } {
-            let group = &mut model.groups[index];
-            let country = countries.get(group.location.code.as_ref());
-            if !group.estimated || country.is_none_or(|country| country.areas.is_empty()) {
+        for index in placed {
+            let group = &model.groups[index];
+            let country = countries
+                .get(group.location.code.as_ref())
+                .filter(|country| group.estimated && !country.areas.is_empty());
+            let Some(country) = country else {
                 model
                     .destinations
                     .push(placement(index, group, group.point, 1.0, None).into());
                 continue;
-            }
-            group.regions = regions(&country.unwrap().areas, meridian, scale);
-            let used = &group.regions[..reach(&group.regions, group.active.max(1))];
+            };
+            let regions = regions(&country.areas, meridian, scale);
+            let used = &regions[..reach(&regions, group.active.max(1))];
             let total: f64 = used.iter().map(|region| region.population).sum();
             for region in used {
                 model.destinations.push(
@@ -345,19 +337,17 @@ impl Model {
 
     /// The rates a destination's arc shows: each member's share of its group's.
     pub fn rates(&self, destination: &Destination) -> Option<Rates> {
-        destination
-            .members()
-            .filter_map(|member| Some((self.groups[member.group].rates?, member.share)))
-            .fold(None, |total, (rates, share)| {
-                let total = total.unwrap_or(Rates {
-                    received: 0.0,
-                    sent: 0.0,
-                });
-                Some(Rates {
-                    received: total.received + rates.received * share,
-                    sent: total.sent + rates.sent * share,
-                })
-            })
+        let mut total = None;
+        for member in destination.members() {
+            if let Some(rates) = self.groups[member.group].rates {
+                Rates {
+                    received: rates.received * member.share,
+                    sent: rates.sent * member.share,
+                }
+                .add_to(&mut total);
+            }
+        }
+        total
     }
 
     /// The destination's groups, each once although an estimated group can
@@ -401,13 +391,8 @@ impl Model {
             facts.connections += group.observations.len();
             facts.active += group.active;
             facts.partial |= group.partial;
-            if let Some(measured) = group.rates {
-                let total = facts.rates.get_or_insert(Rates {
-                    received: 0.0,
-                    sent: 0.0,
-                });
-                total.received += measured.received;
-                total.sent += measured.sent;
+            if let Some(rates) = group.rates {
+                rates.add_to(&mut facts.rates);
             }
         }
         facts
@@ -565,7 +550,7 @@ mod tests {
                 city: Some(format!("City {index}").into()),
                 point: Some(point),
             };
-            let mut group = Group::new(&location, point, true);
+            let mut group = Group::new(&location, point, true, false);
             group.observations = (0..count as u64).map(ObservationId).collect();
             group.rates = Some(Rates {
                 received: 1.0,
@@ -640,7 +625,7 @@ mod tests {
             city: None,
             point: Some(point),
         };
-        let mut group = Group::new(&location, point, true);
+        let mut group = Group::new(&location, point, true, false);
         for (index, rates) in [
             None,
             Some(Rates {

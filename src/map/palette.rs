@@ -41,14 +41,14 @@ impl Palette {
 }
 
 impl Palette {
+    pub fn dark(self) -> bool {
+        self.background.r < 0.5
+    }
+
     /// The palette for a window that blurs what lies behind it. The tint covers
     /// 80% of the blur.
     pub fn translucent(self) -> Self {
-        let tint = if self.background.r < 0.5 {
-            0xcc202020
-        } else {
-            0xccf3f3f3
-        };
+        let tint = if self.dark() { 0xcc202020 } else { 0xccf3f3f3 };
         Self {
             background: argb(tint),
             ..self

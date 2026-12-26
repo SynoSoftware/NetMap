@@ -26,7 +26,7 @@ impl Host {
         // This runs for every snapshot, and DWM redraws the frame at each set.
         let frame = Some((appearance, moving, transparency));
         if self.frame.replace(frame) != frame {
-            let dark = appearance.contrast.is_none() && colors.background.r < 0.5;
+            let dark = appearance.contrast.is_none() && colors.dark();
             acrylic::shape(self.window.get(), dark, !moving);
             // Without the blur, the map must cover the desktop itself.
             appearance.translucent &= acrylic::blur(self.window.get(), appearance.translucent);

@@ -164,13 +164,10 @@ impl Subject {
                     rows.push(row(items));
                 }
                 if let Some(usage) = usage {
+                    let (pc, netmap) = usage.percentages();
                     rows.push(row(vec![
-                        glyph(0xe950, format!("{:.0}%", 100.0 * usage.pc), "CPU"),
-                        item(
-                            Icon::NetMap,
-                            format!("{:.1}%", 100.0 * usage.netmap),
-                            "by NetMap",
-                        ),
+                        glyph(0xe950, pc, "CPU"),
+                        item(Icon::NetMap, netmap, "by NetMap"),
                     ]));
                 }
             }

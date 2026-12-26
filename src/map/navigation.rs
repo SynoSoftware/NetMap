@@ -54,6 +54,13 @@ pub enum Capture {
     Release,
 }
 
+/// How much closer the map comes with one step of a zoom.
+const ZOOM_STEP: f64 = 1.25;
+
+fn zoom_factor(steps: f64) -> f32 {
+    ZOOM_STEP.powf(steps) as f32
+}
+
 #[derive(Default)]
 pub struct Navigation {
     drag: Drag,
@@ -78,7 +85,6 @@ struct Grip {
     drag: Vector2,
     point: Vector2,
     center: Vector2,
-    ratio: f32,
 }
 
 impl Grip {
@@ -131,7 +137,6 @@ impl Navigation {
                     drag,
                     point: view.to_map(start),
                     center: view.center,
-                    ratio: view.ratio,
                 });
             }
             Input::Move {
@@ -141,11 +146,8 @@ impl Navigation {
                 if !left_down && !matches!(self.drag, Drag::Idle) {
                     return self.end(view, true);
                 }
-                match &mut self.drag {
+                self.drag = match std::mem::take(&mut self.drag) {
                     Drag::Pressed(grip) if grip.drags(position) => {
-                        let Drag::Pressed(grip) = std::mem::take(&mut self.drag) else {
-                            unreachable!()
-                        };
                         self.generation += 1;
                         self.drag = Drag::Capturing {
                             id: self.generation,
@@ -154,28 +156,30 @@ impl Navigation {
                         };
                         return Capture::Acquire(self.generation);
                     }
-                    Drag::Capturing {
-                        position: latest, ..
-                    } => *latest = position,
-                    Drag::Panning(grip) => grip.pull(view, position),
-                    _ => {}
-                }
+                    Drag::Capturing { id, grip, .. } => Drag::Capturing { id, grip, position },
+                    Drag::Panning(grip) => {
+                        grip.pull(view, position);
+                        Drag::Panning(grip)
+                    }
+                    drag => drag,
+                };
             }
-            Input::Captured { id, success } => {
+            Input::Captured { id, success } => match std::mem::take(&mut self.drag) {
                 // Native capture may dispatch messages. Accept its completion only
                 // while the same pending transition still owns the drag.
-                if !matches!(self.drag, Drag::Capturing { id: pending, .. } if pending == id) {
-                    return Capture::Keep;
+                Drag::Capturing {
+                    id: pending,
+                    grip,
+                    position,
+                } if pending == id => {
+                    if !success {
+                        return Capture::Release;
+                    }
+                    grip.pull(view, position);
+                    self.drag = Drag::Panning(grip);
                 }
-                let Drag::Capturing { grip, position, .. } = std::mem::take(&mut self.drag) else {
-                    unreachable!()
-                };
-                if !success {
-                    return Capture::Release;
-                }
-                grip.pull(view, position);
-                self.drag = Drag::Panning(grip);
-            }
+                drag => self.drag = drag,
+            },
             Input::Release(position) => {
                 if let Drag::Panning(grip) = &self.drag {
                     grip.pull(view, position);
@@ -190,7 +194,7 @@ impl Navigation {
             }
             Input::Zoom { steps, anchor } => {
                 self.end(view, false);
-                view.zoom_at(1.25f64.powf(steps) as f32, anchor);
+                view.zoom_at(zoom_factor(steps), anchor);
                 return Capture::Release;
             }
             Input::Reveal(point) => {
@@ -201,8 +205,8 @@ impl Navigation {
             Input::Command(command) if Self::available(view, command) => {
                 self.end(view, false);
                 match command {
-                    Command::ZoomIn => view.zoom_at(1.25, view.offset),
-                    Command::ZoomOut => view.zoom_at(0.8, view.offset),
+                    Command::ZoomIn => view.zoom_at(zoom_factor(1.0), view.offset),
+                    Command::ZoomOut => view.zoom_at(zoom_factor(-1.0), view.offset),
                     Command::Fit => view.fit(),
                     Command::Pan(direction) => {
                         let delta = match direction {
@@ -224,7 +228,7 @@ impl Navigation {
     fn end(&mut self, view: &mut Viewport, cancel: bool) -> Capture {
         let previous = std::mem::take(&mut self.drag);
         if cancel && let Drag::Panning(grip) = previous {
-            view.restore(grip.center, grip.ratio);
+            view.set_view(view.zoom, grip.center);
         }
         Capture::Release
     }

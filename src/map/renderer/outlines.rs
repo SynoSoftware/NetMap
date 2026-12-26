@@ -26,7 +26,10 @@ use super::{
 };
 use crate::{
     geography::{Country, World},
-    map::{Appearance, Palette, viewport::Viewport},
+    map::{
+        Appearance, Palette,
+        viewport::{Viewport, whole_turns},
+    },
 };
 
 // A border's opacity follows its width error, so it looks right further from
@@ -354,9 +357,8 @@ impl Shape {
                 continue;
             }
             let bounds = Extent::of(&ring);
-            let shift = 360.0
-                * (-((bounds.low.X + bounds.high.X) / 2.0 - meridian) / 360.0).round_ties_even()
-                - meridian;
+            let middle = (bounds.low.X + bounds.high.X) / 2.0;
+            let shift = whole_turns(middle, meridian) - meridian;
             let placed = place(&ring, shift);
             outline.extent = outline.extent.with(Extent::of(&placed));
             if placed.len() < 3 {
@@ -447,12 +449,7 @@ impl Outline {
         let shift = 360.0 * turn as f32;
         let own_window = window.moved(-shift);
         let turns = (-1..=1)
-            .filter(|other| {
-                self.shape
-                    .extent
-                    .moved(360.0 * *other as f32)
-                    .overlaps(window)
-            })
+            .filter(|&other| self.shape.extent.shows(window, other))
             .count();
         let clip = if turns > 1 || own_window.contains(self.shape.extent) {
             None

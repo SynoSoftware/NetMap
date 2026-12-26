@@ -173,15 +173,10 @@ impl Viewport {
         f64::from(latitude.clamp(-limit, limit)).to_radians().cos() as f32
     }
 
-    fn set_view(&mut self, zoom: f32, center: Vector2) {
+    pub(super) fn set_view(&mut self, zoom: f32, center: Vector2) {
         self.center = Vector2::new(wrap(center.X, 0.0), center.Y);
         self.zoom = zoom;
         self.ratio = self.ratio(zoom, center.Y);
-    }
-
-    pub(super) fn restore(&mut self, center: Vector2, ratio: f32) {
-        self.center = center;
-        self.ratio = ratio;
     }
 
     /// Zooms and keeps the place at `anchor` where it is, even when that leaves
@@ -268,7 +263,12 @@ pub fn project(point: Point, meridian: f32) -> Vector2 {
 }
 
 pub fn wrap(longitude: f32, center: f32) -> f32 {
-    longitude + 360.0 * ((center - longitude) / 360.0).round_ties_even()
+    longitude + whole_turns(longitude, center)
+}
+
+/// The whole turns, in degrees, that bring a longitude nearest to `center`.
+pub(super) fn whole_turns(longitude: f32, center: f32) -> f32 {
+    360.0 * ((center - longitude) / 360.0).round_ties_even()
 }
 
 #[cfg(test)]

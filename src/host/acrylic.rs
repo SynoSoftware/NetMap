@@ -296,7 +296,7 @@ impl Surface {
         // SAFETY: Reads process-independent system colours.
         let system = |index| COLORREF(unsafe { GetSysColor(SYS_COLOR_INDEX(index)) });
         let colors = appearance.colors();
-        let dark = colors.background.r < 0.5;
+        let dark = colors.dark();
         if appearance.contrast.is_some() {
             use windows::Win32::Graphics::Gdi::{
                 COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,

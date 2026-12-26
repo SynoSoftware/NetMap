@@ -133,6 +133,16 @@ pub struct Rates {
 }
 
 impl Rates {
+    /// Adds them to a sum that is none until something was measured.
+    pub fn add_to(self, sum: &mut Option<Self>) {
+        let sum = sum.get_or_insert(Self {
+            received: 0.0,
+            sent: 0.0,
+        });
+        sum.received += self.received;
+        sum.sent += self.sent;
+    }
+
     pub fn total(self) -> f64 {
         self.received + self.sent
     }
