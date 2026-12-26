@@ -89,6 +89,8 @@ fn journey(host: &Host, mode: Mode) -> Result<()> {
     }
     let initial = read(host, work::Read::Load)?;
     usable(&initial)?;
+    // The server has newer data, so NetMap can download it.
+    facts::outdate_cities(&host.app);
     match mode {
         Mode::Rollback => rollback(host, initial),
         Mode::Fallback => fallback(host, initial.report.version),
@@ -254,7 +256,7 @@ fn usable(read: &work::Readback) -> Result<()> {
 }
 
 fn finish_city(host: &Host) -> Result<()> {
-    wait_for(host, || Ok(host.app.can_download_city().then_some(())))
+    wait_for(host, || Ok(host.app.can_update_city().then_some(())))
 }
 
 fn wait_for<T>(host: &Host, mut ready: impl FnMut() -> Result<Option<T>>) -> Result<T> {

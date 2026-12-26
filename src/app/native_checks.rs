@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     connections::{Bytes, Endpoint, Life, Observation, ObservationId, Snapshot, Tuple, Window},
     geography::{Point, World},
-    geolocation::Location,
+    geolocation::{Availability, Location},
     map::model::{Located, Model},
 };
 use std::collections::HashMap;
@@ -98,6 +98,17 @@ pub(crate) fn location_report(app: &Application) -> Option<crate::geolocation::R
 
 pub(crate) fn origin_point(app: &Application) -> Option<Point> {
     app.origin.borrow().point(app.map.world().as_deref())
+}
+
+/// Gives the answer of a server that has newer data than this PC.
+pub(crate) fn outdate_cities(app: &Application) {
+    if let Some(Report {
+        cities: Availability::Ready { month },
+        ..
+    }) = location_report(app)
+    {
+        app.accept_reply(work::Reply::CityOutdated(month), Instant::now());
+    }
 }
 
 pub(crate) fn city_failed(app: &Application) -> bool {

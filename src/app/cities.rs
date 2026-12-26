@@ -94,15 +94,13 @@ impl Cities {
         }
     }
 
-    pub fn can_download(&self, report: Option<&Report>) -> bool {
-        report.is_some() && !matches!(self.download, Download::Running(_))
-    }
-
-    /// Whether there is data to get: any while there is none, and then only
-    /// newer data.
+    /// Whether a download can start: of any data while there is none, and then
+    /// only of newer data.
     pub fn can_update(&self, report: Option<&Report>) -> bool {
         let month = month(report);
-        self.can_download(report) && (month.is_none() || self.outdated.as_deref() == month)
+        report.is_some()
+            && !matches!(self.download, Download::Running(_))
+            && (month.is_none() || self.outdated.as_deref() == month)
     }
 
     /// Whether NetMap gets the missing data by itself now.
@@ -177,7 +175,7 @@ mod tests {
         // A network change leaves a download that runs alone.
         cities.started();
         cities.network_changed();
-        assert!(!cities.can_download(Some(&missing)));
+        assert!(!cities.can_update(Some(&missing)));
     }
 
     #[test]

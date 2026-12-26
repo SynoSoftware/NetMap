@@ -658,12 +658,6 @@ impl Application {
         }
     }
 
-    pub fn can_download_city(&self) -> bool {
-        self.cities
-            .borrow()
-            .can_download(self.locations.borrow().as_ref())
-    }
-
     pub fn can_update_city(&self) -> bool {
         self.cities
             .borrow()
@@ -697,7 +691,7 @@ impl Application {
     }
 
     pub fn download_city(&self) {
-        if !self.can_download_city() {
+        if !self.can_update_city() {
             return;
         }
         let result =
