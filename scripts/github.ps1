@@ -55,10 +55,16 @@ try {
     if (($result.jobs | Where-Object name -EQ 'build').conclusion -eq 'success') {
         gh run download $run --repo $repo --name netmap --dir $temporary
         $program = Join-Path $directory 'netmap.exe'
-        Copy-ProjectAssets -Destination (Join-Path $directory 'assets') -AllowMissing
-        # Windows lets a running program be renamed, but not replaced.
+        # A running program holds its assets, so the ones it holds stay as they are.
+        Copy-ProjectAssets -Destination (Join-Path $directory 'assets') -AllowMissing `
+            -ErrorAction SilentlyContinue -ErrorVariable held
+        foreach ($problem in $held) { Write-Warning $problem.Exception.Message }
+        # Windows lets a running program be renamed, but not replaced or deleted.
+        # Each earlier one goes once it no longer runs.
+        Remove-Item -Path (Join-Path $directory 'netmap-previous*.exe') -ErrorAction Ignore
         if (Test-Path -LiteralPath $program) {
-            Move-Item -LiteralPath $program -Destination (Join-Path $directory 'netmap-previous.exe') -Force
+            $previous = "netmap-previous-$([DateTime]::UtcNow.Ticks).exe"
+            Move-Item -LiteralPath $program -Destination (Join-Path $directory $previous)
         }
         Move-Item -LiteralPath (Join-Path $temporary 'netmap.exe') -Destination $program
         Write-Host "Program: $program"
