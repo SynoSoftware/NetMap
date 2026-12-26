@@ -413,8 +413,8 @@ impl Host {
             crate::app::MEASURE_CONNECTIONS,
             self.app.capturing(),
         ));
-        if let Some(label) = self.app.city_command() {
-            items.push(command(ids::IDM_GET_CITY, label, false));
+        if self.app.can_update_city() {
+            items.push(command(ids::IDM_GET_CITY, crate::app::UPDATE_CITIES, false));
         }
         items.extend([menu::Item::Separator, command(ids::IDM_EXIT, "Exit", false)]);
         if let Err(error) = menu::open(

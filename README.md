@@ -13,8 +13,8 @@ Windows, straight behind the icons. When the person starts it, the map also open
 in its window. Both show the same map, and closing the window leaves the desktop
 as it is.
 NetMap ships country data and downloads city data (about 60 MB, from DB-IP) when
-it has none. Until then the map shows countries. When the city data is more than
-a month old, the menu also offers Update city data.
+it has none. Until then the map shows countries. When DB-IP has newer data, the
+menu enables Update city data.
 Arcs lead from this PC to the places it talks to. A thicker arc carries more
 traffic; its color shows whether this PC mostly receives or sends. The speeds and
 the connection and country counts stand in the corner.

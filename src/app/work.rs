@@ -107,6 +107,8 @@ pub enum Reply {
     },
     World(io::Result<Arc<World>>),
     Locations(Report),
+    /// The server has newer city data than that of this month.
+    CityOutdated(Box<str>),
     CityProgress(Phase),
     CityFinished(std::result::Result<(), dataset::Error>),
 }
@@ -512,6 +514,18 @@ impl Work {
         if let Some(changes) = &self.appearance {
             let _ = changes.try_send(());
         }
+    }
+
+    /// Asks the server for newer city data than that of `month`. Nobody asked
+    /// for this, so a failure stays silent, and the caller asks again later.
+    pub fn check_city(&mut self, month: Box<str>, endpoint: HWND) -> io::Result<()> {
+        let cancelled = Arc::clone(&self.cancelled);
+        let reporter = self.reporter(endpoint);
+        self.spawn("NetMap city check", move || {
+            if matches!(dataset::is_newer(&month, &cancelled), Ok(true)) {
+                reporter.send(Reply::CityOutdated(month));
+            }
+        })
     }
 
     /// The caller starts one at a time.

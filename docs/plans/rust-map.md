@@ -1202,11 +1202,12 @@ place, or choosing it with the arrow keys, shows its facts in a small card.
 
 The map shows places in Cities detail. NetMap ships country data, which places
 each connection in its country until there is city data. It downloads the city
-data by itself when it has none, and again after a failure when the network changes. The menu
-then also offers Get city data. Once the data is more than a month old, the menu
-offers Update city data. While data arrives, the line under the speeds shows the
-progress in place of the counts. The screen saver never downloads. Countries
-detail stays available in the preferences file.
+data by itself when it has none, and again after a failure when the network
+changes. Update city data in the menu is enabled while there is no city data, and
+when the server has a newer month. NetMap asks the server for that once an hour,
+and only when a month has begun that the data is not from. While data arrives, the
+line under the speeds shows the progress in place of the counts. The screen saver
+never downloads. Countries detail stays available in the preferences file.
 
 A compact summary reports observed connections, those transferring measured
 bytes and those with map locations. Its scope is the accepted whole-PC snapshot;

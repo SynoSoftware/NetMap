@@ -3,7 +3,7 @@ use std::{
     path::PathBuf,
     rc::Rc,
     sync::Arc,
-    time::{Duration, Instant, SystemTime},
+    time::{Duration, Instant},
 };
 use windows::{
     Win32::{
@@ -18,7 +18,7 @@ use crate::{
     geography::World,
     geolocation::{
         Availability, Report,
-        dataset::{Error as DatasetError, Phase},
+        dataset::{self, Error as DatasetError, Phase},
     },
     host,
     map::{Frame, Map, SpeedCorner, Update, model::DestinationKey},
@@ -36,6 +36,8 @@ mod status;
 mod storage;
 pub(crate) mod work;
 pub const REFRESH_MESSAGE: u32 = WM_APP + 2;
+/// The command that gets the newest city data.
+pub const UPDATE_CITIES: &str = "Update city data";
 /// The command that starts the measurement with administrator rights. Setup's
 /// checkbox has the same words.
 pub const MEASURE_CONNECTIONS: &str = "Show traffic for each connection";
@@ -61,6 +63,9 @@ pub struct Application {
     city: RefCell<City>,
     /// Whether NetMap gets missing city data by itself.
     completes_cities: Cell<bool>,
+    /// The month of the city data that the server has newer data for.
+    outdated_cities: RefCell<Option<Box<str>>>,
+    cities_checked: Cell<Option<Instant>>,
     settings: RefCell<settings::Settings>,
     origin: RefCell<origin::Origin>,
     origin_timer: Cell<Option<Instant>>,
@@ -278,6 +283,8 @@ impl Application {
             locations: RefCell::new(None),
             city: RefCell::new(City::Idle),
             completes_cities: Cell::new(false),
+            outdated_cities: RefCell::new(None),
+            cities_checked: Cell::new(None),
             settings: RefCell::new(settings::Settings::default()),
             origin: RefCell::new(origin::Origin::default()),
             origin_timer: Cell::new(None),
@@ -470,6 +477,9 @@ impl Application {
                     self.locations.replace(Some(report));
                 }
             }
+            work::Reply::CityOutdated(month) => {
+                self.outdated_cities.replace(Some(month));
+            }
             work::Reply::CityProgress(phase) => {
                 self.city.replace(City::Running(phase));
             }
@@ -513,6 +523,7 @@ impl Application {
             }
         }
         self.complete_cities();
+        self.check_cities(now);
         redraw |= self.map.set_note(&self.city_status().unwrap_or_default());
         self.prepare_scene();
         self.refresh_presentation(redraw);
@@ -708,8 +719,8 @@ impl Application {
         }
         if let City::Failed(error) = &*self.city.borrow() {
             let mut text = error.clone();
-            if let Some(command) = self.city_command() {
-                text += &format!("\nTo try again, open the menu and select {command}.");
+            if self.can_update_city() {
+                text += &format!("\nTo try again, open the menu and select {UPDATE_CITIES}.");
             }
             return Some(Problem {
                 title: "City data couldn't be downloaded",
@@ -844,28 +855,47 @@ impl Application {
         }
     }
 
+    /// The month of the city data in use.
+    fn city_month(&self) -> Option<Box<str>> {
+        match &self.locations.borrow().as_ref()?.cities {
+            Availability::Ready { month } => Some(month.clone()),
+            _ => None,
+        }
+    }
+
     fn has_cities(&self) -> bool {
-        self.locations
-            .borrow()
-            .as_ref()
-            .is_some_and(|report| matches!(report.cities, Availability::Ready { .. }))
+        self.city_month().is_some()
     }
 
     pub fn can_download_city(&self) -> bool {
         self.locations.borrow().is_some() && !matches!(*self.city.borrow(), City::Running(_))
     }
 
-    /// The command that gets city data, when there is something to get.
-    pub fn city_command(&self) -> Option<&'static str> {
-        if !self.can_download_city() {
-            None
-        } else if !self.has_cities() {
-            Some("Get city data")
-        } else {
-            let locations = self.locations.borrow();
-            let outdated = locations.as_ref()?.cities.outdated(SystemTime::now());
-            outdated.then_some("Update city data")
+    /// Whether there is city data to get: any while there is none, and then only
+    /// newer data.
+    pub fn can_update_city(&self) -> bool {
+        let month = self.city_month();
+        self.can_download_city() && (month.is_none() || *self.outdated_cities.borrow() == month)
+    }
+
+    /// Asks the server for newer city data, once an hour while the calendar
+    /// allows some and none is known.
+    fn check_cities(&self, now: Instant) {
+        const PAUSE: Duration = Duration::from_hours(1);
+        let Some(month) = self.city_month() else {
+            return;
+        };
+        let recent = |checked| now.saturating_duration_since(checked) < PAUSE;
+        if !self.completes_cities.get()
+            || self.outdated_cities.borrow().as_ref() == Some(&month)
+            || self.cities_checked.get().is_some_and(recent)
+            || !dataset::may_be_newer(&month)
+        {
+            return;
         }
+        self.cities_checked.set(Some(now));
+        // Without a free worker, it asks an hour later.
+        let _ = self.work.borrow_mut().check_city(month, self.wake.get());
     }
 
     /// Lets NetMap get missing city data by itself, now and after a failure
@@ -1100,37 +1130,38 @@ mod tests {
     #[test]
     fn the_map_and_the_menu_say_what_the_city_data_needs() {
         let app = Application::new();
-        assert_eq!(app.city_command(), None);
+        assert!(!app.can_update_city());
         let report = |cities| {
             app.locations.replace(Some(Report { version: 1, cities }));
         };
         report(Availability::Missing);
-        assert_eq!(app.city_command(), Some("Get city data"));
+        assert!(app.can_update_city());
         app.city.replace(City::Running(Phase::Downloading {
             bytes: 45,
             total: Some(100),
         }));
-        assert_eq!(app.city_command(), None);
+        assert!(!app.can_update_city());
         assert_eq!(app.city_status().unwrap(), "Getting city data · 45%");
         app.city.replace(City::Failed("Disk is full".into()));
-        assert_eq!(app.city_command(), Some("Get city data"));
+        assert!(app.can_update_city());
         assert_eq!(app.city_status(), None);
         assert_eq!(
             app.problem().unwrap().text,
-            "Disk is full\nTo try again, open the menu and select Get city data."
+            "Disk is full\nTo try again, open the menu and select Update city data."
         );
 
         // An update that fails leaves the old data in use.
         report(Availability::Ready {
             month: "2024-10".into(),
-            built: SystemTime::UNIX_EPOCH,
         });
-        assert_eq!(app.city_command(), Some("Update city data"));
+        assert!(!app.can_update_city());
+        app.accept_reply(work::Reply::CityOutdated("2024-10".into()), Instant::now());
+        assert!(app.can_update_city());
         assert_eq!(app.city_status(), None);
+        // An update that arrived answers what the server said about the old data.
         report(Availability::Ready {
             month: "2026-12".into(),
-            built: SystemTime::now(),
         });
-        assert_eq!(app.city_command(), None);
+        assert!(!app.can_update_city());
     }
 }

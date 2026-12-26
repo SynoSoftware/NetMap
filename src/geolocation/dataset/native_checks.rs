@@ -81,12 +81,7 @@ pub(crate) fn candidate(
 ) -> Result<Candidate, Error> {
     check_cancel(cancelled)?;
     std::fs::create_dir_all(directory)?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_nanos();
-    let path = directory.join(format!("city-{}-{stamp}.mmdb.tmp", std::process::id()));
-    let (mut output, candidate) = Candidate::create(path)?;
+    let (candidate, mut output) = Candidate::create(directory.join(UNPACKED))?;
     let mut input = File::open(source)?;
     let mut buffer = [0u8; 65536];
     let mut total = 0u64;
@@ -166,7 +161,7 @@ pub(crate) fn withdraw(geo: &mut Geolocation, directory: &Path) -> io::Result<()
     // mapping before renaming the owned file, then real load reports Missing.
     drop(std::mem::take(&mut geo.cities));
     std::fs::rename(
-        directory.join("city.mmdb"),
+        directory.join(CURRENT),
         directory.join("city-withdrawn.evidence"),
     )
 }

@@ -11,7 +11,6 @@ use std::{
     net::IpAddr,
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime},
 };
 use windows::Win32::{
     Foundation::{FILETIME, SYSTEMTIME},
@@ -23,6 +22,9 @@ pub mod dataset;
 
 const CITIES: &str = "DBIP-City-Lite";
 const COUNTRIES: &str = "DBIP-Country-Lite";
+/// The city data in use, and the earlier data while newer replaces it.
+const CURRENT: &str = "city.mmdb";
+const BACKUP: &str = "city.mmdb.backup";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Location {
@@ -35,17 +37,8 @@ pub struct Location {
 #[derive(Clone, Debug)]
 pub enum Availability {
     Missing,
-    Ready { month: Box<str>, built: SystemTime },
+    Ready { month: Box<str> },
     Failed(String),
-}
-
-impl Availability {
-    /// Whether DB-IP has a newer month. It publishes on the first of each one.
-    pub fn outdated(&self, now: SystemTime) -> bool {
-        const LONGEST_MONTH: Duration = Duration::from_hours(32 * 24);
-        matches!(self, Self::Ready { built, .. }
-            if now.duration_since(*built).is_ok_and(|age| age > LONGEST_MONTH))
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -110,10 +103,12 @@ impl Database {
         if reader.metadata().database_type != kind || reader.metadata().build_epoch == 0 {
             return Err(invalid("The data is of another type."));
         }
+        // DB-IP builds a month's data in its first hours. A day later it is that
+        // month also when the build began just before midnight.
         let ticks = reader
             .metadata()
             .build_epoch
-            .checked_add(11_644_473_600)
+            .checked_add(11_644_473_600 + 24 * 60 * 60)
             .and_then(|seconds| seconds.checked_mul(10_000_000))
             .ok_or_else(|| invalid("The data has no valid date."))?;
         let time = FILETIME {
@@ -137,7 +132,6 @@ impl Database {
     fn availability(&self) -> Availability {
         Availability::Ready {
             month: self.month.clone(),
-            built: SystemTime::UNIX_EPOCH + Duration::from_secs(self.reader.metadata().build_epoch),
         }
     }
 }
@@ -212,57 +206,21 @@ fn load(path: &Path, kind: &str) -> Dataset {
 }
 
 fn load_city(directory: &Path) -> Dataset {
-    let current = load(&directory.join("city.mmdb"), CITIES);
+    let current = load(&directory.join(CURRENT), CITIES);
     if matches!(current, Dataset::Ready(_)) {
         return current;
     }
-    // A prior process can end between replacement and reader reopening. An
-    // independently flushed backup remains usable even when its restore was
-    // blocked; validate it through the same reader and retain its actual path.
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return current;
-    };
-    let mut backups = entries
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let name = entry.file_name();
-            let name = name.to_str()?;
-            let stamp = name
-                .strip_prefix("city-")?
-                .strip_suffix(".mmdb.backup")?
-                .rsplit_once('-')?
-                .1
-                .parse::<u128>()
-                .ok()?;
-            Some((stamp, entry.path()))
-        })
-        .collect::<Vec<_>>();
-    backups.sort_unstable_by_key(|(stamp, _)| std::cmp::Reverse(*stamp));
-    for (_, path) in backups {
-        if let ready @ Dataset::Ready(_) = load(&path, CITIES) {
-            return ready;
-        }
+    // NetMap can end between the replacement and the check that the new file
+    // opens. The earlier data is then still in the backup.
+    match load(&directory.join(BACKUP), CITIES) {
+        backup @ Dataset::Ready(_) => backup,
+        _ => current,
     }
-    current
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn data_is_outdated_once_the_next_month_is_out() {
-        let built = SystemTime::UNIX_EPOCH + Duration::from_hours(24 * 20_000);
-        let ready = Availability::Ready {
-            month: "2024-10".into(),
-            built,
-        };
-        assert!(!ready.outdated(built + Duration::from_hours(24 * 31)));
-        assert!(ready.outdated(built + Duration::from_hours(24 * 33)));
-        // A clock behind the data, and data that is not there, need no update.
-        assert!(!ready.outdated(SystemTime::UNIX_EPOCH));
-        assert!(!Availability::Missing.outdated(built));
-    }
 
     #[test]
     fn countries_serve_while_there_is_no_city_data() {

@@ -9,8 +9,8 @@ See where in the world your PC connects, live on a map that can also be your des
 - **See your connections at a glance.** Lines lead from your PC to the cities it talks to. A thicker line carries more traffic, and its color shows whether you mostly receive or send.
 - **Know your speed.** The corner shows your download and upload speed, and how many connections and countries there are now.
 - **Take a closer look.** Scroll to zoom, and point at a city for its details. Press Esc to close the window. The NetMap icon on the taskbar opens it again.
-- **See countries at once, and cities soon after.** The city data downloads by itself. When it is more than a month old, the menu offers **Update city data**.
 - **Decide what NetMap may see.** You always see your total speed. The traffic of each connection, and some connections, need administrator rights. You choose in Setup.
+- **See countries at once, and cities soon after.** The city data downloads by itself. When there is newer data, select **Update city data** in the menu.
 
 ### On your desktop
 
