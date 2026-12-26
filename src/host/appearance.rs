@@ -12,10 +12,7 @@ use windows::core::BOOL;
 impl Host {
     pub(super) fn refresh_appearance(&self) {
         if refresh(&self.app) {
-            self.apply_map_update(crate::map::Update {
-                changed: true,
-                capture: self.app.map.capture(),
-            });
+            self.redraw_map();
         }
         self.refresh_native_appearance();
     }
@@ -38,10 +35,7 @@ impl Host {
             }
             self.refresh_menu();
             if self.app.map.set_appearance(appearance) {
-                self.apply_map_update(crate::map::Update {
-                    changed: true,
-                    capture: self.app.map.capture(),
-                });
+                self.redraw_map();
             }
         }
     }

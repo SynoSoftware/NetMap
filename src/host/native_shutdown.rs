@@ -151,9 +151,7 @@ fn next_message(host: &Host, closing: bool) -> Result<()> {
         if result < 0 {
             return Err(Error::from_thread());
         }
-        if !host.navigation_key(&message)
-            && !IsDialogMessageW(host.window.get(), &message).as_bool()
-        {
+        if !host.navigation_key(&message) {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }

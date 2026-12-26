@@ -5,6 +5,7 @@
 use super::{
     accessibility::Accessibility,
     acrylic::{self, Buffers, Canvas, Font, Surface, scale},
+    hosting,
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -765,7 +766,7 @@ unsafe extern "system" fn menu_proc(
             }
             WM_KEYDOWN if menu.key(wparam.0 as u16) => return LRESULT(0),
             WM_MOUSEMOVE => {
-                menu.point_off(i32::from((lparam.0 >> 16) as i16));
+                menu.point_off(hosting::point(lparam.0).y);
                 return LRESULT(0);
             }
             WM_ACTIVATE if wparam.0 as u32 & 0xffff == WA_INACTIVE => {

@@ -35,10 +35,7 @@ impl Host {
 
     pub(super) fn set_help(&self, help: Option<Help>) {
         if self.app.map.set_help(help) {
-            self.apply_map_update(Update {
-                changed: true,
-                capture: self.app.map.capture(),
-            });
+            self.redraw_map();
         }
     }
 
@@ -148,6 +145,14 @@ impl Host {
         self.focus_map();
     }
 
+    /// Draws the map again after something that it shows changed.
+    pub(super) fn redraw_map(&self) {
+        self.apply_map_update(Update {
+            changed: true,
+            capture: self.app.map.capture(),
+        });
+    }
+
     pub(super) fn apply_map_update(&self, update: Update) {
         self.app.prepare_scene();
         if update.changed {
@@ -167,7 +172,8 @@ impl Host {
             unsafe {
                 let _ = InvalidateRect(Some(map), None, false);
             }
-            self.refresh_status();
+            self.describe_map();
+            self.refresh_card();
             if self.map_window.get() != map {
                 return;
             }
@@ -200,21 +206,54 @@ impl Host {
             // Captured mouse input does not generate WM_SETCURSOR. Change the
             // cursor here as well, only while this map owns the pointer.
             let mut point = POINT::default();
-            if (GetCapture() == map
+            if GetCapture() == map
                 || (GetCapture().is_invalid()
                     && GetCursorPos(&mut point).is_ok()
-                    && WindowFromPoint(point) == map))
-                && let Ok(cursor) = LoadCursorW(
-                    None,
-                    if self.app.map.panning() {
-                        IDC_SIZEALL
-                    } else {
-                        IDC_ARROW
-                    },
-                )
+                    && WindowFromPoint(point) == map)
             {
+                self.show_cursor();
+            }
+        }
+    }
+
+    /// Gives the pointer the shape for what it does on the map.
+    fn show_cursor(&self) {
+        let shape = if self.app.map.panning() {
+            IDC_SIZEALL
+        } else {
+            IDC_ARROW
+        };
+        // SAFETY: Use stock cursors; Windows owns their lifetime.
+        unsafe {
+            if let Ok(cursor) = LoadCursorW(None, shape) {
                 SetCursor(Some(cursor));
             }
+        }
+    }
+
+    /// Points at what is under the pointer after a mouse move without a button.
+    fn follow_pointer(&self, window: HWND, lparam: LPARAM) {
+        // SAFETY: Native leave tracking belongs to this live child.
+        unsafe {
+            let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: window,
+                ..Default::default()
+            });
+        }
+        let mut at = hosting::point(lparam.0);
+        // SAFETY: Maps a point of our live window to the screen.
+        unsafe {
+            let _ = ClientToScreen(window, &mut at);
+        }
+        // Windows repeats a mouse move when a window, such as the card, appears
+        // near a still pointer. Only a real move points.
+        if self.pointer.replace(at) != at || self.pointing.get() {
+            self.pointing.set(true);
+            self.app
+                .hover_map(Some(self.map_point(window, lparam, false)));
+            self.refresh_card();
         }
     }
 
@@ -397,21 +436,8 @@ impl Host {
             }
             WM_CANCELMODE | WM_KILLFOCUS => Some(Input::Cancel),
             WM_CAPTURECHANGED if lparam.0 != window.0 as isize => Some(Input::Cancel),
-            WM_GETDLGCODE => return Some(LRESULT(DLGC_WANTARROWS as isize)),
             WM_SETCURSOR if lparam.0 as u16 == HTCLIENT as u16 => {
-                // SAFETY: Use stock cursors; Windows owns their lifetime.
-                unsafe {
-                    if let Ok(cursor) = LoadCursorW(
-                        None,
-                        if self.app.map.panning() {
-                            IDC_SIZEALL
-                        } else {
-                            IDC_ARROW
-                        },
-                    ) {
-                        SetCursor(Some(cursor));
-                    }
-                }
+                self.show_cursor();
                 return Some(LRESULT(1));
             }
             WM_CONTEXTMENU => {
@@ -422,36 +448,20 @@ impl Host {
         };
         input.map(|input| {
             let before = self.app.map.viewport();
+            let panning = self.app.map.panning();
             let update = self.app.map.input(input);
             let view = self.app.map.viewport();
             if message == WM_MOUSEMOVE && !self.app.map.pressed() {
-                // SAFETY: Native leave tracking belongs to this live child.
-                unsafe {
-                    let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: window,
-                        ..Default::default()
-                    });
-                }
-                let mut at = hosting::point(lparam.0);
-                // SAFETY: Maps a point of our live window to the screen.
-                unsafe {
-                    let _ = ClientToScreen(window, &mut at);
-                }
-                // Windows repeats a mouse move when a window, such as the card,
-                // appears near a still pointer. Only a real move points.
-                if self.pointer.replace(at) != at || self.pointing.get() {
-                    self.pointing.set(true);
-                    self.app
-                        .hover_map(Some(self.map_point(window, lparam, false)));
-                    self.refresh_card();
-                }
+                self.follow_pointer(window, lparam);
             } else if view != before {
                 // The place under the pointer has moved away.
                 self.app.hover_map(None);
             }
             self.apply_map_update(update);
+            if panning && !self.app.map.panning() {
+                // The last step often changes nothing, so no update described it.
+                self.describe_map();
+            }
             LRESULT(0)
         })
     }

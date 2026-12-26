@@ -21,7 +21,6 @@ mod appearance;
 mod card;
 mod covering;
 pub(crate) mod desktop;
-mod fullscreen;
 mod hosting;
 pub(crate) mod ids;
 pub(crate) mod instance;
@@ -61,13 +60,13 @@ struct Host {
     app: Rc<Application>,
     window: Cell<HWND>,
     map_window: Cell<HWND>,
-    fullscreen: RefCell<Option<fullscreen::Windowed>>,
+    /// The window's earlier place while the person moves the map on the desktop.
+    moving: Cell<Option<moving::Windowed>>,
     card: OnceCell<card::Card>,
     /// The pointer's last screen point on the map.
     pointer: Cell<windows::Win32::Foundation::POINT>,
     /// Whether the pointer, and not the keyboard, chose the pointed place.
     pointing: Cell<bool>,
-    restore_maximized: Cell<bool>,
     activity: RefCell<Option<activity::Activity>>,
     foreground: RefCell<Option<activity::Foreground>>,
     saver_covered: Cell<bool>,
@@ -101,18 +100,16 @@ struct Host {
 
 /// `opens` shows the map in its window first, also when it is the background.
 pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
-    let _apartment =
-        accessibility::Apartment::new(windows::Win32::System::Com::COINIT_APARTMENTTHREADED)?;
+    let _apartment = shell_apartment()?;
     let host = Box::new(Host {
         accessibility: Rc::new(accessibility::Accessibility::new()?),
         app,
         window: Cell::new(HWND::default()),
         map_window: Cell::new(HWND::default()),
-        fullscreen: RefCell::new(None),
+        moving: Cell::new(None),
         card: OnceCell::new(),
         pointer: Cell::default(),
         pointing: Cell::new(false),
-        restore_maximized: Cell::new(false),
         activity: RefCell::new(None),
         foreground: RefCell::new(None),
         saver_covered: Cell::new(false),
@@ -193,7 +190,7 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
                 Default::default(),
                 map_class.lpszClassName,
                 w!("Network map"),
-                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS,
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
                 0,
                 0,
                 1,
@@ -217,39 +214,15 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
                 return Ok(());
             }
             #[cfg(test)]
-            if native_broker::requested() {
-                return native_broker::exercise(&host);
-            }
-            #[cfg(test)]
-            if native_dataset::requested() {
-                return native_dataset::exercise(&host);
-            }
-            #[cfg(test)]
-            if native_dynamics::requested() {
-                return native_dynamics::exercise(&host);
-            }
-            #[cfg(test)]
-            if native_desktop::requested() {
-                return native_desktop::exercise(&host);
-            }
-            #[cfg(test)]
-            if native_foreground::requested() {
-                return native_foreground::exercise(&host);
-            }
-            #[cfg(test)]
-            if native_lifetime::requested() {
-                return native_lifetime::exercise(&host);
-            }
-            #[cfg(test)]
-            if native_shutdown::requested() {
-                return native_shutdown::exercise(&host);
+            if let Some(result) = native_check(&host) {
+                return result;
             }
             host.app.allow_city_download();
             host.app
                 .load_world()
                 .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
             host.may_measure.set(true);
-            host.refresh_status();
+            host.describe_map();
             Ok(())
         })();
         if let Err(error) = initialization {
@@ -269,9 +242,6 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
             if host.navigation_key(&message) {
                 continue;
             }
-            if IsDialogMessageW(window, &message).as_bool() {
-                continue;
-            }
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
@@ -280,6 +250,28 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
         }
     }
     host.failure.take().map_or(Ok(()), Err)
+}
+
+/// Runs the native check that this test process asked for, if any.
+#[cfg(test)]
+fn native_check(host: &Host) -> Option<Result<()>> {
+    Some(if native_broker::requested() {
+        native_broker::exercise(host)
+    } else if native_dataset::requested() {
+        native_dataset::exercise(host)
+    } else if native_dynamics::requested() {
+        native_dynamics::exercise(host)
+    } else if native_desktop::requested() {
+        native_desktop::exercise(host)
+    } else if native_foreground::requested() {
+        native_foreground::exercise(host)
+    } else if native_lifetime::requested() {
+        native_lifetime::exercise(host)
+    } else if native_shutdown::requested() {
+        native_shutdown::exercise(host)
+    } else {
+        return None;
+    })
 }
 
 impl Host {
@@ -387,39 +379,34 @@ impl Host {
             GetWindowRect(self.window.get(), &mut bounds).ok()?;
             GetDpiForWindow(self.window.get())
         };
-        let x = lparam.0 as i16 as i32;
-        let y = (lparam.0 >> 16) as i16 as i32;
-        resizes(bounds, x, y, acrylic::scale(8, dpi))
+        let at = hosting::point(lparam.0);
+        resizes(bounds, at.x, at.y, acrylic::scale(8, dpi))
     }
 
     fn save_window_placement(&self) {
-        let windowed = self
-            .fullscreen
-            .borrow()
-            .as_ref()
-            .map(|saved| saved.placement);
-        let mut placement = windowed.unwrap_or(WINDOWPLACEMENT {
-            length: size_of::<WINDOWPLACEMENT>() as u32,
-            ..Default::default()
-        });
-        if windowed.is_some()
+        let placement = if let Some(windowed) = self.moving.get() {
+            windowed.placement
+        } else {
+            let mut placement = WINDOWPLACEMENT {
+                length: size_of::<WINDOWPLACEMENT>() as u32,
+                ..Default::default()
+            };
             // SAFETY: Read our live top-level HWND into initialized stack storage.
-            || unsafe { GetWindowPlacement(self.window.get(), &mut placement) }.is_ok()
-        {
-            self.app
-                .save_window_placement(crate::app::placement::Placement {
-                    left: placement.rcNormalPosition.left,
-                    top: placement.rcNormalPosition.top,
-                    right: placement.rcNormalPosition.right,
-                    bottom: placement.rcNormalPosition.bottom,
-                    maximized: if windowed.is_some() {
-                        placement.showCmd == SW_SHOWMAXIMIZED.0 as u32
-                    } else {
-                        self.restore_maximized.get()
-                    },
-                    view: self.saved_view.get().or_else(|| self.app.map.view()),
-                });
-        }
+            if unsafe { GetWindowPlacement(self.window.get(), &mut placement) }.is_err() {
+                return;
+            }
+            placement
+        };
+        let bounds = placement.rcNormalPosition;
+        self.app
+            .save_window_placement(crate::app::placement::Placement {
+                left: bounds.left,
+                top: bounds.top,
+                right: bounds.right,
+                bottom: bounds.bottom,
+                maximized: false,
+                view: self.saved_view.get().or_else(|| self.app.map.view()),
+            });
     }
 
     /// Gives the map the size of the place that the person looks at: the window
@@ -474,37 +461,35 @@ impl Host {
         Ok(())
     }
 
-    fn refresh_status(&self) {
-        if self.window.get().is_invalid() {
+    /// Tells screen readers what the map shows. A pan changes that at each step,
+    /// so they hear it when the pan ends.
+    fn describe_map(&self) {
+        let map = self.map_window.get();
+        if map.is_invalid() || self.app.map.panning() {
             return;
         }
-        let map = self.map_window.get();
-        if !map.is_invalid() {
-            let description = self
-                .app
-                .pointed_description()
-                .unwrap_or_else(|| self.app.status());
-            self.refresh_card();
-            let view = self.app.map.viewport();
-            let center = view.geographic_center();
-            let help = HSTRING::from(format!(
-                "{description}. View: {:.3}×; latitude {:.3}; longitude {:.3}. Arrow keys select a place. Plus and Minus zoom. Ctrl+arrow keys move the map. Ctrl+0 shows the whole world. Esc closes the map.",
-                view.zoom, center.latitude, center.longitude,
-            ));
-            // SAFETY: Native text remains available to ordinary HWND clients.
-            // End application borrows before sending a potentially reentrant set.
-            unsafe {
-                let mut current = vec![0; GetWindowTextLengthW(map).max(0) as usize + 1];
-                let length = GetWindowTextW(map, &mut current).max(0) as usize;
-                if current[..length] != help[..] {
-                    let _ = SetWindowTextW(map, &help);
-                    if let Err(error) = self.accessibility.describe(map, &help) {
-                        self.fail(error);
-                    }
+        let description = self
+            .app
+            .pointed_description()
+            .unwrap_or_else(|| self.app.status());
+        let view = self.app.map.viewport();
+        let center = view.geographic_center();
+        let help = HSTRING::from(format!(
+            "{description}. View: {:.3}×; latitude {:.3}; longitude {:.3}. Arrow keys select a place. Plus and Minus zoom. Ctrl+arrow keys move the map. Ctrl+0 shows the whole world. Esc closes the map.",
+            view.zoom, center.latitude, center.longitude,
+        ));
+        // SAFETY: Native text remains available to ordinary HWND clients.
+        // End application borrows before sending a potentially reentrant set.
+        unsafe {
+            let mut current = vec![0; GetWindowTextLengthW(map).max(0) as usize + 1];
+            let length = GetWindowTextW(map, &mut current).max(0) as usize;
+            if current[..length] != help[..] {
+                let _ = SetWindowTextW(map, &help);
+                if let Err(error) = self.accessibility.describe(map, &help) {
+                    self.fail(error);
                 }
             }
         }
-        self.report_problems();
     }
 
     /// What the map's windows have in common.
@@ -716,13 +701,6 @@ unsafe extern "system" fn main_proc(
                 return unsafe { DefWindowProcW(window, message, wparam, LPARAM(-1)) };
             }
             WM_SIZE => {
-                // GetWindowPlacement can return zero flags while minimized.
-                // Keep the last non-minimized state as the restoration target.
-                match wparam.0 as u32 {
-                    SIZE_MAXIMIZED => host.restore_maximized.set(true),
-                    SIZE_RESTORED => host.restore_maximized.set(false),
-                    _ => {}
-                }
                 if let Err(error) = host.layout() {
                     host.fail(error);
                 }
@@ -759,7 +737,8 @@ unsafe extern "system" fn main_proc(
             }
             WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_SETTINGCHANGE => {
                 host.refresh_appearance();
-                host.refresh_status();
+                host.describe_map();
+                host.refresh_card();
             }
             WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {
                 let idle = host
@@ -834,9 +813,9 @@ unsafe extern "system" fn main_proc(
                 // SAFETY: Windows provides a writable MINMAXINFO during this message.
                 unsafe {
                     let limits = &mut *(lparam.0 as *mut MINMAXINFO);
-                    let dpi = GetDpiForWindow(window).max(96) as i32;
-                    limits.ptMinTrackSize.x = 320 * dpi / 96;
-                    limits.ptMinTrackSize.y = 240 * dpi / 96;
+                    let dpi = GetDpiForWindow(window).max(96);
+                    limits.ptMinTrackSize.x = acrylic::scale(320, dpi);
+                    limits.ptMinTrackSize.y = acrylic::scale(240, dpi);
                 }
                 return LRESULT(0);
             }
@@ -884,13 +863,15 @@ unsafe extern "system" fn main_proc(
                 host.measure_speeds();
                 host.refresh_menu();
                 host.refresh_key();
-                host.refresh_status();
-                let map = host.map_window.get();
-                if wparam.0 != 0 && !host.window.get().is_invalid() && !map.is_invalid() {
-                    host.apply_map_update(crate::map::Update {
-                        changed: true,
-                        capture: host.app.map.capture(),
-                    });
+                host.report_problems();
+                if host.map_window.get().is_invalid() {
+                    return LRESULT(0);
+                }
+                if wparam.0 != 0 {
+                    host.redraw_map();
+                } else {
+                    host.describe_map();
+                    host.refresh_card();
                 }
                 return LRESULT(0);
             }

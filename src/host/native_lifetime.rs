@@ -548,8 +548,7 @@ fn dispatch(host: &Host, message: &MSG) {
     // SAFETY: Same UI thread and production dispatch order, with no global input
     // and no direct calls to the endpoint's callback or reply acceptance owner.
     unsafe {
-        if !host.navigation_key(message) && !IsDialogMessageW(host.window.get(), message).as_bool()
-        {
+        if !host.navigation_key(message) {
             let _ = TranslateMessage(message);
             DispatchMessageW(message);
         }
@@ -565,7 +564,7 @@ fn replace_map(host: &Host) -> Result<HWND> {
             Default::default(),
             w!("NetMap.Map"),
             w!("Network map"),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS,
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
             0,
             0,
             1,

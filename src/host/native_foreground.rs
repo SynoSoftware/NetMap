@@ -166,9 +166,7 @@ fn pump(host: &Host) -> Result<()> {
                 }
                 return Err(incomplete("Host retired during foreground verification"));
             }
-            if !host.navigation_key(&message)
-                && !IsDialogMessageW(host.window.get(), &message).as_bool()
-            {
+            if !host.navigation_key(&message) {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }

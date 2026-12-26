@@ -85,7 +85,8 @@ unsafe extern "system" fn foreground_changed(
     _thread: u32,
     _time: u32,
 ) {
-    // Window delivery survives Settings' nested native modal message pump.
+    // A posted message also arrives while Windows drags the window in a message
+    // loop of its own.
     FOREGROUND_TARGET.with(|target| {
         let window = target.get();
         if !window.is_invalid() {

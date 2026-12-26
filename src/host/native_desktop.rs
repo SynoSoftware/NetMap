@@ -386,10 +386,9 @@ fn dispatch(host: &Host, message: &MSG) {
     {
         TICKS.set(TICKS.get() + 1);
     }
-    // SAFETY: Production navigation/dialog dispatch order on the owning thread.
+    // SAFETY: Production dispatch order on the owning thread.
     unsafe {
-        if !host.navigation_key(message) && !IsDialogMessageW(host.window.get(), message).as_bool()
-        {
+        if !host.navigation_key(message) {
             let _ = TranslateMessage(message);
             DispatchMessageW(message);
         }

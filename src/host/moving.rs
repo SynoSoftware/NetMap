@@ -11,6 +11,16 @@ use windows::Win32::{Foundation::POINT, UI::Input::KeyboardAndMouse::*};
 const ASK: &str = "Press a new shortcut  ·  Esc to cancel";
 const UNFIT: &str = "Use Win, Ctrl, or Alt with a letter, a number, or F1 to F24";
 
+/// The window as it was before it covered a screen to move the map.
+#[derive(Clone, Copy)]
+pub(super) struct Windowed {
+    pub(super) placement: WINDOWPLACEMENT,
+    /// The window that the person used before this one covered the screen.
+    front: HWND,
+    style: i32,
+    extended: i32,
+}
+
 /// The shortcut that Windows sends to NetMap now.
 #[derive(Default)]
 pub(super) struct Hotkey {
@@ -65,7 +75,7 @@ impl Hotkey {
 
 impl Host {
     pub(super) fn moving(&self) -> bool {
-        self.fullscreen.borrow().is_some()
+        self.moving.get().is_some()
     }
 
     /// The display to move the map on: the one with the pointer, if it shows the
@@ -94,7 +104,7 @@ impl Host {
             return;
         }
         self.app.hover_map(None);
-        if let Err(error) = self.enter_fullscreen(screen) {
+        if let Err(error) = self.cover(screen) {
             self.hosting_error("The map couldn't be moved", &error.to_string());
             return;
         }
@@ -110,18 +120,107 @@ impl Host {
         self.refresh_key();
     }
 
+    /// Covers `screen` with the window, which stays hidden until its caller shows
+    /// it.
+    fn cover(&self, screen: RECT) -> Result<()> {
+        let window = self.window.get();
+        if window.is_invalid() {
+            return Ok(());
+        }
+        let mut placement = WINDOWPLACEMENT {
+            length: size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: Reads and changes only our own window, with no borrow held.
+        unsafe {
+            GetWindowPlacement(window, &mut placement)?;
+            let minimized = self.window_open() && IsIconic(window).as_bool();
+            if !self.window_open() {
+                placement.showCmd = SW_HIDE.0 as u32;
+            } else if !minimized && placement.showCmd == SW_SHOWNORMAL.0 as u32 {
+                // The person can have turned to another program by then.
+                placement.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+            }
+            // ShowWindow below clears these two, and they must not come back.
+            let mut cleared = WS_VISIBLE;
+            if minimized {
+                cleared |= WS_MINIMIZE;
+            }
+            let style = GetWindowLongW(window, GWL_STYLE) & !(cleared.0 as i32);
+            let extended = GetWindowLongW(window, GWL_EXSTYLE);
+            // Set before the calls below, which send messages that change sizes.
+            self.moving.set(Some(Windowed {
+                placement,
+                front: GetForegroundWindow(),
+                style,
+                extended,
+            }));
+            if minimized {
+                // A minimized window could not cover the screen.
+                let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+            }
+            let _ = ShowWindow(window, SW_HIDE);
+            SetWindowLongW(window, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW.0 as i32));
+            SetWindowLongW(
+                window,
+                GWL_EXSTYLE,
+                extended & !((WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME).0 as i32),
+            );
+            if let Err(error) = SetWindowPos(
+                window,
+                None,
+                screen.left,
+                screen.top,
+                screen.right - screen.left,
+                screen.bottom - screen.top,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            ) {
+                let _ = self.uncover();
+                return Err(error);
+            }
+        }
+        self.layout_window()
+    }
+
+    /// Gives the window its earlier styles and place back.
+    fn uncover(&self) -> Result<()> {
+        let Some(saved) = self.moving.get() else {
+            return Ok(());
+        };
+        let window = self.window.get();
+        // SAFETY: Changes only our own window, with no borrow held.
+        let restored = unsafe {
+            let _ = ShowWindow(window, SW_HIDE);
+            SetWindowLongW(window, GWL_STYLE, saved.style);
+            SetWindowLongW(window, GWL_EXSTYLE, saved.extended);
+            SetWindowPlacement(window, &saved.placement).and_then(|_| {
+                SetWindowPos(
+                    window,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                )
+            })
+        };
+        // The map counts as moving until here, because a move between screens
+        // must not rescale either size.
+        self.moving.set(None);
+        restored?;
+        self.layout()
+    }
+
     pub(super) fn show_hint(&self, hint: &str) {
         if self.app.map.set_hint(hint) {
-            self.apply_map_update(crate::map::Update {
-                changed: true,
-                capture: self.app.map.capture(),
-            });
+            self.redraw_map();
         }
     }
 
     /// Gives the window its earlier place back, and closes it if it was closed.
     pub(super) fn end_moving(&self) {
-        let Some(front) = self.fullscreen.borrow().map(|saved| saved.front) else {
+        let Some(front) = self.moving.get().map(|saved| saved.front) else {
             return;
         };
         self.choosing.set(false);
@@ -136,7 +235,7 @@ impl Host {
         }
         self.draw_desktops();
         let turned_away = activity::foreign_foreground();
-        if let Err(error) = self.restore_fullscreen() {
+        if let Err(error) = self.uncover() {
             self.hosting_error("The window couldn't be restored", &error.to_string());
         }
         if !turned_away {

@@ -301,7 +301,7 @@ pub(crate) fn attach(map: HWND, attachment: &Attachment, monitor: &Monitor) -> R
     unsafe {
         SetParent(map, Some(attachment.parent.hwnd()))
             .map_err(|error| native("Attach map to Explorer WorkerW", error))?;
-        let area = map_rect(monitor.rect, None, Some(attachment.parent.hwnd()))
+        let area = map_rect(monitor.rect, attachment.parent.hwnd())
             .map_err(|error| native("Map monitor bounds into Explorer WorkerW", error))?;
         SetWindowPos(
             map,
@@ -346,7 +346,8 @@ impl Drop for Attached {
     }
 }
 
-fn map_rect(rect: RECT, from: Option<HWND>, to: Option<HWND>) -> Result<RECT> {
+/// A rectangle of the screen, in the client coordinates of `parent`.
+fn map_rect(rect: RECT, parent: HWND) -> Result<RECT> {
     let mut points = [
         POINT {
             x: rect.left,
@@ -361,7 +362,8 @@ fn map_rect(rect: RECT, from: Option<HWND>, to: Option<HWND>) -> Result<RECT> {
     // mean no translation; clear/check last error rather than rejecting it.
     unsafe {
         SetLastError(ERROR_SUCCESS);
-        if MapWindowPoints(from, to, &mut points) == 0 && GetLastError() != ERROR_SUCCESS {
+        if MapWindowPoints(None, Some(parent), &mut points) == 0 && GetLastError() != ERROR_SUCCESS
+        {
             return Err(Error::from_thread());
         }
     }

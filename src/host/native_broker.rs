@@ -307,9 +307,7 @@ fn wait(
                 }
                 return Err(failure("Broker fixture Host retired unexpectedly"));
             }
-            if !host.navigation_key(&message)
-                && !IsDialogMessageW(host.window.get(), &message).as_bool()
-            {
+            if !host.navigation_key(&message) {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }

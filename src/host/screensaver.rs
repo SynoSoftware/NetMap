@@ -66,9 +66,7 @@ struct Saver {
 }
 
 pub(crate) fn run(app: Rc<Application>, mode: Mode) -> Result<()> {
-    let _apartment = super::accessibility::Apartment::new(
-        windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
-    )?;
+    let _apartment = super::shell_apartment()?;
     // SAFETY: Only the current executable's module handle is requested.
     let instance = unsafe { GetModuleHandleW(None)? }.into();
     // SAFETY: This class has no shared mutable state. Each HWND borrows the

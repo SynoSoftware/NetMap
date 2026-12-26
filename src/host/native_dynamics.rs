@@ -131,9 +131,7 @@ fn pump(host: &Host) -> Result<()> {
                 PostQuitMessage(message.wParam.0 as i32);
                 return Err(failure("Host retired before the journey completed"));
             }
-            if host.navigation_key(&message)
-                || IsDialogMessageW(host.window.get(), &message).as_bool()
-            {
+            if host.navigation_key(&message) {
                 continue;
             }
             let _ = TranslateMessage(&message);

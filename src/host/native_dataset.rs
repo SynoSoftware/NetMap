@@ -288,9 +288,7 @@ fn wait_for<T>(host: &Host, mut ready: impl FnMut() -> Result<Option<T>>) -> Res
                 }
                 return Err(failure("Host retired during dataset observation"));
             }
-            if !host.navigation_key(&message)
-                && !IsDialogMessageW(host.window.get(), &message).as_bool()
-            {
+            if !host.navigation_key(&message) {
                 let _ = TranslateMessage(&message);
                 DispatchMessageW(&message);
             }

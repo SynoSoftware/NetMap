@@ -5,13 +5,14 @@ use crate::{
 use std::{io, path::Path};
 
 /// Native workspace coordinates, passed back only to SetWindowPlacement.
-/// Minimized is a transient state; the next launch restores normal/maximized.
+/// A minimized window is a transient state; the next launch restores the bounds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Placement {
     pub left: i32,
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+    /// A line that the file format keeps. The next launch does not use it.
     pub maximized: bool,
     /// What the map shows; nothing while that is the whole world.
     pub view: Option<View>,
