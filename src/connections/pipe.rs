@@ -584,6 +584,7 @@ pub(crate) struct Received {
 }
 
 pub(crate) struct Client {
+    server: Handle,
     operation: Option<Operation>,
     epoch: Option<GUID>,
     sequence: u64,
@@ -637,11 +638,17 @@ impl Client {
             ));
         }
         Ok(Self {
+            server: process,
             operation: Some(Operation::new(handle)?),
             epoch: None,
             sequence: 0,
             through: Duration::ZERO,
         })
+    }
+
+    /// The process that measures for NetMap. The handle ends with this client.
+    pub(crate) fn server(&self) -> HANDLE {
+        self.server.0
     }
 
     pub(crate) fn read(&mut self, cancelled: &AtomicBool) -> io::Result<Received> {

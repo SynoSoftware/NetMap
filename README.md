@@ -6,8 +6,9 @@ Built in Rust with Win32, porting TinyTorrent2's map without its UI framework.
 **Current state: both stages implemented; acceptance remains open.**
 The map opens in a window, and can also be the desktop background, behind the
 icons. The tray icon's menu holds every command: open the map in a window, move it
-on the desktop, choose its displays, measure speeds, change the shortcut that moves
-the map, and Exit.
+on the desktop, choose its displays, let dots move along the lines, choose the
+theme, show how busy the processor is, show traffic for each connection, update
+the city data, change the shortcut that moves the map, and Exit.
 While the map is the desktop background, the installed NetMap starts with
 Windows, straight behind the icons. When the person starts it, the map also opens
 in its window. Both show the same map, and closing the window leaves the desktop

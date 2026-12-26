@@ -602,6 +602,7 @@ impl Scene {
         let prepared = Prepared {
             traffic: None,
             note: Arc::from(""),
+            usage: None,
             help: None,
             hint: Arc::from(""),
             viewport,

@@ -5,7 +5,7 @@
 use super::device::{Device, alpha};
 use crate::{
     connections::Rates,
-    map::{Appearance, Help, Prepared, SpeedCorner, Traffic},
+    map::{Appearance, Help, Prepared, SpeedCorner, Traffic, Usage},
     units::{count, rate},
 };
 use std::sync::Arc;
@@ -86,6 +86,7 @@ enum Subject {
         rates: Option<Rates>,
         traffic: Option<Traffic>,
         note: Arc<str>,
+        usage: Option<Usage>,
     },
     Help {
         help: Help,
@@ -144,6 +145,7 @@ impl Subject {
                 rates,
                 traffic,
                 note,
+                usage,
             } => {
                 if let Some(rates) = rates {
                     rows.push(top(vec![
@@ -160,6 +162,16 @@ impl Subject {
                         items.push(glyph(0xe774, count(traffic.countries), countries));
                     }
                     rows.push(row(items));
+                }
+                if let Some(usage) = usage {
+                    rows.push(row(vec![
+                        glyph(0xeea1, format!("{:.0}%", 100.0 * usage.pc), "CPU"),
+                        item(
+                            Icon::NetMap,
+                            format!("{:.1}%", 100.0 * usage.netmap),
+                            "by NetMap",
+                        ),
+                    ]));
                 }
             }
             Self::Help { help, zoom, fitted } => {
@@ -259,6 +271,7 @@ impl Speeds {
             rates: prepared.speeds.rates,
             traffic: prepared.traffic,
             note: Arc::clone(&prepared.note),
+            usage: prepared.usage,
         };
         let help = prepared.help.map(|help| Subject::Help {
             help,

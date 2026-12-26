@@ -38,7 +38,7 @@ use crate::{
         Geolocation, Report,
         dataset::{self, Phase},
     },
-    map::Traffic,
+    map::{Traffic, Usage},
 };
 
 mod appearance;
@@ -62,6 +62,7 @@ mod task;
 #[cfg(test)]
 mod trace_checks;
 mod traffic;
+mod usage;
 
 const REPLY_MESSAGE: u32 = WM_APP + 1;
 pub(super) const ORIGIN_TIMER: usize = 1;
@@ -135,6 +136,8 @@ pub struct Work {
 pub(crate) struct ConnectionUpdate {
     pub publication: Publication,
     pub source: Source,
+    /// None until there are two samples to compare.
+    pub usage: Option<Usage>,
 }
 
 enum ConnectionCommand {

@@ -219,6 +219,7 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
     let mut prepared = Prepared {
         traffic: None,
         note: Arc::from(""),
+        usage: None,
         help: None,
         hint: Arc::from(""),
         viewport,
@@ -419,6 +420,10 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
     prepared.traffic = Some(crate::map::Traffic {
         connections: 48,
         countries: 13,
+    });
+    prepared.usage = Some(crate::map::Usage {
+        pc: 0.12,
+        netmap: 0.034,
     });
     prepared.help = Some(crate::map::Help::Moving);
     for corner in [

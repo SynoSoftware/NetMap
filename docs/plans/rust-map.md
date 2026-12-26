@@ -1282,6 +1282,10 @@ upload color when it sends more. The color changes only when the other direction
 is half again as busy. Total traffic sets the route's thickness, from 1 DIP to
 7 DIPs at 5 MiB/s, and its brightness. Rejected: still arrows on the routes,
 because they repeat what the color says.
+Show stats adds a line under the counts, such as 12% CPU, 3.4% by NetMap. Both are
+parts of the time of all logical processors since the sample before. NetMap's part
+includes its elevated helper, so the person can see what the moving dots cost. It
+is off by default, and does not depend on the dots.
 Without moving dots, the map changes at most once with each sample, and the
 establishment fade moves with it. While dots move, a line, its light and its dots
 take one second to appear, change or disappear, because a sudden change every two

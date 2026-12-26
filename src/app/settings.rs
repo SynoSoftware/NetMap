@@ -32,6 +32,8 @@ pub struct Preferences {
     pub move_key: Shortcut,
     pub dots: Dots,
     pub dot_speed: DotSpeed,
+    /// Whether the corner of the map shows how busy the processor is.
+    pub stats: bool,
 }
 
 impl Default for Preferences {
@@ -46,6 +48,7 @@ impl Default for Preferences {
             move_key: Shortcut::default(),
             dots: Dots::default(),
             dot_speed: DotSpeed::default(),
+            stats: false,
         }
     }
 }
@@ -58,6 +61,7 @@ pub enum Change {
     MoveKey(Shortcut),
     Dots(Dots),
     DotSpeed(DotSpeed),
+    Stats(bool),
     Theme(Theme),
 }
 
@@ -70,6 +74,7 @@ impl Preferences {
                 Change::MoveKey(key) => self.move_key = key,
                 Change::Dots(dots) => self.dots = dots,
                 Change::DotSpeed(speed) => self.dot_speed = speed,
+                Change::Stats(stats) => self.stats = stats,
                 Change::Theme(theme) => self.theme = theme,
             }
         }

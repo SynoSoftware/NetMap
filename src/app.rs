@@ -66,6 +66,7 @@ pub struct Application {
     /// The month of the city data that the server has newer data for.
     outdated_cities: RefCell<Option<Box<str>>>,
     cities_checked: Cell<Option<Instant>>,
+    usage: Cell<Option<crate::map::Usage>>,
     settings: RefCell<settings::Settings>,
     /// What went wrong and the person has not heard of yet.
     problems: RefCell<Vec<Problem>>,
@@ -282,6 +283,7 @@ impl Application {
             completes_cities: Cell::new(false),
             outdated_cities: RefCell::new(None),
             cities_checked: Cell::new(None),
+            usage: Cell::new(None),
             settings: RefCell::new(settings::Settings::default()),
             problems: RefCell::default(),
             origin: RefCell::new(origin::Origin::default()),
@@ -383,6 +385,7 @@ impl Application {
                     );
                     redraw |= self.map.set_traffic(None);
                 }
+                self.usage.set(update.usage.or(self.usage.get()));
                 let publication = update.publication;
                 let snapshot = &publication.snapshot;
                 let mut status = match snapshot.rates {
@@ -494,6 +497,8 @@ impl Application {
             };
             let choices = &settings.committed;
             redraw |= self.map.set_dots(choices.dots, choices.dot_speed);
+            let usage = self.usage.get().filter(|_| choices.stats);
+            redraw |= self.map.set_usage(usage);
             if self.map.set_highlight(highlight) {
                 self.work.borrow_mut().configure_connections(highlight);
                 redraw = true;
@@ -631,6 +636,9 @@ impl Application {
             } else {
                 status.push_str(" Finding locations…");
             }
+        }
+        if let Some(usage) = self.map.usage() {
+            status.push_str(&format!(" {usage}."));
         }
         status.push(' ');
         status.push_str(&self.origin_status());

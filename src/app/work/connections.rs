@@ -1,4 +1,4 @@
-use super::{ConnectionCommand, ConnectionUpdate, Reporter};
+use super::{ConnectionCommand, ConnectionUpdate, Reporter, usage::Meter};
 use crate::connections::{Collector, Highlight, etw, pipe};
 use std::{
     sync::{
@@ -30,6 +30,7 @@ pub(super) fn run(
 ) {
     let mut collector: Option<Collector> = None;
     let mut client: Option<pipe::Client> = None;
+    let mut meter = Meter::default();
     let mut generation = 0u64;
     let mut source = None;
     let mut last_broker = None;
@@ -47,6 +48,7 @@ pub(super) fn run(
                 // source. Its consumer can finish on its registered worker.
                 collector.take();
                 client = Some(connected);
+                meter = Meter::default();
             }
         }
         if let Some(connected) = client.as_mut() {
@@ -65,11 +67,13 @@ pub(super) fn run(
                     let update = ConnectionUpdate {
                         publication: received.publication,
                         source: current,
+                        usage: meter.sample(Some(connected.server())),
                     };
                     publish(&latest, &reporter, Ok(update));
                 }
                 Err(error) => {
                     client.take();
+                    meter = Meter::default();
                     publish(
                         &latest,
                         &reporter,
@@ -117,6 +121,7 @@ pub(super) fn run(
                     .map(|publication| ConnectionUpdate {
                         publication,
                         source: current,
+                        usage: meter.sample(None),
                     })
                     .map_err(|error| error.to_string());
                 publish(&latest, &reporter, result);

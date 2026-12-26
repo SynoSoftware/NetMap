@@ -7,7 +7,7 @@ const NEXT: &str = "|";
 
 fn encode(value: &Preferences) -> String {
     format!(
-        "NetMap preferences 1\ndetail={}\nbright={}\nfade={}\ndesktop={}\nmonitor={}\nmove_key={}\ntheme={}\ndots={}\ndot_speed={}\n",
+        "NetMap preferences 1\ndetail={}\nbright={}\nfade={}\ndesktop={}\nmonitor={}\nmove_key={}\ntheme={}\ndots={}\ndot_speed={}\nstats={}\n",
         match value.detail {
             Detail::Countries => "countries",
             Detail::Cities => "cities",
@@ -32,6 +32,7 @@ fn encode(value: &Preferences) -> String {
             DotSpeed::Medium => "medium",
             DotSpeed::Fast => "fast",
         },
+        value.stats,
     )
 }
 
@@ -107,6 +108,10 @@ fn decode(text: &str) -> io::Result<Preferences> {
             Some("slow") => DotSpeed::Slow,
             Some("fast") => DotSpeed::Fast,
             _ => return Err(invalid()),
+        },
+        stats: match fields.get("stats").copied() {
+            None => false,
+            Some(stats) => stats.parse().map_err(|_| invalid())?,
         },
     };
     if valid(&value) {
@@ -188,6 +193,7 @@ mod tests {
             move_key: "Ctrl+Shift+F9".parse().unwrap(),
             dots: Dots::Everywhere,
             dot_speed: DotSpeed::Slow,
+            stats: true,
             ..Preferences::default()
         };
         assert_eq!(decode(&encode(&value)).unwrap(), value);
@@ -202,6 +208,7 @@ mod tests {
                     && !line.starts_with("theme=")
                     && !line.starts_with("dots=")
                     && !line.starts_with("dot_speed=")
+                    && !line.starts_with("stats=")
             })
             .collect::<Vec<_>>()
             .join("\n");

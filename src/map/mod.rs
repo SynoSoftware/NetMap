@@ -80,6 +80,7 @@ struct State {
     speeds: Speeds,
     traffic: Option<Traffic>,
     note: Arc<str>,
+    usage: Option<Usage>,
     help: Option<Help>,
     hint: Arc<str>,
     dots: Dots,
@@ -125,6 +126,8 @@ pub struct Prepared {
     pub traffic: Option<Traffic>,
     /// Takes the place of the traffic, unless it is empty.
     pub note: Arc<str>,
+    /// How busy the processor is; none unless the person asked for it.
+    pub usage: Option<Usage>,
     pub help: Option<Help>,
     /// What the map asks or answers; empty for nothing to say.
     pub hint: Arc<str>,
@@ -225,6 +228,20 @@ impl std::fmt::Display for Traffic {
             write!(text, " · {} {countries}", self.countries)?;
         }
         Ok(())
+    }
+}
+
+/// Parts of the time of all logical processors, from 0 to 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Usage {
+    pub pc: f64,
+    pub netmap: f64,
+}
+
+impl std::fmt::Display for Usage {
+    fn fmt(&self, text: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (pc, netmap) = (100.0 * self.pc, 100.0 * self.netmap);
+        write!(text, "CPU {pc:.0}% · NetMap {netmap:.1}%")
     }
 }
 
@@ -421,6 +438,18 @@ impl Map {
         state.traffic = traffic;
         state.revision += 1;
         true
+    }
+    pub fn set_usage(&self, usage: Option<Usage>) -> bool {
+        let mut state = self.state.borrow_mut();
+        if state.usage == usage {
+            return false;
+        }
+        state.usage = usage;
+        state.revision += 1;
+        true
+    }
+    pub fn usage(&self) -> Option<Usage> {
+        self.state.borrow().usage
     }
     pub fn traffic(&self) -> Option<Traffic> {
         self.state.borrow().traffic
@@ -827,6 +856,7 @@ impl Map {
             speeds: state.speeds,
             traffic: state.traffic,
             note: Arc::clone(&state.note),
+            usage: state.usage,
             help: state.help,
             hint: Arc::clone(&state.hint),
             dots: (state.dots != Dots::Off).then_some(state.dot_speed),

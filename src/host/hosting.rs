@@ -139,6 +139,10 @@ impl Host {
                 let desktop = !self.app.preferences().chosen().desktop;
                 self.app.change_preferences([Change::Desktop(desktop)]);
             }
+            ids::IDM_STATS => {
+                let stats = !self.app.preferences().chosen().stats;
+                self.app.change_preferences([Change::Stats(stats)]);
+            }
             _ => {
                 let change = choice(&DOTS, id)
                     .map(Change::Dots)
@@ -477,6 +481,13 @@ impl Host {
                 label: "Theme",
                 items: rows(&THEMES, chosen.theme, true).collect(),
             },
+            item(
+                ids::IDM_STATS,
+                "Show stats",
+                "",
+                Tick::Check(chosen.stats),
+                true,
+            ),
             menu::Item::Separator,
         ];
         let close = |label| item(ids::IDM_CLOSE_MAP, label, "Esc", Tick::None, true);

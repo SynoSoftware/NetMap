@@ -284,6 +284,7 @@ pub(crate) fn facts(
                 processes,
             },
             source: work::Source::Local(source),
+            usage: None,
         })),
         Instant::now(),
     );

@@ -9,6 +9,7 @@
 #define IDM_DOTS_MEDIUM 117
 #define IDM_DOTS_FAST 118
 #define IDM_CAPTURE 119
+#define IDM_STATS 120
 #define IDM_CLOSE_MAP 122
 #define IDM_MOVE_MAP 123
 #define IDM_MOVE_KEY 124

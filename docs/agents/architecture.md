@@ -90,7 +90,8 @@ NetMap/
 |   |   |-- work.rs               # Worker execution, cancellation and replies
 |   |   |-- work/
 |   |   |   |-- appearance.rs     # Native Windows color reads on the startup worker
-|   |   |   `-- task.rs           # The elevated collector as Setup's scheduled task
+|   |   |   |-- task.rs           # The elevated collector as Setup's scheduled task
+|   |   |   `-- usage.rs          # Processor use of the PC and of NetMap
 |   |   |-- settings.rs           # Preferences, defaults and save coordination
 |   |   |-- settings/
 |   |   |   |-- shortcut.rs       # The key that moves the map
