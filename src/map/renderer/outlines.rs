@@ -193,7 +193,7 @@ impl Outlines {
             } else {
                 outline.refine(device, paths, country, detail, view, budget)?;
             }
-            for turn in -1..=1 {
+            for turn in view.turns() {
                 if outline.shape.extent.shows(visible, turn) {
                     outline.fill(device, view, self.window, visible, turn, budget)?;
                 }
@@ -258,7 +258,7 @@ impl Outlines {
             // Neighbors add up their smooth edges to full cover, so no seam
             // shows between them.
             device.context.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
-            for turn in -1..=1 {
+            for turn in view.turns() {
                 device.context.SetTransform(&view.turned(turn));
                 for (outline, country) in self.land.iter().zip(&world.countries) {
                     if let Some(outline) = outline
@@ -281,7 +281,7 @@ impl Outlines {
         let scale = view.axis_scale();
         // A border carries half a DIP of ink whatever width it draws at.
         let ink = 0.5 / border_width(device);
-        for turn in -1..=1 {
+        for turn in view.turns() {
             let transform = view.turned(turn);
             for piece in self
                 .land
@@ -448,17 +448,19 @@ impl Outline {
     ) -> Result<()> {
         let shift = 360.0 * turn as f32;
         let own_window = window.moved(-shift);
-        let turns = (-1..=1)
-            .filter(|&other| self.shape.extent.shows(window, other))
+        let extent = self.shape.extent;
+        let turns = extent
+            .turns(window)
+            .filter(|&other| extent.shows(window, other))
             .count();
-        let clip = if turns > 1 || own_window.contains(self.shape.extent) {
+        let clip = if turns > 1 || own_window.contains(extent) {
             None
         } else {
             Some(own_window)
         };
         let covers = self.fill.as_ref().is_none_or(|fill| {
             fill.window
-                .is_none_or(|made| made.contains(visible.moved(-shift).within(self.shape.extent)))
+                .is_none_or(|made| made.contains(visible.moved(-shift).within(extent)))
         });
         let current = self.fill.as_ref().is_some_and(|fill| {
             fill.detail == self.shape.detail && (fill.window.is_none() || fill.window == clip)

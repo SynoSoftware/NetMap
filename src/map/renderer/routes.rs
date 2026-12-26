@@ -434,7 +434,7 @@ impl Routes {
         // SAFETY: The render thread owns the context and retained resources.
         let commands = unsafe { device.context.CreateCommandList()? };
         device.record(&commands, || {
-            for turn in -1..=1 {
+            for turn in view.turns() {
                 let turned = view.turned(turn);
                 for (key, style) in &arcs {
                     let paint = &self.paints[key];
@@ -524,11 +524,13 @@ impl Routes {
         // Halfway around the world from an origin, the next turn's copy begins.
         // Both share the edge, so their glows leave no gap and never overlap.
         let place = view.coordinates(origin);
-        let edges = [-540.0, -180.0, 180.0, 540.0]
-            .map(|longitude| view.to_screen(place + Vector2::new(longitude, 0.0)).X);
+        let edge = |turn: i32| {
+            let longitude = 360.0 * turn as f32 - 180.0;
+            view.to_screen(place + Vector2::new(longitude, 0.0)).X
+        };
         // Each turn's arcs and glow fade at their own origin.
-        for ((turn, origin), edge) in (-1..=1).zip(view.copies(origin)).zip(edges.windows(2)) {
-            let (left, right) = (edge[0], edge[1]);
+        for (turn, origin) in view.turns().zip(view.copies(origin)) {
+            let (left, right) = (edge(turn), edge(turn + 1));
             let glow = self
                 .glow
                 .as_ref()
@@ -639,7 +641,7 @@ impl Routes {
                 continue;
             }
             let size = if pointed == Some(key) { 1.5 } else { 1.0 };
-            let copies = view.copies(point).into_iter();
+            let copies = view.copies(point);
             lights.extend(copies.filter(|&point| near(view, point, 8.0)).map(|point| {
                 let place = Matrix3x2::translation(point.X, point.Y);
                 Sprite::new(color, opacity, Matrix3x2::scale(size, size) * place)
@@ -715,7 +717,7 @@ impl Routes {
         let Some((_, stroke)) = &paint.line else {
             return;
         };
-        for turn in -1..=1 {
+        for turn in view.turns() {
             if paint.guide.reaches(view, turn) {
                 stroke.draw(device, &view.turned(turn), ink);
             }
@@ -738,7 +740,7 @@ impl Routes {
             .filter(|(_, light)| light.target > 0.0)
             .flat_map(|(destination, _)| {
                 view.copies(destination.landing.point)
-                    .map(|light| (destination, (light - point).length_squared()))
+                    .map(move |light| (destination, (light - point).length_squared()))
             })
             .filter(|&(_, distance)| distance <= 12.0 * 12.0)
             .min_by(|a, b| a.1.total_cmp(&b.1));
@@ -749,7 +751,7 @@ impl Routes {
         let reach = Vector2::new(4.0, 4.0) / view.axis_scale();
         let mut nearest: Option<(f32, &DestinationKey)> = None;
         for (key, paint) in &self.paints {
-            for turn in -1..=1 {
+            for turn in view.turns() {
                 let place = place - Vector2::new(360.0 * turn as f32, 0.0);
                 if !paint.guide.reach.grown(reach).holds(place) {
                     continue;
@@ -860,7 +862,7 @@ impl Paint {
         let trip = dots::trip(length, speed);
         for (progress, opacity) in dots::flying(length, trip, strength, prepared.now) {
             let along = if sending { progress } else { 1.0 - progress };
-            let copies = view.copies(self.guide.circle.at(along)).into_iter();
+            let copies = view.copies(self.guide.circle.at(along));
             sprites.extend(copies.filter(|&point| near(view, point, DOT)).map(|point| {
                 let place = Matrix3x2::translation(point.X, point.Y);
                 let transform = Matrix3x2::scale(size, size) * place;

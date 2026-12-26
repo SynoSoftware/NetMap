@@ -2,6 +2,8 @@
 // This Source Code Form is subject to the Mozilla Public License, v. 2.0.
 // If a copy was not distributed with this file, obtain one at https://mozilla.org/MPL/2.0/.
 
+use crate::map::viewport;
+use std::ops::RangeInclusive;
 use windows_numerics::Vector2;
 
 /// A box in map coordinates.
@@ -55,8 +57,12 @@ impl Extent {
     pub fn shows(self, view: Self, turn: i32) -> bool {
         self.moved(360.0 * turn as f32).overlaps(view)
     }
+    /// The turns that bring its longitudes into `view`.
+    pub fn turns(self, view: Self) -> RangeInclusive<i32> {
+        viewport::turns((self.low.X, self.high.X), (view.low.X, view.high.X))
+    }
     pub fn appears(self, view: Self) -> bool {
-        (-1..=1).any(|turn| self.shows(view, turn))
+        self.turns(view).any(|turn| self.shows(view, turn))
     }
     pub fn overlaps(self, other: Self) -> bool {
         self.high.X >= other.low.X

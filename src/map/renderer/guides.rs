@@ -223,7 +223,7 @@ impl Guide {
     }
 
     pub fn shows(&self, view: &Viewport) -> bool {
-        (-1..=1).any(|turn| self.reaches(view, turn))
+        view.turns().any(|turn| self.reaches(view, turn))
     }
 }
 

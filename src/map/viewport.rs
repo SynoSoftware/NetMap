@@ -3,6 +3,7 @@
 // If a copy was not distributed with this file, obtain one at https://mozilla.org/MPL/2.0/.
 
 use crate::geography::Point;
+use std::ops::RangeInclusive;
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub const MAX_ZOOM: f32 = 128.0;
@@ -103,11 +104,19 @@ impl Viewport {
         (point - self.offset) / self.axis_scale() + self.center
     }
 
+    /// The turns at which some of the world can show. A country's outline can
+    /// reach a whole turn from the meridian.
+    pub fn turns(&self) -> RangeInclusive<i32> {
+        let (low, high) = (self.to_map(Vector2::zero()), self.to_map(self.size));
+        turns((-360.0, 360.0), (low.X, high.X))
+    }
+
     /// Where a place is on the screen in each drawn turn of the world. A wide
     /// window shows more than one.
-    pub fn copies(&self, point: Point) -> [Vector2; 3] {
+    pub fn copies(&self, point: Point) -> impl Iterator<Item = Vector2> {
         let place = self.coordinates(point);
-        [-360.0, 0.0, 360.0].map(|turn| self.to_screen(place + Vector2::new(turn, 0.0)))
+        self.turns()
+            .map(move |turn| self.to_screen(place + Vector2::new(360.0 * turn as f32, 0.0)))
     }
 
     /// This view with `margin` DIPs more of the map beyond each edge.
@@ -271,6 +280,14 @@ pub(super) fn whole_turns(longitude: f32, center: f32) -> f32 {
     360.0 * ((center - longitude) / 360.0).round_ties_even()
 }
 
+/// The turns that bring some of the longitudes of `place` into those of `view`.
+/// Each goes from its lowest to its highest longitude on the map.
+pub(super) fn turns(place: (f32, f32), view: (f32, f32)) -> RangeInclusive<i32> {
+    let first = ((view.0 - place.1) / 360.0).ceil();
+    let last = ((view.1 - place.0) / 360.0).floor();
+    first as i32..=last as i32
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -394,6 +411,33 @@ mod tests {
         let mut zoomed = drawn;
         zoomed.zoom_at(1.01, zoomed.offset);
         assert!(!drawn.covers(&zoomed, margin));
+    }
+
+    #[test]
+    fn copies_of_a_place_reach_both_edges_of_a_wide_view() {
+        for (width, height, center) in [
+            (1920.0, 400.0, 100.0),
+            (1920.0, 300.0, 0.0),
+            (1280.0, 720.0, 0.0),
+        ] {
+            let mut view = Viewport::default();
+            view.resize(width, height);
+            view.set_view(1.0, Vector2::new(center, 0.0));
+            let turn = 360.0 * view.axis_scale().X;
+            for longitude in [-179.0, 0.0, 179.0] {
+                let copies: Vec<_> = view
+                    .copies(Point {
+                        longitude,
+                        latitude: 0.0,
+                    })
+                    .map(|point| point.X)
+                    .collect();
+                assert!(
+                    copies[0] <= turn && copies[copies.len() - 1] >= view.size.X - turn,
+                    "{longitude} in {width}x{height}: {copies:?}"
+                );
+            }
+        }
     }
 
     #[test]
