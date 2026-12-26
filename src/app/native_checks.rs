@@ -6,7 +6,7 @@ use crate::{
         Bytes, Endpoint, Life, Observation, ObservationId, ProcessId, Snapshot, TcpState, Tuple,
         Window,
     },
-    geography::Point,
+    geography::{Point, World},
     geolocation::Location,
     map::model::{Located, Model},
 };
@@ -115,7 +115,7 @@ pub(crate) fn sample_anchor(app: &Application) -> Option<(Duration, Instant)> {
     app.connections
         .borrow()
         .as_ref()
-        .map(|publication| (publication.snapshot.interval.end, publication.sampled))
+        .map(|(_, publication)| (publication.snapshot.interval.end, publication.sampled))
 }
 
 pub(crate) fn set_origin(app: &Application, point: Option<Point>) -> bool {
@@ -326,7 +326,7 @@ pub(crate) fn prepared_located_scene(
         viewport.meridian,
         viewport.scale,
     );
-    let sampled = app.connections.borrow().as_ref().unwrap().sampled;
+    let sampled = app.connections.borrow().as_ref().unwrap().1.sampled;
     model.sampled = snapshot.interval.end;
     let model = Arc::new(model);
     let id = app.scene_generation.get() + 1;

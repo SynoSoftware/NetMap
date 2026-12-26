@@ -68,10 +68,11 @@ const REPLY_MESSAGE: u32 = WM_APP + 1;
 pub(super) const ORIGIN_TIMER: usize = 1;
 #[derive(Debug)]
 pub enum Reply {
-    CaptureCommand(std::result::Result<(), String>),
-    /// The capture did not start by itself. The person asked for nothing, so
-    /// nobody hears of it.
-    CaptureUnavailable,
+    /// The collector started. An error says why it didn't, or that it ended.
+    Capture {
+        id: u64,
+        result: std::result::Result<(), String>,
+    },
     Desktop {
         id: u64,
         result: std::result::Result<
@@ -157,44 +158,47 @@ enum OriginCommand {
 
 impl Work {
     /// Without `ask`, only the task that Setup registered starts the capture.
-    pub fn start_capture(&mut self, endpoint: HWND, owner: HWND, ask: bool) -> io::Result<()> {
+    pub fn start_capture(
+        &mut self,
+        id: u64,
+        endpoint: HWND,
+        owner: HWND,
+        ask: bool,
+    ) -> io::Result<()> {
         let reporter = self.reporter(endpoint);
         let owner = owner.0 as usize;
         let cancelled = Arc::clone(&self.cancelled);
         self.spawn("NetMap capture command", move || {
-            let started = task::start();
-            if started.is_err() && !ask {
-                reporter.send(Reply::CaptureUnavailable);
-                return;
-            }
-            // Without the task, Windows asks the person.
-            let launched = started
-                .map(|()| None)
-                .or_else(|_| {
+            let launched = match task::start() {
+                // Without the task, Windows asks the person.
+                Err(_) if ask => std::env::current_exe().and_then(|program| {
                     shell_launch(
-                        &std::env::current_exe()?.to_string_lossy(),
+                        &program.to_string_lossy(),
                         "--collector",
                         "runas",
                         Some(HWND(owner as *mut _)),
                     )
-                })
-                .map_err(|error| {
-                    if error.raw_os_error() == Some(1223) {
-                        "NetMap needs administrator permission to measure them.".into()
-                    } else {
-                        error.to_string()
-                    }
-                });
+                }),
+                started => started.map(|()| None),
+            };
             let collector = match launched {
                 Ok(collector) => collector,
                 Err(error) => {
-                    reporter.send(Reply::CaptureCommand(Err(error)));
+                    let error = if error.raw_os_error() == Some(1223) {
+                        "NetMap needs administrator permission to measure them.".into()
+                    } else {
+                        error.to_string()
+                    };
+                    reporter.send(Reply::Capture {
+                        id,
+                        result: Err(error),
+                    });
                     return;
                 }
             };
-            reporter.send(Reply::CaptureCommand(Ok(())));
+            reporter.send(Reply::Capture { id, result: Ok(()) });
             // Windows can start the collector late while it signs a person in.
-            // The report changes nothing when NetMap reached the collector.
+            // Application ignores the report when NetMap reached the collector.
             let ended = |collector: &OwnedHandle| {
                 // SAFETY: This query never waits, and the handle is still owned.
                 let state = unsafe { WaitForSingleObject(HANDLE(collector.as_raw_handle()), 0) };
@@ -207,10 +211,9 @@ impl Work {
                 }
                 thread::sleep(Duration::from_millis(100));
             }
-            reporter.send(if ask {
-                Reply::CaptureCommand(Err("The measurement stopped.".into()))
-            } else {
-                Reply::CaptureUnavailable
+            reporter.send(Reply::Capture {
+                id,
+                result: Err("The measurement stopped.".into()),
             });
         })
     }

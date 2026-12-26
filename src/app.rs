@@ -15,7 +15,6 @@ use windows::{
 
 use crate::{
     connections::{Coverage, Highlight, Publication},
-    geography::World,
     geolocation::{
         Availability, Report,
         dataset::{self, Error as DatasetError, Phase},
@@ -54,12 +53,17 @@ pub struct Application {
     collection_allowed: Cell<bool>,
     desktop_discovery: RefCell<desktop::Discovery>,
     desktop_result: RefCell<Option<DesktopResult>>,
-    capture: RefCell<CaptureRequest>,
+    capture: Cell<CaptureRequest>,
+    /// The identity of the last request, which its replies carry.
+    capture_generation: Cell<u64>,
     palettes: Cell<work::Palettes>,
-    connection_source: Cell<Option<work::Source>>,
     connection_generation: Cell<u64>,
     work: RefCell<work::Work>,
-    status: RefCell<String>,
+    world_failed: Cell<bool>,
+    /// Why the connections can't be read, until they are read again.
+    collection_error: RefCell<Option<String>>,
+    /// Why the map can't be updated, until it can be again.
+    scene_error: RefCell<Option<String>>,
     wake: Cell<HWND>,
     presentation: Cell<Option<HWND>>,
     locations: RefCell<Option<Report>>,
@@ -75,7 +79,8 @@ pub struct Application {
     problems: RefCell<Vec<Problem>>,
     origin: RefCell<origin::Origin>,
     origin_timer: Cell<Option<Instant>>,
-    connections: RefCell<Option<Publication>>,
+    /// The accepted facts and the source that measured them.
+    connections: RefCell<Option<(work::Source, Publication)>>,
     scene: Cell<Option<SceneKey>>,
     scene_generation: Cell<u64>,
     presented_scene: Cell<Option<u64>>,
@@ -110,10 +115,13 @@ impl City {
     }
 }
 
+/// A request to start the capture. `ask` says that the person made it, and so
+/// hears when it fails.
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum CaptureRequest {
     Idle,
-    Requesting,
-    Connecting,
+    Requesting { id: u64, ask: bool },
+    Connecting { id: u64, ask: bool },
 }
 
 /// What went wrong, and below it why and what the person can do.
@@ -189,10 +197,7 @@ fn failed(error: std::io::Error) -> Error {
 impl Application {
     #[cfg(test)]
     pub(crate) fn native_broker_publication(&self) -> Option<(work::Source, Publication)> {
-        Some((
-            self.connection_source.get()?,
-            self.connections.borrow().clone()?,
-        ))
+        self.connections.borrow().clone()
     }
 
     #[cfg(test)]
@@ -225,7 +230,7 @@ impl Application {
     }
 
     pub fn finish(&self) {
-        if let Some(publication) = self.connections.take() {
+        if let Some((_, publication)) = self.connections.take() {
             self.work.borrow().retire_publication(publication);
         }
         self.present_model(Arc::default(), Duration::ZERO, Instant::now());
@@ -246,12 +251,14 @@ impl Application {
             collection_allowed: Cell::new(true),
             desktop_discovery: RefCell::new(desktop::Discovery::default()),
             desktop_result: RefCell::new(None),
-            capture: RefCell::new(CaptureRequest::Idle),
+            capture: Cell::new(CaptureRequest::Idle),
+            capture_generation: Cell::new(0),
             palettes: Cell::new(work::Palettes::default()),
-            connection_source: Cell::new(None),
             connection_generation: Cell::new(0),
             work: RefCell::new(work::Work::new()),
-            status: RefCell::new("Loading the map…".into()),
+            world_failed: Cell::new(false),
+            collection_error: RefCell::new(None),
+            scene_error: RefCell::new(None),
             wake: Cell::new(HWND::default()),
             presentation: Cell::new(None),
             locations: RefCell::new(None),
@@ -311,28 +318,13 @@ impl Application {
     fn accept_reply(&self, reply: work::Reply, now: Instant) {
         let mut redraw = false;
         match reply {
-            work::Reply::CaptureCommand(result) => {
-                let connected =
-                    matches!(self.connection_source.get(), Some(work::Source::Broker(_)));
-                self.capture.replace(match result {
-                    _ if connected => CaptureRequest::Idle,
-                    Ok(()) => CaptureRequest::Connecting,
-                    Err(error) => {
-                        self.capture_failed(&error);
-                        CaptureRequest::Idle
-                    }
-                });
-            }
-            work::Reply::CaptureUnavailable => {
-                self.capture.replace(CaptureRequest::Idle);
-            }
+            work::Reply::Capture { id, result } => self.accept_capture(id, result),
             work::Reply::Desktop { id, result } => self.receive_desktop(id, result),
             work::Reply::Placement(result) => {
                 let value = match result {
                     Ok(value) => value,
                     Err(error) => {
-                        self.status
-                            .replace(format!("The window's place couldn't be read: {error}"));
+                        eprintln!("Window placement could not be read: {error}");
                         None
                     }
                 };
@@ -343,12 +335,17 @@ impl Application {
                 redraw |= self.apply_theme();
             }
             work::Reply::Connections(Ok(update)) => {
-                if matches!(update.source, work::Source::Broker(_))
-                    || update.publication.snapshot.coverage == Coverage::Complete
-                {
-                    self.capture.replace(CaptureRequest::Idle);
-                }
-                if self.connection_source.replace(Some(update.source)) != Some(update.source) {
+                let work::ConnectionUpdate {
+                    publication,
+                    source,
+                    usage,
+                } = update;
+                let source_changed = self
+                    .connections
+                    .borrow()
+                    .as_ref()
+                    .is_none_or(|(current, _)| *current != source);
+                if source_changed {
                     self.connection_generation
                         .set(self.connection_generation.get() + 1);
                     self.scene.set(None);
@@ -356,37 +353,22 @@ impl Application {
                     self.pointed.take();
                     redraw |= self.present_model(
                         Arc::default(),
-                        update.publication.snapshot.interval.end,
-                        update.publication.sampled,
+                        publication.snapshot.interval.end,
+                        publication.sampled,
                     );
                     redraw |= self.map.set_traffic(None);
                 }
-                self.usage.set(update.usage.or(self.usage.get()));
-                let publication = update.publication;
-                let snapshot = &publication.snapshot;
-                let mut status = match snapshot.rates {
-                    Some(rates) => format!(
-                        "Receiving {}, sending {}.",
-                        crate::units::rate(rates.received),
-                        crate::units::rate(rates.sent)
-                    ),
-                    None => "Measuring speeds…".into(),
-                };
-                match snapshot.coverage {
-                    Coverage::Lost => status += " Some traffic isn't measured.",
-                    Coverage::Restricted => {
-                        status += " The traffic of each connection isn't measured."
-                    }
-                    Coverage::WarmingUp | Coverage::Complete => {}
-                }
-                status += &format!(" {} active.", snapshot.transferring);
-                *self.status.borrow_mut() = status;
-                if let Some(previous) = self.connections.replace(Some(publication)) {
+                self.usage.set(usage.or(self.usage.get()));
+                if let Some((_, previous)) = self.connections.replace(Some((source, publication))) {
                     self.work.borrow().retire_publication(previous);
+                }
+                self.collection_error.take();
+                if self.capturing() {
+                    self.capture.set(CaptureRequest::Idle);
                 }
             }
             work::Reply::Connections(Err(error)) => {
-                *self.status.borrow_mut() = format!("The connections couldn't be read: {error}");
+                self.collection_error.replace(Some(error));
             }
             work::Reply::Scene {
                 id,
@@ -426,11 +408,11 @@ impl Application {
             } => self.origin.borrow_mut().located(id, version, result, now),
             work::Reply::NetworkWatch(result) => self.origin.borrow_mut().watch_result(result),
             work::Reply::World(Ok(world)) => {
-                self.accept_world(world);
+                self.map.set_world(world);
                 redraw = true;
             }
             work::Reply::World(Err(error)) => {
-                *self.status.borrow_mut() = "The map couldn't be loaded.".into();
+                self.world_failed.set(true);
                 self.report(Problem {
                     title: "The map couldn't be loaded",
                     text: format!("{error}\nTo repair NetMap, install it again."),
@@ -479,15 +461,19 @@ impl Application {
                 self.work.borrow_mut().configure_connections(highlight);
                 redraw = true;
             }
-            let rates = self.connections.borrow().as_ref().and_then(|publication| {
-                let snapshot = &publication.snapshot;
-                // A measurement that takes over has no speeds at first. The ones
-                // from before stay, so the numbers don't jump.
-                let starts = snapshot.coverage == Coverage::WarmingUp;
-                snapshot
-                    .rates
-                    .or_else(|| self.map.rates().filter(|_| starts))
-            });
+            let rates = self
+                .connections
+                .borrow()
+                .as_ref()
+                .and_then(|(_, publication)| {
+                    let snapshot = &publication.snapshot;
+                    // A measurement that takes over has no speeds at first. The ones
+                    // from before stay, so the numbers don't jump.
+                    let starts = snapshot.coverage == Coverage::WarmingUp;
+                    snapshot
+                        .rates
+                        .or_else(|| self.map.rates().filter(|_| starts))
+                });
             redraw |= self.map.set_rates(rates);
             if self.collection_allowed.get()
                 && !self.wake.get().is_invalid()
@@ -496,7 +482,7 @@ impl Application {
                     .borrow_mut()
                     .start_connections(highlight, self.wake.get())
             {
-                *self.status.borrow_mut() = format!("The connections couldn't be read: {error}");
+                self.collection_error.replace(Some(error.to_string()));
             }
         }
         self.complete_cities();
@@ -525,11 +511,6 @@ impl Application {
         self.presentation.set(window);
     }
 
-    fn accept_world(&self, world: Arc<World>) {
-        self.map.set_world(world);
-        *self.status.borrow_mut() = "Looking for connections…".into();
-    }
-
     pub fn prepare_scene(&self) {
         let Some(world) = self.map.world() else {
             return;
@@ -538,7 +519,7 @@ impl Application {
             .connections
             .borrow()
             .as_ref()
-            .map(|publication| (Arc::clone(&publication.snapshot), publication.sampled))
+            .map(|(_, publication)| (Arc::clone(&publication.snapshot), publication.sampled))
         else {
             return;
         };
@@ -587,56 +568,12 @@ impl Application {
             Ok(()) => {
                 self.scene.set(Some(key));
                 self.scene_generation.set(id);
+                self.scene_error.take();
             }
             Err(error) => {
-                *self.status.borrow_mut() = format!("The map couldn't be updated: {error}")
+                self.scene_error.replace(Some(error.to_string()));
             }
         }
-    }
-
-    pub fn status(&self) -> String {
-        let mut status = self.status.borrow().clone();
-        match &*self.capture.borrow() {
-            CaptureRequest::Requesting => status.push_str(" Waiting for administrator permission…"),
-            CaptureRequest::Connecting => status.push_str(" Starting to measure speeds…"),
-            CaptureRequest::Idle => {}
-        }
-        if self.connections.borrow().is_some() {
-            if let Some((located, unlocated)) = self.location_counts() {
-                status.push_str(&format!(
-                    " {located} on the map, {unlocated} without a location."
-                ));
-                if let Some(traffic) = self.map.traffic() {
-                    status.push_str(&format!(" {traffic}."));
-                }
-            } else {
-                status.push_str(" Finding locations…");
-            }
-        }
-        if let Some(usage) = self.map.usage() {
-            status.push_str(&format!(" {usage}."));
-        }
-        status.push(' ');
-        status.push_str(&self.origin_status());
-        if let Some(report) = &*self.locations.borrow() {
-            match &report.cities {
-                Availability::Ready { month, .. } => {
-                    status.push_str(&format!(" City data is from {month}."))
-                }
-                Availability::Failed(error) => {
-                    status.push_str(&format!(" City data couldn't be read: {error}"))
-                }
-                Availability::Missing => {
-                    status.push_str(" The map shows countries until city data arrives.")
-                }
-            }
-        }
-        if let Some(description) = self.pointed_description() {
-            status = format!("{description}. {status}");
-        }
-        self.city_status()
-            .map(|city| format!("{city}. {status}"))
-            .unwrap_or(status)
     }
 
     pub fn paint_map(&self, width: u32, height: u32, dpi: u32) -> Result<Frame> {
@@ -666,17 +603,18 @@ impl Application {
 
     /// Whether the elevated collector measures the whole PC.
     pub fn capturing(&self) -> bool {
-        matches!(self.connection_source.get(), Some(work::Source::Broker(_)))
-            || self
-                .connections
-                .borrow()
-                .as_ref()
-                .is_some_and(|publication| publication.snapshot.coverage == Coverage::Complete)
+        self.connections
+            .borrow()
+            .as_ref()
+            .is_some_and(|(source, publication)| {
+                matches!(source, work::Source::Broker(_))
+                    || publication.snapshot.coverage == Coverage::Complete
+            })
     }
 
     /// Whether the capture neither runs nor starts now.
     pub fn can_capture(&self) -> bool {
-        matches!(*self.capture.borrow(), CaptureRequest::Idle) && !self.capturing()
+        self.capture.get() == CaptureRequest::Idle && !self.capturing()
     }
 
     /// Whether Windows keeps the traffic of each connection from NetMap until an
@@ -685,7 +623,7 @@ impl Application {
         self.connections
             .borrow()
             .as_ref()
-            .is_some_and(|publication| publication.snapshot.coverage == Coverage::Restricted)
+            .is_some_and(|(_, publication)| publication.snapshot.coverage == Coverage::Restricted)
     }
 
     /// What went wrong since the last call, oldest first.
@@ -802,21 +740,40 @@ impl Application {
         if !self.can_capture() {
             return;
         }
+        let id = self.capture_generation.get() + 1;
+        self.capture_generation.set(id);
         let owner = self.presentation.get().unwrap_or(self.wake.get());
         let result = self
             .work
             .borrow_mut()
-            .start_capture(self.wake.get(), owner, ask);
+            .start_capture(id, self.wake.get(), owner, ask);
         match result {
-            Ok(()) => {
-                self.capture.replace(CaptureRequest::Requesting);
-            }
-            Err(error) => {
-                self.capture.replace(CaptureRequest::Idle);
-                self.capture_failed(&error.to_string());
-            }
+            Ok(()) => self.capture.set(CaptureRequest::Requesting { id, ask }),
+            Err(error) => self.capture_failed(&error.to_string()),
         }
         self.refresh_presentation(false);
+    }
+
+    /// Only the request that still runs takes a reply. The worker also reports
+    /// the end of a collector that NetMap already reached.
+    fn accept_capture(&self, id: u64, result: std::result::Result<(), String>) {
+        let (CaptureRequest::Requesting { id: current, ask }
+        | CaptureRequest::Connecting { id: current, ask }) = self.capture.get()
+        else {
+            return;
+        };
+        if id != current {
+            return;
+        }
+        match result {
+            Ok(()) => self.capture.set(CaptureRequest::Connecting { id, ask }),
+            Err(error) => {
+                self.capture.set(CaptureRequest::Idle);
+                if ask {
+                    self.capture_failed(&error);
+                }
+            }
+        }
     }
 
     /// What the map says about the city data; nothing while it is there.
@@ -1013,8 +970,7 @@ impl Application {
                 .save_window_placement(directory, value)
         });
         if let Err(error) = result {
-            self.status
-                .replace(format!("The window's place couldn't be saved: {error}"));
+            eprintln!("Window placement could not be saved: {error}");
         }
     }
 
@@ -1057,6 +1013,102 @@ fn data_directory() -> std::io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{
+        connections::{Bytes, Rates, Snapshot, Window},
+        geography::World,
+    };
+
+    fn connections(source: work::Source) -> work::Reply {
+        work::Reply::Connections(Ok(work::ConnectionUpdate {
+            publication: Publication {
+                snapshot: Arc::new(Snapshot {
+                    observations: Arc::default(),
+                    interval: Window {
+                        begin: Duration::ZERO,
+                        end: Duration::from_secs(2),
+                    },
+                    coverage: Coverage::Restricted,
+                    bytes: Bytes::default(),
+                    rates: Some(Rates {
+                        received: 1024.0,
+                        sent: 0.0,
+                    }),
+                    transferring: 0,
+                }),
+                sampled: Instant::now(),
+            },
+            source,
+            usage: None,
+        }))
+    }
+
+    #[test]
+    fn the_status_says_what_is_known_now() {
+        const RATES: &str = "Receiving 1 KiB/s, sending 0 B/s.";
+        let app = Application::new();
+        let accept = |reply| app.accept_reply(reply, Instant::now());
+        assert!(app.status().starts_with("Loading the map…"));
+        accept(connections(work::Source::Local(1)));
+        assert!(app.status().starts_with(RATES));
+        let world = World::decode(&[0; 8]).unwrap();
+        accept(work::Reply::World(Ok(Arc::new(world))));
+        assert!(app.status().starts_with(RATES));
+
+        accept(work::Reply::Connections(Err("Access is denied.".into())));
+        assert!(
+            app.status()
+                .starts_with("The connections couldn't be read: Access is denied.")
+        );
+        accept(connections(work::Source::Local(1)));
+        assert!(app.status().starts_with(RATES));
+    }
+
+    #[test]
+    fn a_late_capture_reply_leaves_the_present_request_alone() {
+        let app = Application::new();
+        let accept = |reply| app.accept_reply(reply, Instant::now());
+        let started = |id| accept(work::Reply::Capture { id, result: Ok(()) });
+        let stopped = |id| {
+            accept(work::Reply::Capture {
+                id,
+                result: Err("The measurement stopped.".into()),
+            })
+        };
+        app.capture
+            .set(CaptureRequest::Requesting { id: 2, ask: true });
+        stopped(1);
+        assert_eq!(
+            app.capture.get(),
+            CaptureRequest::Requesting { id: 2, ask: true }
+        );
+        started(2);
+        assert_eq!(
+            app.capture.get(),
+            CaptureRequest::Connecting { id: 2, ask: true }
+        );
+        assert!(app.take_problems().is_empty());
+        stopped(2);
+        assert!(app.can_capture());
+        assert_eq!(app.take_problems().len(), 1);
+
+        // The collector that NetMap reached ends the request.
+        app.capture
+            .set(CaptureRequest::Requesting { id: 3, ask: true });
+        accept(connections(work::Source::Broker(
+            windows::core::GUID::zeroed(),
+        )));
+        started(3);
+        stopped(3);
+        assert_eq!(app.capture.get(), CaptureRequest::Idle);
+        assert!(app.take_problems().is_empty());
+
+        // Nobody asked for this one, so nobody hears that it failed.
+        app.capture
+            .set(CaptureRequest::Requesting { id: 4, ask: false });
+        stopped(4);
+        assert_eq!(app.capture.get(), CaptureRequest::Idle);
+        assert!(app.take_problems().is_empty());
+    }
 
     #[test]
     fn origin_transitions_clear_the_pointed_place() {
