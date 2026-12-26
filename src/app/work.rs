@@ -870,7 +870,7 @@ fn launch_collector(owner: HWND) -> io::Result<Option<OwnedHandle>> {
         SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
         ShellExecuteExW,
     };
-    let program = windows::core::HSTRING::from(&*program.to_string_lossy());
+    let program = windows::core::HSTRING::from(program.as_path());
     let mut launch = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS,

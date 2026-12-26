@@ -8,7 +8,6 @@ use flate2::read::GzDecoder;
 use std::{
     fmt,
     io::{Read, Write},
-    os::windows::ffi::OsStrExt,
     sync::atomic::{AtomicBool, Ordering},
 };
 use windows::{
@@ -154,10 +153,6 @@ fn check_cancel(cancelled: &AtomicBool) -> Result<(), Error> {
     }
 }
 
-fn windows_path(path: &Path) -> HSTRING {
-    HSTRING::from_wide(&path.as_os_str().encode_wide().collect::<Vec<_>>())
-}
-
 /// Prepares a validated same-directory candidate without touching the installed
 /// database. Only the registered dataset worker calls this function.
 pub fn build(
@@ -249,14 +244,14 @@ impl Geolocation {
         // Windows replaces no mapped file. From here to the end, a backup that
         // exists holds the data that was in use.
         self.cities = Dataset::Missing;
-        let kept = windows_path(&backup);
+        let kept = HSTRING::from(backup.as_path());
         // SAFETY: Paths are owned same-directory files. Native strings live for
         // each synchronous worker call; the map/UI holds no file/owner borrow.
         let replaced = unsafe {
             if target_exists {
                 ReplaceFileW(
-                    &windows_path(&target),
-                    &windows_path(&candidate.path),
+                    &HSTRING::from(target.as_path()),
+                    &HSTRING::from(candidate.path.as_path()),
                     if serves_backup {
                         PCWSTR::null()
                     } else {
@@ -268,8 +263,8 @@ impl Geolocation {
                 )
             } else {
                 MoveFileExW(
-                    &windows_path(&candidate.path),
-                    &windows_path(&target),
+                    &HSTRING::from(candidate.path.as_path()),
+                    &HSTRING::from(target.as_path()),
                     MOVEFILE_WRITE_THROUGH,
                 )
             }
@@ -293,8 +288,8 @@ impl Geolocation {
                 // SAFETY: This moves only our own file, after its mapping ended.
                 unsafe {
                     let _ = MoveFileExW(
-                        &windows_path(&backup),
-                        &windows_path(&target),
+                        &HSTRING::from(backup.as_path()),
+                        &HSTRING::from(target.as_path()),
                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
                     );
                 }

@@ -1,7 +1,7 @@
 use std::{
     fs::{self, OpenOptions},
     io::{self, Read, Write},
-    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -92,8 +92,8 @@ impl Temporary {
     }
 
     fn replace(&self, target: &Path) -> io::Result<()> {
-        let source = HSTRING::from_wide(&self.0.as_os_str().encode_wide().collect::<Vec<_>>());
-        let target = HSTRING::from_wide(&target.as_os_str().encode_wide().collect::<Vec<_>>());
+        let source = HSTRING::from(self.0.as_path());
+        let target = HSTRING::from(target);
         // SAFETY: Owned same-directory paths outlive this synchronous worker
         // call. No native handle or mapping escapes it.
         unsafe {
