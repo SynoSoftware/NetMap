@@ -405,6 +405,16 @@ fn trace_loss_retires_lifecycle_continuity_without_destroying_census_proof() {
 }
 
 #[test]
+fn a_rundown_that_a_trace_loss_overtakes_still_counts_as_received() {
+    let mut processes = Processes::default();
+    processes.invalidate_trace(at(5));
+    processes.event(fact(1, 42, 900, ProcessKind::Existing));
+    processes.link(at(7));
+    assert!(processes.has_rundown());
+    assert!(processes.resolve(42, at(6)).is_none());
+}
+
+#[test]
 fn an_exit_delivered_before_its_start_still_bounds_the_lifetime() {
     for ended in [1, 3] {
         let mut processes = Processes::default();

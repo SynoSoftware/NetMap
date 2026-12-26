@@ -559,13 +559,18 @@ impl Processes {
     }
 
     pub fn event(&mut self, fact: ProcessFact) {
-        if fact.pid == 0 || fact.at <= self.since {
+        if fact.pid == 0 {
             return;
         }
-        let episodes = self.episodes.entry(fact.pid).or_default();
+        // Windows sends the rundown once. A loss makes its facts too old to
+        // bind, but the rundown has still arrived.
         if fact.kind == ProcessKind::Existing {
             self.rundown = true;
         }
+        if fact.at <= self.since {
+            return;
+        }
+        let episodes = self.episodes.entry(fact.pid).or_default();
         if fact.kind == ProcessKind::Ended {
             // ProcessTrace can deliver an exit before its start. Keep the
             // boundary independently until the matching lifetime is known.
