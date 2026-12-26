@@ -335,6 +335,22 @@ impl Session {
     pub(crate) fn trace_name(&self) -> String {
         String::from_utf16_lossy(&self.name[..self.name.len() - 1])
     }
+    /// A session that has already stopped, and the control of its consumer.
+    #[cfg(test)]
+    pub(crate) fn stopped(dropped: u64) -> (Self, Arc<Control>) {
+        let name = vec![0_u16];
+        let session = Self {
+            handle: None,
+            properties: Properties::new(&name, GUID::zeroed()),
+            name,
+        };
+        let control = Control {
+            handle: AtomicU64::new(INVALID_TRACE),
+            dropped: AtomicU64::new(dropped),
+            malformed: AtomicU64::new(0),
+        };
+        (session, Arc::new(control))
+    }
     pub(crate) fn start() -> io::Result<Self> {
         let guid = GUID::new().map_err(|error| io::Error::other(error.to_string()))?;
         let name: Vec<_> = format!("NetMap-{}-{guid:?}", std::process::id())

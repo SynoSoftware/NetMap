@@ -19,17 +19,44 @@ pub(crate) struct Publication {
     pub sampled: Instant,
 }
 
+/// A trace session, with the events that its consumer delivers.
+struct Trace {
+    session: etw::Session,
+    events: Receiver<etw::Record>,
+    control: Arc<etw::Control>,
+}
+
+impl Trace {
+    fn start(clock: Clock) -> io::Result<(Self, etw::Consumer)> {
+        let session = etw::Session::start()?;
+        let (consumer, events, control) = session.consumer(clock)?;
+        let trace = Self {
+            session,
+            events,
+            control,
+        };
+        Ok((trace, consumer))
+    }
+}
+
+impl Drop for Trace {
+    fn drop(&mut self) {
+        // Consumption closes first, then the session stops as it drops. The
+        // consumer retains its callback inputs until ProcessTrace has returned.
+        let _ = self.control.close();
+    }
+}
+
 /// One native source coordinator. Work launches its consumer separately; this
 /// worker owns table reconciliation, identity evidence and measurement cadence.
 pub(crate) struct Collector {
+    /// None without tracing rights, and after the trace has failed. It is the
+    /// first field, so at exit it closes before the facts are freed.
+    trace: Option<Trace>,
     clock: Clock,
     model: Model,
     processes: Processes,
     pending: VecDeque<etw::Record>,
-    session: Option<etw::Session>,
-    events: Option<Receiver<etw::Record>>,
-    control: Option<Arc<etw::Control>>,
-    limitation: Option<Arc<str>>,
     last_losses: u64,
     discarded: u64,
     loss_boundary: std::time::Duration,
@@ -37,6 +64,8 @@ pub(crate) struct Collector {
     coverage: Coverage,
     /// Events and buffers that Windows lost, from the last statistics.
     native_losses: u64,
+    /// Events that the trace consumer dropped or could not read.
+    consumer_losses: u64,
     /// Measures the total while there is no trace.
     adapters: Adapters,
 }
@@ -46,59 +75,58 @@ impl Collector {
     pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
     #[cfg(test)]
     pub(crate) fn trace_name(&self) -> Option<String> {
-        self.session.as_ref().map(etw::Session::trace_name)
+        self.trace.as_ref().map(|trace| trace.session.trace_name())
     }
     #[cfg(test)]
     pub(crate) fn trace_statistics(&mut self) -> io::Result<etw::Statistics> {
-        self.session
+        self.trace
             .as_mut()
             .ok_or_else(|| io::Error::other("Owned trace unavailable"))?
+            .session
             .statistics()
     }
     pub fn new() -> io::Result<(Self, Option<etw::Consumer>)> {
         let clock = Clock::new()?;
-        let mut collector = Self {
+        let model = Model::new(clock.now()?);
+        // Without tracing rights the tables still give the connections, and
+        // the network adapters give the total.
+        let (trace, consumer) = Trace::start(clock).ok().unzip();
+        let collector = Self {
             clock,
-            model: Model::new(clock.now()?),
+            model,
             processes: Processes::default(),
             pending: VecDeque::new(),
-            session: None,
-            events: None,
-            control: None,
-            limitation: None,
+            trace,
             last_losses: 0,
             discarded: 0,
             loss_boundary: std::time::Duration::ZERO,
             coverage: Coverage::Complete,
             native_losses: 0,
+            consumer_losses: 0,
             adapters: Adapters::default(),
-        };
-        let consumer = match etw::Session::start().and_then(|session| {
-            let (consumer, events, control) = session.consumer(clock)?;
-            collector.session = Some(session);
-            collector.events = Some(events);
-            collector.control = Some(control);
-            Ok(consumer)
-        }) {
-            Ok(consumer) => Some(consumer),
-            Err(error) => {
-                collector.limitation = Some(format!("Traffic collection unavailable: {error}. Showing TCP table observations and the total rates of the network adapters; the rates of each connection and UDP are unavailable.").into());
-                None
-            }
         };
         Ok((collector, consumer))
     }
 
+    /// The consumer has ended, so the trace ends too. What it delivered and
+    /// what it lost before that still count.
     pub fn source_failed(&mut self, error: String) {
-        self.limitation = Some(format!("Traffic consumer stopped: {error}").into());
+        eprintln!("Traffic consumer stopped: {error}");
+        self.poll();
+        self.read_consumer_losses();
+        // Windows' own count is read a last time, so a loss since the last
+        // pass still marks the events that wait. A failed read keeps the
+        // earlier count.
+        let _ = self.read_statistics();
+        self.trace = None;
     }
 
     pub fn poll(&mut self) {
         for _ in 0..4096 {
             let Some(event) = self
-                .events
+                .trace
                 .as_ref()
-                .and_then(|events| events.try_recv().ok())
+                .and_then(|trace| trace.events.try_recv().ok())
             else {
                 break;
             };
@@ -129,7 +157,8 @@ impl Collector {
         self.poll();
         let now = self.clock.now()?;
         let statistics_failed = self.read_statistics().is_err();
-        let losses = self.losses();
+        self.read_consumer_losses();
+        let losses = self.discarded + self.consumer_losses + self.native_losses;
         let lost = losses != self.last_losses;
         self.last_losses = losses;
         let continuity_uncertain = lost || statistics_failed;
@@ -167,11 +196,7 @@ impl Collector {
         }
         let coverage = if lost {
             Coverage::Lost
-        } else if self.session.is_none()
-            || self.limitation.is_some()
-            || !complete_table
-            || statistics_failed
-        {
+        } else if self.trace.is_none() || !complete_table || statistics_failed {
             Coverage::Restricted
         } else if self.processes.has_rundown() {
             Coverage::Complete
@@ -222,8 +247,8 @@ impl Collector {
         let sampled = Instant::now();
         let coverage = std::mem::replace(&mut self.coverage, Coverage::Complete);
         let mut snapshot = self.model.publish(now, highlight, coverage);
-        if self.limitation.is_some() {
-            // There is no trace. The connections stay useful without the total.
+        if self.trace.is_none() {
+            // The connections stay useful without the total.
             snapshot.rates = self.adapters.sample(now).unwrap_or_default();
         }
         Ok(Publication {
@@ -257,21 +282,19 @@ impl Collector {
     }
 
     fn read_statistics(&mut self) -> io::Result<()> {
-        if let Some(session) = &mut self.session {
-            let statistics = session.statistics()?;
+        if let Some(trace) = &mut self.trace {
+            let statistics = trace.session.statistics()?;
             self.native_losses =
                 u64::from(statistics.events_lost) + u64::from(statistics.buffers_lost);
         }
         Ok(())
     }
 
-    /// Everything lost so far: by NetMap, in the consumer and in Windows.
-    fn losses(&self) -> u64 {
-        let consumer = self.control.as_ref().map_or(0, |control| {
-            let (dropped, invalid) = control.losses();
-            dropped + invalid
-        });
-        self.discarded + consumer + self.native_losses
+    fn read_consumer_losses(&mut self) {
+        if let Some(trace) = &self.trace {
+            let (dropped, invalid) = trace.control.losses();
+            self.consumer_losses = dropped + invalid;
+        }
     }
 
     fn accept(&mut self, fact: etw::Fact) {
@@ -330,19 +353,6 @@ impl Collector {
     }
 }
 
-impl Drop for Collector {
-    fn drop(&mut self) {
-        // This worker closes consumption and its own session. Consumer retains
-        // callback inputs independently until ProcessTrace has actually returned.
-        if let Some(control) = &self.control {
-            let _ = control.close();
-        }
-        if let Some(session) = &mut self.session {
-            let _ = session.stop();
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,17 +365,61 @@ mod tests {
             model: Model::new(Duration::ZERO),
             processes: Processes::default(),
             pending: VecDeque::new(),
-            session: None,
-            events: None,
-            control: None,
-            limitation: None,
+            trace: None,
             last_losses: 0,
             discarded: 0,
             loss_boundary: Duration::ZERO,
             coverage: Coverage::Complete,
             native_losses: 0,
+            consumer_losses: 0,
             adapters: Adapters::default(),
         }
+    }
+
+    /// A trace that needs no tracing rights. The check sends its events, and
+    /// its session has no statistics.
+    fn trace(events: Receiver<etw::Record>, dropped: u64) -> Trace {
+        let (session, control) = etw::Session::stopped(dropped);
+        Trace {
+            session,
+            events,
+            control,
+        }
+    }
+
+    #[test]
+    fn a_failed_trace_restricts_coverage_and_keeps_its_last_events_and_losses() {
+        let mut source = source();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        source.trace = Some(trace(receiver, 3));
+        let at = source.clock.now().unwrap() + Duration::from_secs(60);
+        sender
+            .try_send(etw::Record::Process(etw::ProcessFact {
+                at,
+                pid: 42,
+                key: Some(900),
+                kind: etw::ProcessKind::Existing,
+            }))
+            .unwrap();
+        source.source_failed("Trace consumption ended unexpectedly".into());
+        assert!(source.trace.is_none());
+        assert_eq!(source.pending.len(), 1);
+        // Only the failure read the three events that the consumer dropped.
+        source.accumulate().unwrap();
+        assert!(source.processes.has_rundown());
+        assert_eq!(source.coverage, Coverage::Lost);
+        source.coverage = Coverage::Complete;
+        source.accumulate().unwrap();
+        assert_eq!(source.coverage, Coverage::Restricted);
+    }
+
+    #[test]
+    fn a_trace_without_statistics_stays_in_place() {
+        let mut source = source();
+        let (_sender, receiver) = std::sync::mpsc::sync_channel(1);
+        source.trace = Some(trace(receiver, 0));
+        source.accumulate().unwrap();
+        assert!(source.trace.is_some());
     }
 
     #[test]
@@ -418,7 +472,7 @@ mod tests {
         };
         source.accept(fact(Duration::from_millis(1), Kind::Opened));
         let (sender, receiver) = std::sync::mpsc::sync_channel(4096);
-        source.events = Some(receiver);
+        source.trace = Some(trace(receiver, 0));
         for pass in 0..8 {
             for _ in 0..2 {
                 for _ in 0..4096 {

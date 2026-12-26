@@ -161,14 +161,23 @@ struct Seen {
     last: Window,
 }
 
+/// What the trace still proves about the lifetime of an episode.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Proof {
+    Trusted,
+    /// Another episode can own the same evidence. Each link checks it again.
+    Ambiguous,
+    /// The trace lost events after this evidence, so it stays unproven.
+    Lost,
+}
+
 #[derive(Clone, Copy)]
 struct Trace {
-    epoch: u64,
     first: Duration,
     born: bool,
     key: Option<u64>,
     end: Option<Duration>,
-    trusted: bool,
+    proof: Proof,
 }
 
 struct Episode {
@@ -204,7 +213,7 @@ impl Episode {
             return true;
         }
         self.trace.is_some_and(|trace| {
-            trace.trusted
+            trace.proof == Proof::Trusted
                 && at > trace.first
                 && trace.end.is_none_or(|end| at < end)
                 && (!self.missing || trace.end.is_some())
@@ -218,7 +227,6 @@ pub(super) struct Processes {
     ended: Vec<ProcessFact>,
     next: u64,
     rundown: bool,
-    epoch: u64,
     since: Duration,
 }
 
@@ -296,7 +304,7 @@ impl Processes {
                 .enumerate()
                 .filter(|(_, episode)| {
                     episode.trace.is_some_and(|trace| {
-                        trace.epoch == self.epoch
+                        trace.proof != Proof::Lost
                             && trace.key == fact.key
                             && trace.first <= fact.at
                             && trace.end.is_none_or(|end| fact.at <= end)
@@ -349,12 +357,11 @@ impl Processes {
             .min();
         let mut episode = Episode::new(fact.pid, &mut self.next);
         episode.trace = Some(Trace {
-            epoch: self.epoch,
             first: fact.at,
             born: fact.kind == ProcessKind::Started,
             key: fact.key,
             end,
-            trusted: true,
+            proof: Proof::Trusted,
         });
         episodes.push(episode);
     }
@@ -372,7 +379,7 @@ impl Processes {
                     index += 1;
                     continue;
                 };
-                if trace.epoch != self.epoch {
+                if trace.proof == Proof::Lost {
                     index += 1;
                     continue;
                 }
@@ -398,17 +405,21 @@ impl Processes {
                     .map(|(index, _)| index)
                     .collect();
                 if candidates.len() != 1 {
-                    trace.trusted = trace.epoch == self.epoch
-                        && candidates.is_empty()
+                    let unclaimed = candidates.is_empty()
                         && (trace.born
                             || !episodes.iter().any(|episode| episode.sequence.is_some()));
+                    trace.proof = if unclaimed {
+                        Proof::Trusted
+                    } else {
+                        Proof::Ambiguous
+                    };
                     episodes[index].trace = Some(trace);
                     index += 1;
                     continue;
                 }
                 let candidate = candidates[0];
                 if episodes[index].used && episodes[candidate].used {
-                    episodes[index].trace.as_mut().unwrap().trusted = false;
+                    episodes[index].trace.as_mut().unwrap().proof = Proof::Ambiguous;
                     index += 1;
                     continue;
                 }
@@ -423,7 +434,7 @@ impl Processes {
                 retained.sequence = retained.sequence.or(removed.sequence);
                 retained.seen = retained.seen.or(removed.seen);
                 retained.missing |= removed.missing;
-                trace.trusted = trace.epoch == self.epoch;
+                trace.proof = Proof::Trusted;
                 retained.trace = Some(trace);
                 index = 0;
             }
@@ -460,13 +471,12 @@ impl Processes {
     }
 
     pub fn invalidate_trace(&mut self, at: Duration) {
-        self.epoch += 1;
         self.since = at;
         self.ended.clear();
         for episodes in self.episodes.values_mut() {
             for episode in episodes {
                 if let Some(trace) = &mut episode.trace {
-                    trace.trusted = false;
+                    trace.proof = Proof::Lost;
                 }
             }
         }
