@@ -7,7 +7,9 @@ use std::{
     time::Duration,
 };
 use windows::{
-    Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS},
+    Wdk::System::SystemInformation::{
+        NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS, SystemProcessInformation,
+    },
     Win32::{
         Foundation::{FILETIME, HANDLE, UNICODE_STRING},
         System::Threading::{
@@ -112,6 +114,34 @@ struct BasicProcess {
     name: UNICODE_STRING,
 }
 
+// SDK winternl.h's SYSTEM_PROCESS_INFORMATION up to the parent. Its documentation
+// names the creation time, inside Reserved1, as what detects reuse here.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FullProcess {
+    next: u32,
+    threads: u32,
+    reserved: [u64; 3],
+    created: u64,
+    times: [u64; 2],
+    name: UNICODE_STRING,
+    priority: i32,
+    pid: HANDLE,
+    parent: HANDLE,
+}
+
+impl From<FullProcess> for BasicProcess {
+    fn from(process: FullProcess) -> Self {
+        Self {
+            next: process.next,
+            pid: process.pid,
+            parent: process.parent,
+            sequence: process.created,
+            name: process.name,
+        }
+    }
+}
+
 pub(super) struct Census {
     pub window: Window,
     pub sequences: HashMap<u32, u64>,
@@ -119,7 +149,18 @@ pub(super) struct Census {
 }
 
 impl Census {
+    /// Windows 10, and Windows 11 before build 26100.4770, have only the second
+    /// list, which costs more to read.
     pub fn read(clock: Clock) -> io::Result<Self> {
+        Self::read_list::<BasicProcess>(SYSTEM_INFORMATION_CLASS(252), clock)
+            .or_else(|_| Self::read_list::<FullProcess>(SystemProcessInformation, clock))
+    }
+
+    /// `T` is the start of each record in the list of this `class`.
+    fn read_list<T: Copy + Into<BasicProcess>>(
+        class: SYSTEM_INFORMATION_CLASS,
+        clock: Clock,
+    ) -> io::Result<Self> {
         let begin = clock.now()?;
         let mut buffer = vec![0_u64; 8192];
         for _ in 0..4 {
@@ -130,7 +171,7 @@ impl Census {
             // handles. ImageName pointers are neither followed nor retained.
             let status = unsafe {
                 NtQuerySystemInformation(
-                    SYSTEM_INFORMATION_CLASS(252),
+                    class,
                     buffer.as_mut_ptr().cast(),
                     capacity as u32,
                     &mut returned,
@@ -138,27 +179,28 @@ impl Census {
             };
             if status.is_ok() {
                 let length = returned as usize;
-                if length > capacity || length < size_of::<BasicProcess>() {
+                if length > capacity || length < size_of::<T>() {
                     break;
                 }
                 let mut offset = 0;
                 let mut sequences = HashMap::new();
                 let mut parents = HashMap::new();
                 loop {
-                    if offset > length - size_of::<BasicProcess>() {
+                    if offset > length - size_of::<T>() {
                         return Err(io::Error::other("Invalid process census"));
                     }
                     // SAFETY: The complete record lies inside initialized native
                     // output. Unaligned reading also handles a malformed offset
                     // without creating an invalid Rust reference.
-                    let process = unsafe {
+                    let process: BasicProcess = unsafe {
                         buffer
                             .as_ptr()
                             .cast::<u8>()
                             .add(offset)
-                            .cast::<BasicProcess>()
+                            .cast::<T>()
                             .read_unaligned()
-                    };
+                    }
+                    .into();
                     let pid = u32::try_from(process.pid.0 as usize)
                         .map_err(|_| io::Error::other("Invalid process ID"))?;
                     sequences.insert(pid, process.sequence);
@@ -177,7 +219,7 @@ impl Census {
                             parents,
                         });
                     }
-                    if (process.next as usize) < size_of::<BasicProcess>() {
+                    if (process.next as usize) < size_of::<T>() {
                         break;
                     }
                     offset = offset

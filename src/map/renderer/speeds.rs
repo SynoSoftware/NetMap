@@ -5,7 +5,7 @@
 use super::device::{Device, alpha};
 use crate::{
     connections::Rates,
-    map::{Appearance, Help, Prepared, SpeedCorner, Traffic, Usage},
+    map::{Appearance, Help, Prepared, SpeedCorner, Traffic, Usage, icon_font},
     units::{count, rate},
 };
 use std::sync::Arc;
@@ -165,7 +165,7 @@ impl Subject {
                 }
                 if let Some(usage) = usage {
                     rows.push(row(vec![
-                        glyph(0xeea1, format!("{:.0}%", 100.0 * usage.pc), "CPU"),
+                        glyph(0xe950, format!("{:.0}%", 100.0 * usage.pc), "CPU"),
                         item(
                             Icon::NetMap,
                             format!("{:.1}%", 100.0 * usage.netmap),
@@ -219,9 +219,10 @@ impl Speeds {
                 format.SetLineSpacing(DWRITE_LINE_SPACING_METHOD_UNIFORM, line, baseline)?;
                 Ok::<_, windows::core::Error>(format)
             };
+            let icons = icon_font()?;
             let formats = |size: f32, icon: f32, line: f32| {
                 // An icon fills the height of its font, from the baseline up.
-                let icon = create(w!("Segoe Fluent Icons"), icon, line, (line + icon) / 2.0)?;
+                let icon = create(icons, icon, line, (line + icon) / 2.0)?;
                 icon.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
                 Ok::<_, windows::core::Error>(Formats {
                     words: create(w!("Segoe UI"), size, line, 0.8 * line)?,

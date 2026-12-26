@@ -6,10 +6,10 @@ release executable, stages one package and passes its Cargo version and exact
 payload to ISCC.
 Use `-ISCCPath 'C:/path/to/ISCC.exe'` for a nonstandard compiler location.
 
-The installer requires Inno Setup 7 and targets Windows 11 x64. It installs for
-all users of the PC under `C:/Program Files/NetMap`, so it asks for
-administrator permission once. NetMap starts its own `netmap.exe` as
-administrator to measure each connection. In a folder that the person can write to, any
+The installer requires Inno Setup 7 and targets Windows 10 version 1809 or later
+and Windows 11, x64 only. It installs for all users of the PC under
+`C:/Program Files/NetMap`, so it asks for administrator permission once.
+NetMap starts its own `netmap.exe` as administrator to measure each connection. In a folder that the person can write to, any
 program of theirs could replace that file and get administrator rights at the
 next prompt. A person who chooses another folder in Setup loses this protection
 unless that folder is protected too.

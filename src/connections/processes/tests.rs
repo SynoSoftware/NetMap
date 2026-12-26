@@ -433,3 +433,30 @@ fn birth_during_census_binds_to_its_published_sequence() {
     );
     assert_eq!(processes.sequence(42, 100), Some(original));
 }
+
+#[test]
+fn a_census_identifies_this_process_also_without_windows_newest_list() {
+    use windows::Win32::{
+        Foundation::FILETIME,
+        System::Threading::{GetCurrentProcess, GetProcessTimes},
+    };
+    let [mut created, mut exit, mut kernel, mut user] = [FILETIME::default(); 4];
+    // SAFETY: The pseudo handle needs no closing, and all four outputs are live.
+    unsafe {
+        GetProcessTimes(
+            GetCurrentProcess(),
+            &mut created,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .unwrap();
+    let created = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+
+    let clock = Clock::new().unwrap();
+    let own = std::process::id();
+    let older = Census::read_list::<FullProcess>(SystemProcessInformation, clock).unwrap();
+    assert_eq!(older.sequences.get(&own), Some(&created));
+    assert!(Census::read(clock).unwrap().sequences.contains_key(&own));
+}

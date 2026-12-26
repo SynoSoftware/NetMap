@@ -59,7 +59,7 @@ the complete renderer/collector measurements defined in the plan.
 
 ## Prerequisites
 
-- Windows 11 x64.
+- Windows 10 version 1809 or later, or Windows 11, x64.
 - Rust through rustup; `rust-toolchain.toml` pins the toolchain, rustfmt and Clippy.
 - Visual Studio Build Tools with Desktop development with C++ and a Windows SDK
   (MSVC linker, resource compiler and headers).

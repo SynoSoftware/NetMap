@@ -2,7 +2,7 @@
 //! the window, under a tint of the theme's background.
 //! Ported from TinyTorrent2 engine/src/Desktop/Acrylic.cpp at 901a7cbb.
 
-use crate::map::Appearance;
+use crate::map::{Appearance, icon_font};
 use std::{ffi::c_void, marker::PhantomData, mem::size_of, rc::Rc};
 use windows::{
     Win32::{
@@ -193,13 +193,14 @@ impl Font {
         Self::new(size, dpi, |font| font.lfWeight = weight)
     }
 
-    /// Windows 11's icon font.
+    /// Windows' icon font.
     pub fn glyphs(size: i32, dpi: u32) -> Result<Self> {
+        let name = icon_font()?;
+        // SAFETY: The name is a static string that ends with a null.
+        let name = unsafe { name.as_wide() };
         Self::new(size, dpi, |font| {
             font.lfFaceName.fill(0);
-            for (to, from) in font.lfFaceName.iter_mut().zip("Segoe Fluent Icons".bytes()) {
-                *to = u16::from(from);
-            }
+            font.lfFaceName[..name.len()].copy_from_slice(name);
         })
     }
 

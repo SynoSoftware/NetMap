@@ -1059,7 +1059,8 @@ endpoints and partial-read evidence. The owned ETW adapter is present, using
 verified v2 event prefixes, one raw-QPC clock, a bounded nonwaiting callback queue
 and owned controller/consumer lifetimes. Work now registers aggregation and
 consumption separately; native consumer ownership passes directly between
-workers. Native process censuses use Windows sequence numbers and conservative
+workers. Native process censuses use Windows sequence numbers, or
+creation times on Windows before 11 build 26100.4770, and conservative
 capture bounds, preserving PID-reuse uncertainty for delayed events. Coalesced
 snapshots reach Application; a separate registered worker caches current-version
 locations and prepares map groups. Collection timestamps survive lookup and UI
@@ -1172,6 +1173,10 @@ stack. Show host-visible virtual-adapter traffic without claiming guest process
 attribution that Windows did not supply.
 
 ### Product and technical constraints
+
+NetMap runs on Windows 10 version 1809 or later and on Windows 11, x64 only. A
+native feature that Windows 10 lacks needs a fallback that keeps the fact or the
+icon on the map; the frame's rounded corners may be missing there.
 
 Use Rust with Microsoft's `windows` crate, Win32, Direct2D, DirectWrite,
 Direct3D 11 and DXGI. Keep one map implementation and one authoritative

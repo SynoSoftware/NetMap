@@ -5,8 +5,14 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    Win32::{Foundation::HWND, Graphics::Direct2D::Common::D2D1_COLOR_F},
-    core::Result,
+    Win32::{
+        Foundation::HWND,
+        Graphics::{
+            Direct2D::Common::D2D1_COLOR_F,
+            DirectWrite::{DWRITE_FACTORY_TYPE_SHARED, DWriteCreateFactory, IDWriteFactory},
+        },
+    },
+    core::{BOOL, PCWSTR, Result, w},
 };
 
 use crate::connections::{Highlight, Rates};
@@ -295,6 +301,29 @@ impl Appearance {
     pub fn static_marks(self) -> bool {
         self.contrast.is_some() || !self.animations
     }
+}
+
+/// The icon font of Windows 11, or of Windows 10. An icon that NetMap draws must be
+/// in both, under the same code.
+pub(crate) fn icon_font() -> Result<PCWSTR> {
+    let newest = w!("Segoe Fluent Icons");
+    let mut fonts = None;
+    let mut index = 0;
+    let mut installed = BOOL(0);
+    // SAFETY: DirectWrite fills the local values, and the collection it returns
+    // lives through the search.
+    unsafe {
+        let factory: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+        factory.GetSystemFontCollection(&mut fonts, false)?;
+        if let Some(fonts) = fonts {
+            fonts.FindFamilyName(newest, &mut index, &mut installed)?;
+        }
+    }
+    Ok(if installed.as_bool() {
+        newest
+    } else {
+        w!("Segoe MDL2 Assets")
+    })
 }
 
 impl Map {

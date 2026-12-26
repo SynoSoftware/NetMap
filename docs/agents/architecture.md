@@ -175,7 +175,8 @@ The [build instructions](../../README.md) describe the implemented scaffold and
 commands. [Installer sources](../../installer/README.md) live in this repository;
 generated setup files live under artifacts, not beside their sources. Cargo is
 the version authority for executable resources, packages and setup. The
-installer targets all users of a Windows 11 x64 PC; collector privilege and
+installer targets all users of an x64 PC with Windows 10 version 1809 or later;
+collector privilege and
 stage 2 screen saver installation remain separate product decisions.
 
 **Interfaces and state.** `main.rs` wires process startup and finalization;

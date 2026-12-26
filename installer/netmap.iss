@@ -26,7 +26,8 @@ PrivilegesRequired=admin
 SetupArchitecture=x64
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64compatible
-MinVersion=10.0.22000
+; Windows 10 version 1809.
+MinVersion=10.0.17763
 ; The code below closes the NetMap of the person who runs Setup. This closes one
 ; that another person left running: it ignores a request, so it needs force.
 CloseApplications=force
@@ -86,7 +87,7 @@ ExitSetupMessage=Exit Setup?%n%nThis version of NetMap won't be installed.%nTo i
 SetupAborted=Setup didn't finish.%n%nFix the problem, then run Setup again.
 
 ; Setup shows this text for an older Windows and for another processor type.
-WindowsVersionNotSupported=NetMap doesn't run on this PC.%n%nIt needs Windows 11 and an Intel or AMD processor.
+WindowsVersionNotSupported=NetMap doesn't run on this PC.%n%nIt needs Windows 10 version 1809 or later, or Windows 11, and an Intel or AMD processor.
 AdminPrivilegesRequired=You need administrator rights to install NetMap.%n%nSign in as an administrator, then run Setup again.
 SetupFileCorrupt=The setup file is damaged.%n%nDownload it again, then run it.
 SetupFileCorruptOrWrongVer=The setup file is damaged.%n%nDownload it again, then run it.
