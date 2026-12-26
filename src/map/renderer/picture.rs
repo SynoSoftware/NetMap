@@ -2,11 +2,12 @@
 // This Source Code Form is subject to the Mozilla Public License, v. 2.0.
 // If a copy was not distributed with this file, obtain one at https://mozilla.org/MPL/2.0/.
 
-use super::{device::Device, routes::Shown};
+use super::{GLIDE, device::Device, routes::Shown};
 use crate::{
     geography::Point,
     map::{Appearance, viewport::Viewport},
 };
+use std::time::Duration;
 use windows::{Win32::Graphics::Direct2D::ID2D1Bitmap1, core::Result};
 use windows_numerics::Vector2;
 
@@ -20,6 +21,9 @@ pub(super) struct Picture {
     pub size: (u32, u32, u32),
     margin: Vector2,
     drawn: Option<Drawn>,
+    /// The arcs from before a change, and when it came. They glide into the new
+    /// ones, and their bitmap then waits for the next change.
+    earlier: Option<(ID2D1Bitmap1, Duration)>,
 }
 
 pub(super) struct Drawn {
@@ -55,6 +59,7 @@ impl Picture {
             // Whole pixels keep a resting view's picture sharp.
             margin: Vector2::new(margin.0 as f32, margin.1 as f32) * 96.0 / dpi as f32,
             drawn: None,
+            earlier: None,
         })
     }
 
@@ -75,13 +80,70 @@ impl Picture {
         })
     }
 
+    /// Keeps the arcs that show now, before a redraw gives them other `facts`.
+    pub fn keep_earlier(
+        &mut self,
+        device: &Device,
+        view: &Viewport,
+        facts: &Facts,
+        now: Duration,
+    ) -> Result<()> {
+        // Only arcs in the same place and colors can glide.
+        let Some(drawn) = self.drawn.as_ref().filter(|drawn| {
+            drawn.view == *view
+                && drawn.facts.appearance == facts.appearance
+                && drawn.facts.origin == facts.origin
+        }) else {
+            self.earlier = None;
+            return Ok(());
+        };
+        // A redraw can also finish the same change. A second change during a
+        // glide joins it, because the mix that shows then has no bitmap.
+        if drawn.facts == *facts || self.gliding(now).is_some() {
+            return Ok(());
+        }
+        let spare = match self.earlier.take() {
+            Some((bitmap, _)) => bitmap,
+            None => {
+                // SAFETY: This reads a property of a live bitmap.
+                let size = unsafe { self.arcs.GetPixelSize() };
+                device.bitmap(size.width, size.height)?
+            }
+        };
+        self.earlier = Some((std::mem::replace(&mut self.arcs, spare), now));
+        Ok(())
+    }
+
+    pub fn drop_earlier(&mut self) {
+        self.earlier = None;
+    }
+
+    /// The earlier arcs while they glide, and how much of the new ones shows.
+    pub fn gliding(&self, now: Duration) -> Option<(&ID2D1Bitmap1, f32)> {
+        let (arcs, since) = self.earlier.as_ref()?;
+        // Another source of connections brings another clock.
+        let passed = now.checked_sub(*since)?;
+        (passed < GLIDE).then(|| (arcs, passed.div_duration_f32(GLIDE)))
+    }
+
     pub fn finish(&mut self, drawn: Drawn) {
         self.drawn = Some(drawn);
     }
 
-    pub fn draw(&self, device: &Device, layer: &ID2D1Bitmap1, view: &Viewport) {
+    pub fn draw_land(&self, device: &Device, view: &Viewport) {
         if let Some(drawn) = &self.drawn {
-            device.draw_bitmap(layer, &self.raster(&drawn.view).onto(view));
+            device.draw_bitmap(&self.land, 1.0, &self.raster(&drawn.view).onto(view));
+        }
+    }
+
+    pub fn draw_arcs(&self, device: &Device, view: &Viewport, now: Duration) {
+        let Some(drawn) = &self.drawn else {
+            return;
+        };
+        let place = self.raster(&drawn.view).onto(view);
+        match self.gliding(now) {
+            Some((earlier, amount)) => device.draw_mixed(earlier, &self.arcs, amount, &place),
+            None => device.draw_bitmap(&self.arcs, 1.0, &place),
         }
     }
 }

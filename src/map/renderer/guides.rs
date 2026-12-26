@@ -52,6 +52,10 @@ impl GreatCircle {
         }
     }
 
+    pub fn degrees(&self) -> f64 {
+        self.angle.to_degrees()
+    }
+
     /// The point a fraction of the way from the origin to the end.
     pub fn at(&self, fraction: f64) -> Point {
         let travelled = self.angle * fraction;
@@ -183,6 +187,7 @@ fn sphere(point: Point) -> Vector3 {
 
 /// The way of one arc in map coordinates.
 pub(super) struct Guide {
+    pub circle: GreatCircle,
     pub path: ID2D1PathGeometry1,
     pub lines: Vec<Vec<Vector2>>,
     pub reach: Extent,
@@ -201,6 +206,7 @@ impl Guide {
             .map(|line| Extent::of(line))
             .fold(Extent::empty(), Extent::with);
         Ok(Self {
+            circle,
             path: device.path(lines.iter().map(Vec::as_slice), false)?,
             reach: circle.bounds(sampled),
             lines,

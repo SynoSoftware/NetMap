@@ -1,4 +1,5 @@
 use super::Problem;
+use crate::map::{DotSpeed, Dots};
 
 mod shortcut;
 pub(super) mod storage;
@@ -29,6 +30,8 @@ pub struct Preferences {
     // The displays that show the map. Empty follows the current primary one.
     pub monitors: Vec<String>,
     pub move_key: Shortcut,
+    pub dots: Dots,
+    pub dot_speed: DotSpeed,
 }
 
 impl Default for Preferences {
@@ -41,6 +44,8 @@ impl Default for Preferences {
             desktop: false,
             monitors: Vec::new(),
             move_key: Shortcut::default(),
+            dots: Dots::default(),
+            dot_speed: DotSpeed::default(),
         }
     }
 }
@@ -51,6 +56,8 @@ pub enum Change {
     Desktop(bool),
     Displays(Vec<String>),
     MoveKey(Shortcut),
+    Dots(Dots),
+    DotSpeed(DotSpeed),
     Theme(Theme),
 }
 
@@ -61,6 +68,8 @@ impl Preferences {
                 Change::Desktop(desktop) => self.desktop = desktop,
                 Change::Displays(monitors) => self.monitors = monitors,
                 Change::MoveKey(key) => self.move_key = key,
+                Change::Dots(dots) => self.dots = dots,
+                Change::DotSpeed(speed) => self.dot_speed = speed,
                 Change::Theme(theme) => self.theme = theme,
             }
         }

@@ -91,9 +91,11 @@ These parts of TinyTorrent2 are left out on purpose:
 
 - Its render worker and Win2D game loop. NetMap draws on the UI thread, and the
   kept picture makes a moving frame cheap.
-- Its moving dots and its gradual change of strengths. NetMap is a desktop
-  background, so a route's color shows the direction and the map changes once with
-  each sample.
+- Its gradual change of strengths, and dots that each stand for a number of bytes.
+  NetMap is a desktop background, so the map changes once with each sample. Its
+  own moving dots are off until the person asks for them, and only time and the
+  route's strength place them. While they move, the kept picture of the last
+  sample fades into the new one, so no arc is drawn again for the fade.
 - Its connected and known peers. NetMap shows new idle connections through the
   establishment highlight.
 - Its incremental model updates. NetMap's worker arranges each snapshot whole.
@@ -125,7 +127,7 @@ lifetime and invalidation behavior.
 | Per-route paint | Reuse core/halo radial gradients and geometry realizations. Adjust brush transforms and opacity; rebuild only for the source's actual colour, scale or width changes. |
 | Width quantization | Preserve quarter-DIP core-width and half-DIP halo-width steps to avoid rebuilding every interpolated width. |
 | Cached shared glow | Retain the command list and cropped blur output while view, size, palette, arrangement and its activity inputs are unchanged. Invalidate after deferred geometry replacement. A moving view carries the glow of the same arcs along, also when arcs enter the view or change strength, and its halo strokes wait for the rest. |
-| Stepped activity | Change strengths and establishment fades together with each sample, so the picture is drawn once. A change of strength too small to see keeps the picture. A step that changes only hidden arcs or idle countries keeps the picture. |
+| Stepped activity | Change strengths and establishment fades together with each sample, so the picture is drawn once. A change of strength too small to see keeps the picture. A step that changes only hidden arcs or idle countries keeps the picture. While dots move, mix the arcs from before the sample with the new ones for a second instead of drawing steps between them. |
 | Departed arcs | Keep the guide and brush of the last 200 arcs that left the map, for their return. |
 | Batched markers | Reuse white light bitmaps and tint them in a sprite batch. Do not issue a new bitmap allocation for each destination. |
 | Event-driven frames | Redraw on accepted changes, navigation, inspection, appearance, pending rebuilds or establishment fades. Stop when those visible effects settle. Static holds use the next deadline wake, not a permanent animation loop or a timer per connection. |

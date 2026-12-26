@@ -81,6 +81,8 @@ struct State {
     traffic: Arc<str>,
     note: Arc<str>,
     hint: Arc<str>,
+    dots: Dots,
+    dot_speed: DotSpeed,
     revision: u64,
 }
 
@@ -123,7 +125,17 @@ pub struct Prepared {
     pub traffic: Arc<str>,
     /// What the mouse and the keys do now; empty for nothing to say.
     pub hint: Arc<str>,
+    /// How fast dots move along the lines; none while no dots do.
+    pub dots: Option<DotSpeed>,
     revision: u64,
+}
+
+impl Prepared {
+    /// Whether the map glides from one sample to the next. Only the dots already
+    /// draw every frame, and a still map changes once with each sample.
+    fn glides(&self) -> bool {
+        self.dots.is_some() && !self.appearance.static_marks()
+    }
 }
 
 pub struct Update {
@@ -150,6 +162,23 @@ pub enum Frame {
     Idle,
     Again,
     After(Duration),
+}
+
+/// Where dots move along the lines, the way that their traffic goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Dots {
+    #[default]
+    Off,
+    Window,
+    Everywhere,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DotSpeed {
+    Slow,
+    #[default]
+    Medium,
+    Fast,
 }
 
 /// The corner of the map's right side that shows the speeds.
@@ -265,6 +294,17 @@ impl Map {
             return false;
         }
         state.hint = hint.into();
+        state.revision += 1;
+        true
+    }
+
+    pub fn set_dots(&self, dots: Dots, speed: DotSpeed) -> bool {
+        let mut state = self.state.borrow_mut();
+        if (state.dots, state.dot_speed) == (dots, speed) {
+            return false;
+        }
+        state.dots = dots;
+        state.dot_speed = speed;
         state.revision += 1;
         true
     }
@@ -389,6 +429,9 @@ impl Map {
     ) -> Result<Frame> {
         let mut prepared = self.prepared(None);
         prepared.speeds.corner = corner;
+        if self.state.borrow().dots != Dots::Everywhere {
+            prepared.dots = None;
+        }
         prepared.appearance.translucent = false;
         prepared.hint = Arc::default();
         let size = dips(width, height, dpi);
@@ -732,6 +775,7 @@ impl Map {
                 &state.note
             }),
             hint: Arc::clone(&state.hint),
+            dots: (state.dots != Dots::Off).then_some(state.dot_speed),
             revision: state.revision,
         }
     }

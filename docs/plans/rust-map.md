@@ -1268,15 +1268,25 @@ introduces a UDP flow. Traffic, close events, polling, lookup completion,
 selection and redraw do not restart the establishment clock. An unlocatable
 observation remains represented in the summary, without a fabricated map point.
 
-Nothing on the map moves, because continuous motion disturbs a desktop
-background and costs a redraw in every frame. The color of a route shows where
+Nothing on the map moves by itself, because continuous motion disturbs a desktop
+background and costs a redraw in every frame. A person who wants motion selects
+Moving dots in the menu: in the window, or in the window and on the desktop, at a
+slow, medium or fast speed. Medium is the default, half as fast as fast. Dots
+then move along each route with measured traffic, the way that most of it goes.
+Busier routes carry more dots. They move about 30 times a second over the kept
+picture, and also where Windows shows no animations, because the person asked for
+them. They stop while nobody can see the map. The screensaver follows the
+desktop's choice. The color of a route shows where
 most of its traffic goes: the download color when this PC receives more, and the
 upload color when it sends more. The color changes only when the other direction
 is half again as busy. Total traffic sets the route's thickness, from 1 DIP to
-7 DIPs at 5 MiB/s, and its brightness. Rejected: moving dots, for the reasons
-above, and still arrows on the routes, because they repeat what the color says.
-The map changes at most once with each sample, and the establishment fade moves
-with it.
+7 DIPs at 5 MiB/s, and its brightness. Rejected: still arrows on the routes,
+because they repeat what the color says.
+Without moving dots, the map changes at most once with each sample, and the
+establishment fade moves with it. While dots move, a line, its light and its dots
+take one second to appear, change or disappear, because a sudden change every two
+seconds looks broken beside smooth motion. In High Contrast and reduced motion
+they still change at once.
 Partial collection may still show the bytes actually observed without claiming
 complete rates or attribution. Establishment brightness
 alone never claims transferred bytes. The establishment highlight may finish
@@ -1549,8 +1559,8 @@ restore the view from before that change.
   precision in descriptions rather than relying on colour alone; apply the
   [establishment visibility](#connection-visibility-and-traffic) to connection marks.
 - Keep the fixed logarithmic rate scale, normalized to 5 MiB/s, and the existing
-  strengths. Add only the establishment fade specified above, using the same
-  renderer; no moving dots, arrows or particle system.
+  strengths. Add only the establishment fade and the moving dots specified above,
+  using the same renderer; no arrows or particle system.
 - Preserve the 30-DIP destination landing fade, halo strength
   `0.5 * 0.35 * strength^2`, one shared 1.5-DIP Gaussian blur and sharp arc cores.
 - Composite arcs and glow together, apply the existing adaptive origin mask over

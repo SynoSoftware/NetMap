@@ -492,6 +492,8 @@ impl Application {
                 bright: Duration::from_secs(settings.committed.bright_seconds),
                 fade: Duration::from_secs(settings.committed.fade_seconds),
             };
+            let choices = &settings.committed;
+            redraw |= self.map.set_dots(choices.dots, choices.dot_speed);
             if self.map.set_highlight(highlight) {
                 self.work.borrow_mut().configure_connections(highlight);
                 redraw = true;

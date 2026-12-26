@@ -620,6 +620,7 @@ impl Scene {
             },
             speeds: Speeds::default(),
             rest: None,
+            dots: None,
             revision: 0,
         };
         self.check(&prepared, width);
@@ -1098,7 +1099,7 @@ pub(super) fn readback(context: &ID2D1DeviceContext3, path: &Path) -> Result<()>
             &D2D1_BITMAP_PROPERTIES1 {
                 pixelFormat: D2D1_PIXEL_FORMAT {
                     format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                 },
                 dpiX: 96.0,
                 dpiY: 96.0,

@@ -4,7 +4,7 @@ use crate::{
         MEASURE_CONNECTIONS, UPDATE_CITIES,
         settings::{Change, Preferences, Theme},
     },
-    map::Input,
+    map::{DotSpeed, Dots, Input},
 };
 use windows::Win32::{
     Foundation::POINT,
@@ -12,6 +12,20 @@ use windows::Win32::{
 };
 
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
+static DOTS: [(u16, &str, Dots); 3] = [
+    (ids::IDM_DOTS_OFF, "Off", Dots::Off),
+    (ids::IDM_DOTS_WINDOW, "Window only", Dots::Window),
+    (
+        ids::IDM_DOTS_EVERYWHERE,
+        "Window and desktop",
+        Dots::Everywhere,
+    ),
+];
+static DOT_SPEEDS: [(u16, &str, DotSpeed); 3] = [
+    (ids::IDM_DOTS_SLOW, "Slow", DotSpeed::Slow),
+    (ids::IDM_DOTS_MEDIUM, "Medium", DotSpeed::Medium),
+    (ids::IDM_DOTS_FAST, "Fast", DotSpeed::Fast),
+];
 static THEMES: [(u16, &str, Theme); 3] = [
     (ids::IDM_THEME_SYSTEM, "Use system setting", Theme::System),
     (ids::IDM_THEME_LIGHT, "Light", Theme::Light),
@@ -126,7 +140,10 @@ impl Host {
                 self.app.change_preferences([Change::Desktop(desktop)]);
             }
             _ => {
-                let change = choice(&THEMES, id).map(Change::Theme);
+                let change = choice(&DOTS, id)
+                    .map(Change::Dots)
+                    .or_else(|| choice(&DOT_SPEEDS, id).map(Change::DotSpeed))
+                    .or_else(|| choice(&THEMES, id).map(Change::Theme));
                 let Some(change) = change else {
                     return false;
                 };
@@ -443,7 +460,19 @@ impl Host {
             item(ids::IDM_DESKTOP, "Desktop background", "", tick, true)
         };
 
+        let dots = rows(&DOTS, chosen.dots, true)
+            .chain([menu::Item::Separator])
+            .chain(rows(
+                &DOT_SPEEDS,
+                chosen.dot_speed,
+                chosen.dots != Dots::Off,
+            ));
+
         let mut view = vec![
+            menu::Item::Submenu {
+                label: "Moving dots",
+                items: dots.collect(),
+            },
             menu::Item::Submenu {
                 label: "Theme",
                 items: rows(&THEMES, chosen.theme, true).collect(),

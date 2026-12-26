@@ -11,6 +11,8 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 const LIGHT: f32 = 1.5;
 const HALO: f32 = 4.0;
+/// The largest radius of a moving dot, with its soft edge.
+pub(super) const DOT: f32 = 6.0;
 const WHITE: D2D1_COLOR_F = D2D1_COLOR_F {
     r: 1.0,
     g: 1.0,
@@ -18,19 +20,22 @@ const WHITE: D2D1_COLOR_F = D2D1_COLOR_F {
     a: 1.0,
 };
 
-/// The small white images that a window's lights tint.
+/// The small white images that a window's lights and moving dots tint.
 pub(super) struct Marks {
     /// A destination's light, with a soft halo.
     pub light: Image,
     /// Its High Contrast form.
     pub solid: Image,
-    pub batch: ID2D1SpriteBatch,
+    /// A moving dot.
+    pub dot: Image,
 }
 
 pub(super) struct Image {
     bitmap: ID2D1Bitmap1,
     /// Its place around the point it marks.
     place: D2D_RECT_F,
+    /// Its own, because a frame that already drew a batch may still read it.
+    pub batch: ID2D1SpriteBatch,
 }
 
 /// One tinted image on the screen.
@@ -84,6 +89,11 @@ impl Marks {
                     (1.0, alpha(WHITE, 0.0)),
                 ])?,
             )?;
+            let dot = device.radial(
+                Vector2::zero(),
+                Vector2::new(DOT, DOT),
+                &device.stops(&[(0.0, WHITE), (0.5, WHITE), (1.0, alpha(WHITE, 0.0))])?,
+            )?;
             Ok(Self {
                 light: Image::new(device, around(HALO + 1.0), || {
                     device.context.FillEllipse(&circle(HALO), &halo);
@@ -92,12 +102,16 @@ impl Marks {
                 solid: Image::new(device, around(LIGHT + 1.0), || {
                     device.context.FillEllipse(&circle(LIGHT), &white);
                 })?,
-                batch: device.context.CreateSpriteBatch()?,
+                dot: Image::new(device, around(DOT + 1.0), || {
+                    device.context.FillEllipse(&circle(DOT), &dot);
+                })?,
             })
         }
     }
+}
 
-    pub fn draw(&self, device: &Device, image: &Image, sprites: &[Sprite]) -> Result<()> {
+impl Image {
+    pub fn draw(&self, device: &Device, sprites: &[Sprite]) -> Result<()> {
         if sprites.is_empty() {
             return Ok(());
         }
@@ -109,7 +123,7 @@ impl Marks {
             self.batch.Clear();
             self.batch.AddSprites(
                 sprites.len() as u32,
-                &image.place,
+                &self.place,
                 None,
                 Some(&raw const (*first).tint),
                 Some(&raw const (*first).transform),
@@ -127,7 +141,7 @@ impl Marks {
                 &self.batch,
                 0,
                 sprites.len() as u32,
-                &image.bitmap,
+                &self.bitmap,
                 D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
                 D2D1_SPRITE_OPTIONS_NONE,
             );
@@ -135,9 +149,7 @@ impl Marks {
         }
         Ok(())
     }
-}
 
-impl Image {
     fn new(device: &Device, place: D2D_RECT_F, draw: impl FnOnce()) -> Result<Self> {
         let pixels = |length: f32| (length * device.dpi() / 96.0).ceil() as u32;
         let bitmap = device.bitmap(
@@ -161,8 +173,11 @@ impl Image {
             ended?;
             bitmap.GetSize()
         };
+        // SAFETY: The batch stays on the render thread, like its context.
+        let batch = unsafe { device.context.CreateSpriteBatch()? };
         Ok(Self {
             bitmap,
+            batch,
             // The size in whole pixels, so the image is not resampled.
             place: D2D_RECT_F {
                 right: place.left + size.width,

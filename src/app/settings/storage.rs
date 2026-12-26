@@ -1,4 +1,5 @@
 use super::{Detail, Preferences, Shortcut, Theme};
+use crate::map::{DotSpeed, Dots};
 use std::{io, path::Path};
 
 /// Stands between the names of displays, which cannot hold it.
@@ -6,7 +7,7 @@ const NEXT: &str = "|";
 
 fn encode(value: &Preferences) -> String {
     format!(
-        "NetMap preferences 1\ndetail={}\nbright={}\nfade={}\ndesktop={}\nmonitor={}\nmove_key={}\ntheme={}\n",
+        "NetMap preferences 1\ndetail={}\nbright={}\nfade={}\ndesktop={}\nmonitor={}\nmove_key={}\ntheme={}\ndots={}\ndot_speed={}\n",
         match value.detail {
             Detail::Countries => "countries",
             Detail::Cities => "cities",
@@ -20,6 +21,16 @@ fn encode(value: &Preferences) -> String {
             Theme::System => "system",
             Theme::Light => "light",
             Theme::Dark => "dark",
+        },
+        match value.dots {
+            Dots::Off => "off",
+            Dots::Window => "window",
+            Dots::Everywhere => "everywhere",
+        },
+        match value.dot_speed {
+            DotSpeed::Slow => "slow",
+            DotSpeed::Medium => "medium",
+            DotSpeed::Fast => "fast",
         },
     )
 }
@@ -84,6 +95,18 @@ fn decode(text: &str) -> io::Result<Preferences> {
         move_key: match fields.get("move_key") {
             None => Shortcut::default(),
             Some(key) => key.parse().map_err(|()| invalid())?,
+        },
+        dots: match fields.get("dots").copied() {
+            None | Some("off") => Dots::Off,
+            Some("window") => Dots::Window,
+            Some("everywhere") => Dots::Everywhere,
+            _ => return Err(invalid()),
+        },
+        dot_speed: match fields.get("dot_speed").copied() {
+            None | Some("medium") => DotSpeed::Medium,
+            Some("slow") => DotSpeed::Slow,
+            Some("fast") => DotSpeed::Fast,
+            _ => return Err(invalid()),
         },
     };
     if valid(&value) {
@@ -163,6 +186,8 @@ mod tests {
             desktop: true,
             monitors: vec![r"\\.\DISPLAY4".into(), r"\\.\DISPLAY5".into()],
             move_key: "Ctrl+Shift+F9".parse().unwrap(),
+            dots: Dots::Everywhere,
+            dot_speed: DotSpeed::Slow,
             ..Preferences::default()
         };
         assert_eq!(decode(&encode(&value)).unwrap(), value);
@@ -175,6 +200,8 @@ mod tests {
                     && !line.starts_with("monitor=")
                     && !line.starts_with("move_key=")
                     && !line.starts_with("theme=")
+                    && !line.starts_with("dots=")
+                    && !line.starts_with("dot_speed=")
             })
             .collect::<Vec<_>>()
             .join("\n");

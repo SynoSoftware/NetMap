@@ -84,7 +84,7 @@ fn pixel(renderer: &Renderer, x: u32, y: u32) -> [u8; 3] {
                 &D2D1_BITMAP_PROPERTIES1 {
                     pixelFormat: D2D1_PIXEL_FORMAT {
                         format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                     },
                     dpiX: 96.0,
                     dpiY: 96.0,
@@ -235,6 +235,7 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         appearance: Appearance::default(),
         speeds: crate::map::Speeds::default(),
         rest: None,
+        dots: None,
         revision: 0,
     };
     let settled = |renderer: &mut Renderer, prepared: &Prepared| {
@@ -372,8 +373,42 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         pixel(&renderer, interior.X as u32, interior.Y as u32),
         "An idle country highlight must disappear at its deadline"
     );
-    prepared.model = city_model;
+    prepared.model = Arc::clone(&city_model);
     prepared.origin = origin;
+    prepared.now = Duration::from_secs(10);
+
+    // While dots move, a place that leaves the map fades with its line.
+    prepared.appearance.animations = true;
+    prepared.dots = Some(crate::map::DotSpeed::Medium);
+    let place = viewport.screen(locations[0].point.unwrap());
+    let brightness_after = |renderer: &mut Renderer, prepared: &mut Prepared, frames| {
+        for _ in 0..frames {
+            prepared.now += Duration::from_millis(50);
+            settled(renderer, prepared);
+        }
+        let channels = pixel(renderer, place.X as u32, place.Y as u32);
+        channels.into_iter().map(i32::from).sum::<i32>()
+    };
+    let shown = brightness_after(&mut renderer, &mut prepared, 30);
+    prepared.model = Arc::new(Model::arrange(
+        prepared.world.as_ref().unwrap(),
+        [Located {
+            observation: &observations[1],
+            location: Some(&locations[1]),
+        }],
+        true,
+        0.0,
+        viewport.scale,
+    ));
+    let halfway = brightness_after(&mut renderer, &mut prepared, 10);
+    let gone = brightness_after(&mut renderer, &mut prepared, 20);
+    assert!(
+        shown + 50 < halfway && halfway + 50 < gone,
+        "A place must fade from {shown} to {gone}, not show {halfway}"
+    );
+    prepared.appearance.animations = false;
+    prepared.dots = None;
+    prepared.model = city_model;
     prepared.now = Duration::from_secs(10);
     prepared.speeds.rates = Some(Rates {
         received: 1024.0 * 1024.0,

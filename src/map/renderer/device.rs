@@ -9,7 +9,7 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::{
-                    D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
+                    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_COLOR_F,
                     D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED, D2D1_FIGURE_END_OPEN,
                     D2D1_FILL_MODE_ALTERNATE, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
                 },
@@ -18,10 +18,11 @@ use windows::{
                 D2D1_COLOR_INTERPOLATION_MODE_STRAIGHT, D2D1_COLOR_SPACE_SRGB,
                 D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_EXTEND_MODE_CLAMP,
                 D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_INTERPOLATION_MODE_LINEAR,
-                D2D1_LINE_JOIN_ROUND, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
+                D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND, D2D1_PRIMITIVE_BLEND_ADD,
+                D2D1_PRIMITIVE_BLEND_SOURCE_OVER, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
                 D2D1_STROKE_STYLE_PROPERTIES1, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
                 D2D1CreateFactory, ID2D1Bitmap1, ID2D1DeviceContext3, ID2D1Factory1,
-                ID2D1GeometryRealization, ID2D1GradientStopCollection1, ID2D1Image,
+                ID2D1GeometryRealization, ID2D1GradientStopCollection1, ID2D1Image, ID2D1Layer,
                 ID2D1PathGeometry1, ID2D1RadialGradientBrush, ID2D1SolidColorBrush,
                 ID2D1StrokeStyle1,
             },
@@ -363,19 +364,52 @@ impl Device {
         }
     }
 
-    pub fn draw_bitmap(&self, bitmap: &ID2D1Bitmap1, transform: &Matrix3x2) {
+    pub fn draw_bitmap(&self, bitmap: &ID2D1Bitmap1, opacity: f32, transform: &Matrix3x2) {
         // SAFETY: BeginDraw is live, and the bitmap belongs to this device.
         unsafe {
             self.context.SetTransform(transform);
             self.context.DrawBitmap(
                 bitmap,
                 None,
-                1.0,
+                opacity,
                 D2D1_INTERPOLATION_MODE_LINEAR,
                 None,
                 None,
             );
             self.context.SetTransform(&Matrix3x2::identity());
+        }
+    }
+
+    /// Draws the mix of two bitmaps, with `amount` of the second one.
+    pub fn draw_mixed(
+        &self,
+        from: &ID2D1Bitmap1,
+        to: &ID2D1Bitmap1,
+        amount: f32,
+        transform: &Matrix3x2,
+    ) {
+        // Drawn over each other, two faint copies of a line are fainter than the
+        // line. Added up in a layer of their own, they are exactly as clear.
+        // SAFETY: BeginDraw is live, and the layer is popped below.
+        unsafe {
+            let layer = D2D1_LAYER_PARAMETERS1 {
+                contentBounds: D2D_RECT_F {
+                    left: -f32::MAX,
+                    top: -f32::MAX,
+                    right: f32::MAX,
+                    bottom: f32::MAX,
+                },
+                maskTransform: Matrix3x2::identity(),
+                opacity: 1.0,
+                ..Default::default()
+            };
+            self.context.PushLayer(&layer, None::<&ID2D1Layer>);
+            self.draw_bitmap(from, 1.0 - amount, transform);
+            self.context.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
+            self.draw_bitmap(to, amount, transform);
+            self.context
+                .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
+            self.context.PopLayer();
         }
     }
 

@@ -136,7 +136,8 @@ NetMap/
 |           |-- outlines.rs       # Country paths, fills and border realizations
 |           |-- guides.rs         # Great-circle paths shared by every window
 |           |-- routes.rs         # Arc paints, shared glow, lights and hits
-|           |-- marks.rs          # Light images and their sprite batch
+|           |-- marks.rs          # Light and dot images and their sprite batch
+|           |-- dots.rs           # Where the moving dots are at a time
 |           |-- extent.rs         # Boxes in map coordinates
 |           `-- speeds.rs         # Retained DirectWrite speed readout
 |-- tests/
@@ -288,7 +289,8 @@ by each destination so frames do not rescan the observation collection.
 Renderer evaluates those ages using one monotonic frame clock. Every change
 redraws the kept picture, so the highlights fade in the same step in which a new
 sample changes the arcs. Use the existing frame timer only for a fade that no
-sample moves and for pending rebuilds;
+sample moves, for pending rebuilds, and for moving dots with the one-second fade
+between samples that goes with them;
 there are no per-connection timers, animation objects or worker tasks. Closing a
 socket does not discard the resources still needed to finish its highlight.
 

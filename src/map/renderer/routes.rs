@@ -6,13 +6,15 @@ use super::{
     Budget, Visibility,
     activity::{Activity, Route},
     device::{Device, Stroke, alpha},
+    dots,
     guides::{Guide, Guides, distance_squared},
-    marks::{Marks, Sprite},
+    marks::{DOT, Marks, Sprite},
+    outlines::blend,
 };
 use crate::{
     geography::Point,
     map::{
-        Prepared,
+        DotSpeed, Prepared,
         model::{Destination, DestinationKey, Model},
         viewport::Viewport,
     },
@@ -21,6 +23,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     rc::Rc,
     sync::Arc,
+    time::Duration,
 };
 use windows::{
     Win32::Graphics::Direct2D::{Common::*, *},
@@ -48,6 +51,10 @@ pub(super) struct Routes {
     pub arcs: Vec<Option<Shown>>,
     /// The opacity of each destination's light.
     lights: Vec<f32>,
+    /// How clearly each of them shows now, on its way to that opacity.
+    clarities: Vec<f32>,
+    /// The lights that left the map and still fade.
+    fading: Vec<Fading>,
     /// The drawn arcs that were made for another width or scale.
     stale: Vec<DestinationKey>,
     glow: Option<Glow>,
@@ -55,6 +62,14 @@ pub(super) struct Routes {
     mask: Option<(f32, ID2D1RadialGradientBrush)>,
     ink: Option<ID2D1SolidColorBrush>,
     marks: Option<Marks>,
+    /// The time of the last frame.
+    advanced: Duration,
+}
+
+struct Fading {
+    key: DestinationKey,
+    point: Point,
+    opacity: f32,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -69,6 +84,10 @@ struct Paint {
     line: Option<(f32, Stroke)>,
     halo: Option<(f32, Stroke)>,
     core: Option<Core>,
+    /// The strength that its dots show; negative for received data.
+    flow: f32,
+    /// How clearly its dots show, on their way to the arc's opacity.
+    clarity: f32,
 }
 
 /// How an arc looks at its current traffic.
@@ -115,7 +134,7 @@ impl Routes {
         value.lights = self
             .marks
             .as_ref()
-            .map_or(0, |marks| marks.batch.as_raw() as usize);
+            .map_or(0, |marks| marks.light.batch.as_raw() as usize);
     }
 
     pub fn invalidate_dpi(&mut self) {
@@ -146,8 +165,13 @@ impl Routes {
             self.origin = prepared.origin;
             self.meridian = view.meridian;
         }
-        self.model = Arc::clone(&prepared.model);
         let model = &prepared.model;
+        if !Arc::ptr_eq(&self.model, model) {
+            if prepared.glides() {
+                self.carry_lights(model);
+            }
+            self.model = Arc::clone(model);
+        }
         self.lights.clear();
         self.lights.extend(
             model
@@ -185,6 +209,63 @@ impl Routes {
             self.departed.truncate(KEPT);
         }
         Ok(())
+    }
+
+    /// The time since the last frame. The next one can come seconds later when
+    /// nothing moves, and a change must still start from what the person sees.
+    pub fn advance(&mut self, now: Duration) -> Duration {
+        let passed = now.saturating_sub(self.advanced).min(4 * dots::FRAME);
+        self.advanced = now;
+        passed
+    }
+
+    /// Gives each light of the next model the opacity that it shows now.
+    fn carry_lights(&mut self, next: &Model) {
+        let fading = std::mem::take(&mut self.fading);
+        let shown = self.model.destinations.iter().zip(&self.clarities);
+        let mut before: HashMap<_, _> = shown
+            .map(|(destination, &opacity)| {
+                let landing = &destination.landing;
+                (&landing.key, (landing.point, opacity))
+            })
+            .chain(
+                fading
+                    .iter()
+                    .map(|old| (&old.key, (old.point, old.opacity))),
+            )
+            .collect();
+        self.clarities = next
+            .destinations
+            .iter()
+            .map(|destination| before.remove(&destination.landing.key))
+            .map(|old| old.map_or(0.0, |(_, opacity)| opacity))
+            .collect();
+        self.fading = before
+            .into_iter()
+            .filter(|(_, (_, opacity))| *opacity > 0.0)
+            .map(|(key, (point, opacity))| Fading {
+                key: key.clone(),
+                point,
+                opacity,
+            })
+            .collect();
+    }
+
+    /// Moves the lights on by at most `step`. Returns whether some still change.
+    pub fn glide_lights(&mut self, step: f32) -> bool {
+        if step >= 1.0 {
+            self.clarities.clone_from(&self.lights);
+            self.fading.clear();
+            return false;
+        }
+        for (shown, &opacity) in self.clarities.iter_mut().zip(&self.lights) {
+            *shown = dots::toward(*shown, opacity, step);
+        }
+        self.fading.retain_mut(|light| {
+            light.opacity = dots::toward(light.opacity, 0.0, step);
+            light.opacity > 0.0
+        });
+        self.clarities != self.lights || !self.fading.is_empty()
     }
 
     fn paint(
@@ -513,16 +594,18 @@ impl Routes {
         let ink = prepared.appearance.colors().ink;
         let pointed = prepared.pointed.as_ref();
         let mut lights = Vec::new();
-        for (destination, &opacity) in self.model.destinations.iter().zip(&self.lights) {
+        let landings = self.model.destinations.iter().map(|to| &to.landing);
+        let shown = landings
+            .zip(&self.clarities)
+            .map(|(landing, &opacity)| (&landing.key, landing.point, opacity));
+        let fading = self.fading.iter();
+        let fading = fading.map(|light| (&light.key, light.point, light.opacity));
+        for (key, point, opacity) in shown.chain(fading) {
             if opacity == 0.0 {
                 continue;
             }
-            let size = if pointed == Some(&destination.landing.key) {
-                1.5
-            } else {
-                1.0
-            };
-            let copies = view.copies(destination.landing.point).into_iter();
+            let size = if pointed == Some(key) { 1.5 } else { 1.0 };
+            let copies = view.copies(point).into_iter();
             lights.extend(copies.filter(|&point| near(view, point, 8.0)).map(|point| {
                 let place = Matrix3x2::translation(point.X, point.Y);
                 Sprite::new(ink, opacity, Matrix3x2::scale(size, size) * place)
@@ -534,7 +617,55 @@ impl Routes {
         } else {
             &marks.light
         };
-        marks.draw(device, light, &lights)
+        light.draw(device, &lights)
+    }
+
+    /// The moving dots of the lines in view, also of those that just left the
+    /// map; none while no line there has any. The dots change with the time
+    /// `passed`, and become clearer or fainter by at most `step`.
+    pub fn dots(
+        &mut self,
+        activity: &Activity,
+        prepared: &Prepared,
+        speed: DotSpeed,
+        passed: Duration,
+        step: f32,
+    ) -> Option<Vec<Sprite>> {
+        let mut sprites = None;
+        for (route, shown) in showing(activity, &self.arcs) {
+            let paint = self.paints.get_mut(&route.key).unwrap();
+            let traffic = if route.sending {
+                route.strength
+            } else {
+                -route.strength
+            };
+            let still = paint.flow == 0.0 && traffic == 0.0;
+            paint.flow = dots::eased(paint.flow, traffic, passed);
+            paint.clarity = dots::toward(paint.clarity, shown.opacity, step);
+            if !still {
+                paint.add_dots(prepared, speed, &mut sprites);
+            }
+        }
+        for (_, paint) in &mut self.departed {
+            paint.clarity = dots::toward(paint.clarity, 0.0, step);
+            if paint.clarity > 0.0 && paint.flow != 0.0 {
+                paint.add_dots(prepared, speed, &mut sprites);
+            }
+        }
+        sprites
+    }
+
+    /// Lets the dots start faint when they are next asked for.
+    pub fn stop_dots(&mut self) {
+        let departed = self.departed.iter_mut().map(|(_, paint)| paint);
+        for paint in self.paints.values_mut().chain(departed) {
+            paint.clarity = 0.0;
+        }
+    }
+
+    pub fn draw_dots(&self, device: &Device, dots: &[Sprite]) -> Result<()> {
+        let marks = self.marks.as_ref().unwrap();
+        marks.dot.draw(device, dots)
     }
 
     /// Draws the pointed place's lines again in ink, over the kept picture, so
@@ -660,8 +791,7 @@ impl Style {
         let glows = strength > 0.0 && prepared.appearance.contrast.is_none();
         Self {
             strength,
-            // Strength is a logarithm, so its power sets busy arcs clearly apart.
-            line: step(1.0 + 6.0 * strength.powf(2.2), 4.0),
+            line: step(width(strength), 4.0),
             halo: glows.then(|| step(2.0 + 3.0 * strength, 2.0)),
             color,
         }
@@ -681,6 +811,40 @@ impl Paint {
             line: None,
             halo: None,
             core: None,
+            flow: 0.0,
+            clarity: 0.0,
+        }
+    }
+
+    /// Adds its dots, which go the way that most of its traffic goes. What they
+    /// look like follows their own strength, so nothing about them jumps.
+    fn add_dots(&self, prepared: &Prepared, speed: DotSpeed, sprites: &mut Option<Vec<Sprite>>) {
+        let view = &prepared.viewport;
+        let length = self.guide.circle.degrees();
+        if length < dots::SHORTEST || !self.guide.shows(view) {
+            return;
+        }
+        let sprites = sprites.get_or_insert_default();
+        let sending = self.flow > 0.0;
+        let strength = self.flow.abs();
+        let colors = prepared.appearance.colors();
+        let color = if sending {
+            colors.upload
+        } else {
+            colors.download
+        };
+        let color = blend(color, colors.ink, 0.5);
+        // Wider than its line, so it shows on a busy one too.
+        let size = (width(strength) / 2.0 + 2.5) / DOT;
+        let trip = dots::trip(length, speed);
+        for (progress, opacity) in dots::flying(length, trip, strength, prepared.now) {
+            let along = if sending { progress } else { 1.0 - progress };
+            let copies = view.copies(self.guide.circle.at(along)).into_iter();
+            sprites.extend(copies.filter(|&point| near(view, point, DOT)).map(|point| {
+                let place = Matrix3x2::translation(point.X, point.Y);
+                let transform = Matrix3x2::scale(size, size) * place;
+                Sprite::new(color, opacity * self.clarity, transform)
+            }));
         }
     }
 
@@ -799,6 +963,12 @@ fn near(view: &Viewport, point: Vector2, margin: f32) -> bool {
         && point.Y >= -margin
         && point.X <= view.size.X + margin
         && point.Y <= view.size.Y + margin
+}
+
+/// An arc's width in DIPs. Strength is a logarithm, so its power sets busy arcs
+/// clearly apart.
+fn width(strength: f32) -> f32 {
+    1.0 + 6.0 * strength.powf(2.2)
 }
 
 /// An arc's strength at a distance in DIPs from its destination.

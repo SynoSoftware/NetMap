@@ -24,6 +24,7 @@ use windows_numerics::Vector2;
 
 mod activity;
 mod device;
+mod dots;
 mod extent;
 mod guides;
 mod marks;
@@ -31,6 +32,9 @@ mod outlines;
 mod picture;
 mod routes;
 mod speeds;
+
+/// How long the map takes to show a new sample while it glides.
+const GLIDE: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub struct Renderer {
@@ -285,6 +289,7 @@ impl Renderer {
         let drawable = view.view_scale() > 0.0;
         let mut next = prepared.rest;
         let mut redraw = None;
+        let mut dots = None;
         if drawable {
             let size = (width, height, dpi);
             if target
@@ -307,7 +312,22 @@ impl Renderer {
                 &visibility,
                 &mut self.guides,
             )?;
-            next = [next, visibility.next].into_iter().flatten().min();
+            let passed = target.routes.advance(prepared.now);
+            // How much of a whole change this frame may show.
+            let step = if prepared.glides() {
+                passed.div_duration_f32(GLIDE)
+            } else {
+                1.0
+            };
+            let lights_glide = target.routes.glide_lights(step);
+            match prepared.dots {
+                Some(speed) => {
+                    dots = target
+                        .routes
+                        .dots(&self.activity, prepared, speed, passed, step);
+                }
+                None => target.routes.stop_dots(),
+            }
             let facts = picture::Facts {
                 appearance: prepared.appearance,
                 origin: prepared.origin,
@@ -347,6 +367,11 @@ impl Renderer {
                     &mut self.guides,
                     &mut budget,
                 )?;
+                if prepared.glides() {
+                    picture.keep_earlier(device, &view, &facts, prepared.now)?;
+                } else {
+                    picture.drop_earlier();
+                }
                 redraw = Some(picture::Drawn {
                     view,
                     facts,
@@ -355,6 +380,9 @@ impl Renderer {
                 });
             }
             budget.pending |= outlines.stale() || target.routes.stale();
+            let glides = lights_glide || picture.gliding(prepared.now).is_some();
+            let moves = (dots.is_some() || glides).then_some(dots::FRAME);
+            next = [next, visibility.next, moves].into_iter().flatten().min();
         }
         if target.speeds.is_none() {
             target.speeds = Some(speeds::Speeds::new(device)?);
@@ -364,7 +392,8 @@ impl Renderer {
         let drawing = (|| -> Result<()> {
             if drawable {
                 let paths = self.outlines.as_ref();
-                target.draw_map(device, paths, &self.activity, prepared, redraw)?;
+                let dots = dots.unwrap_or_default();
+                target.draw_map(device, paths, &self.activity, prepared, redraw, &dots)?;
             }
             target.speeds.as_ref().unwrap().draw(device, prepared);
             Ok(())
@@ -403,6 +432,7 @@ impl Target {
         activity: &activity::Activity,
         prepared: &Prepared,
         redraw: Option<picture::Drawn>,
+        dots: &[marks::Sprite],
     ) -> Result<()> {
         let view = &prepared.viewport;
         let picture = self.picture.as_mut().unwrap();
@@ -427,9 +457,10 @@ impl Target {
             })?;
             picture.finish(drawn);
         }
-        picture.draw(device, &picture.land, view);
+        picture.draw_land(device, view);
         self.routes.draw_lights(device, prepared)?;
-        picture.draw(device, &picture.arcs, view);
+        picture.draw_arcs(device, view, prepared.now);
+        self.routes.draw_dots(device, dots)?;
         self.routes.draw_pointed(device, prepared);
         Ok(())
     }
