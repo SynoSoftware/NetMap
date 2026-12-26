@@ -1,5 +1,5 @@
 use super::{
-    desktop::Monitor,
+    desktop::{Found, Monitor},
     menu::{Menu, Tick},
     *,
 };
@@ -103,15 +103,21 @@ impl Host {
         self.tray.borrow().clone()
     }
 
-    /// Shows the icon that opens the map and its menu, also after Explorer lost
-    /// it. An icon that Windows refuses to add again can still be there.
+    /// Makes sure that NetMap has the icon that opens the map and its menu.
     pub(super) fn show_tray(&self) -> Result<()> {
-        if let Some(tray) = self.tray() {
-            return tray.readd();
+        if self.tray().is_none() {
+            let tray = tray::Tray::new(self.window.get(), TRAY_MESSAGE)?;
+            self.tray.replace(Some(Rc::new(tray)));
         }
-        let tray = tray::Tray::new(self.window.get(), TRAY_MESSAGE)?;
-        self.tray.replace(Some(Rc::new(tray)));
         Ok(())
+    }
+
+    /// Shows the icon again after Explorer lost it. An icon that Windows refuses
+    /// goes, and `use_desktop` then makes another one.
+    pub(super) fn restore_tray(&self) {
+        if self.tray().is_some_and(|tray| tray.readd().is_err()) {
+            self.tray.take();
+        }
     }
 
     pub(super) fn apply_hosting_preferences(&self) {
@@ -194,38 +200,33 @@ impl Host {
         true
     }
 
-    /// Puts the map on each chosen display that does not show it yet.
+    /// Makes sure of the icon, and while the map is the background, puts it on
+    /// each chosen display that does not show it yet.
     pub(super) fn use_desktop(&self) {
-        if self.background_requested.get() {
-            return;
+        // Without its icon, a closed window or a map on the desktop could not be
+        // opened or ended.
+        if let Err(error) = self.show_tray() {
+            self.desktop_failed(&error.to_string(), refusal(&[]));
+        } else if self.background_enabled() {
+            self.app.discover_desktop();
         }
-        // Without its icon, a map on the desktop could not be opened or ended.
-        if self.tray().is_none()
-            && let Err(error) = self.show_tray()
-        {
-            self.desktop_failed(&error.to_string(), &[]);
-            return;
-        }
-        self.background_requested.set(true);
-        self.app.discover_desktop();
     }
 
     pub(super) fn accept_desktop(&self) {
         let Some(result) = self.app.take_desktop_result() else {
             return;
         };
-        let requested = self.background_requested.replace(false);
-        if !requested || !self.background_enabled() {
+        if !self.background_enabled() {
             return;
         }
-        let (attachment, monitors) = match result {
+        let found = match result {
             Ok(found) => found,
-            Err(error) => return self.desktop_failed(&error, &[]),
+            Err(error) => return self.desktop_failed(&error, refusal(&[])),
         };
-        let refused = self.attach_desktops(&attachment, &monitors);
+        let refused = self.attach_desktops(&found);
         if self.on_desktop() {
             if let Err(error) = self.layout() {
-                return self.desktop_failed(&error.to_string(), &[]);
+                return self.desktop_failed(&error.to_string(), refusal(&[]));
             }
             self.show_saved_view();
             self.refresh_activity();
@@ -235,28 +236,28 @@ impl Host {
         if !refused.is_empty() {
             let errors: Vec<_> = refused
                 .iter()
-                .map(|(number, error)| format!("Screen {number}: {error}"))
+                .map(|(device, error)| format!("{device}: {error}"))
                 .collect();
-            let screens: Vec<_> = if numbers_screens(&monitors) {
-                refused.iter().map(|(number, _)| *number).collect()
-            } else {
-                Vec::new()
-            };
-            self.desktop_failed(&errors.join("; "), &screens);
+            let devices: Vec<_> = refused.iter().map(|(device, _)| device.as_str()).collect();
+            let screens = screen_numbers(&found.displays, &devices);
+            self.desktop_failed(&errors.join("; "), refusal(&screens));
+        } else if let Some(missing) = &found.missing {
+            // Without a choice, the main display alone has the map.
+            let chosen = self.app.preferences().committed.monitors.len().max(1);
+            if self.desktops.borrow().len() < chosen {
+                self.desktop_failed(missing, self.screen_missing());
+            }
         }
     }
 
     /// Gives each chosen display its map, and takes it off the others. A display
     /// that shows it already keeps its window, so its map does not blink. Returns
-    /// why each other display refused it, with the display's number in the menu.
-    fn attach_desktops(
-        &self,
-        attachment: &desktop::Attachment,
-        monitors: &[Monitor],
-    ) -> Vec<(usize, Error)> {
+    /// each other display that refused it, and why.
+    fn attach_desktops(&self, found: &Found) -> Vec<(String, Error)> {
+        let preferences = self.app.preferences().committed;
         let mut earlier = self.desktops.take();
         let mut refused = Vec::new();
-        for monitor in shown(&self.app.preferences().committed, monitors) {
+        for monitor in targets(&preferences, &found.displays, found.missing.is_none()) {
             let kept = earlier
                 .iter()
                 .position(|desktop| desktop.monitor == *monitor && desktop.valid());
@@ -264,17 +265,25 @@ impl Host {
                 Some(index) => Ok(earlier.swap_remove(index)),
                 None => self
                     .create_desktop_window()
-                    .and_then(|window| desktop::attach(window, attachment, monitor)),
+                    .and_then(|window| desktop::attach(window, &found.attachment, monitor)),
             };
             match attached {
                 Ok(desktop) => self.desktops.borrow_mut().push(desktop),
-                Err(error) => {
-                    let before = monitors.iter().take_while(|other| *other != monitor);
-                    refused.push((before.count() + 1, error));
-                }
+                Err(error) => refused.push((monitor.device.clone(), error)),
             }
         }
-        refused.sort_by_key(|(number, _)| *number);
+        if found.missing.is_some() {
+            // A display that Windows can't describe now keeps the map that it has.
+            earlier.retain(|desktop| {
+                let device = &desktop.monitor.device;
+                chosen(&preferences, &desktop.monitor)
+                    && desktop.valid()
+                    && found.displays.iter().all(|other| other.device != *device)
+            });
+            let mut desktops = self.desktops.borrow_mut();
+            desktops.append(&mut earlier);
+            desktops.sort_by_key(|desktop| !desktop.monitor.primary);
+        }
         refused
     }
 
@@ -309,9 +318,9 @@ impl Host {
     }
 
     /// Explorer can be busy while Windows signs a person in or while it starts
-    /// again. So the person hears of it only after some tries. `screens` are the
-    /// numbers in the menu of those that refused the map, if it numbers them.
-    fn desktop_failed(&self, error: &str, screens: &[usize]) {
+    /// again. So the person hears of it only after some tries, from `title` and
+    /// `text`.
+    fn desktop_failed(&self, error: &str, (title, text): (String, String)) {
         if self.desktop_since.get().elapsed() < EXPLORER_WAIT {
             // SAFETY: The timer belongs to our live window.
             unsafe {
@@ -323,21 +332,54 @@ impl Host {
             self.open_map();
         }
         eprintln!("The map could not go on the desktop: {error}");
-        let (title, text) = refusal(screens);
         self.hosting_error(&title, &text);
     }
 
-    /// Takes the map off the desktop when it can't be drawn there, and tries
+    /// Takes the `lost` maps, which can't be drawn, off the desktop and tries
     /// again. An error that comes back soon belongs to the same tries, so these
     /// end.
-    pub(super) fn desktop_lost(&self, error: &str) {
-        let steady = |desktop: &desktop::Attached| desktop.since.elapsed() > STEADY;
-        let new = self.desktops.borrow().iter().any(steady);
-        self.leave_desktop();
-        if new {
+    pub(super) fn desktop_lost(&self, lost: impl Fn(&desktop::Attached) -> bool, error: &str) {
+        // No borrow is held when a lost window goes, because that sends messages.
+        let (lost, kept): (Vec<_>, _) = self.desktops.take().into_iter().partition(lost);
+        self.desktops.replace(kept);
+        if lost.is_empty() {
+            return;
+        }
+        if lost.iter().any(|desktop| desktop.since.elapsed() > STEADY) {
             self.desktop_since.set(Instant::now());
         }
-        self.desktop_failed(error, &[]);
+        let devices: Vec<_> = lost
+            .iter()
+            .map(|desktop| desktop.monitor.device.as_str())
+            .collect();
+        let screens = screen_numbers(&desktop::monitors().0, &devices);
+        drop(lost);
+        if !self.on_desktop() {
+            self.leave_desktop();
+        } else if let Err(error) = self.layout() {
+            self.fail(error);
+            return;
+        } else {
+            self.refresh_activity();
+        }
+        self.refresh_key();
+        let notice = if screens.is_empty() {
+            self.screen_missing()
+        } else {
+            refusal(&screens)
+        };
+        self.desktop_failed(error, notice);
+    }
+
+    /// The title and the text about a display that Windows doesn't describe.
+    fn screen_missing(&self) -> (String, String) {
+        if !self.on_desktop() {
+            return refusal(&[]);
+        }
+        (
+            "The map isn't on every screen".into(),
+            "Windows didn't describe one of your screens.\nTo try again, disconnect that screen and connect it again.".into(),
+        )
     }
 
     pub(super) fn retry_desktop(&self) {
@@ -345,9 +387,7 @@ impl Host {
         unsafe {
             let _ = KillTimer(Some(self.window.get()), DESKTOP_TIMER);
         }
-        if self.background_enabled() {
-            self.use_desktop();
-        }
+        self.use_desktop();
     }
 
     /// The width, height and DPI of the first desktop that shows the map.
@@ -374,7 +414,6 @@ impl Host {
     }
 
     pub(super) fn leave_desktop(&self) {
-        self.background_requested.set(false);
         self.desktops.take();
         self.app.map.set_desktop(None);
         self.watch_sight();
@@ -428,15 +467,12 @@ impl Host {
         self.refresh_activity();
     }
 
+    /// Puts the map on the desktop as Explorer or the displays are now, also after
+    /// NetMap gave up.
     pub(super) fn recover_desktop(&self) {
-        let _ = self.show_tray();
         self.leave_desktop();
-        if self.background_enabled() {
-            // Also after NetMap gave up: a new Explorer can accept the map.
-            // Application coalesces discovery while its worker is pending.
-            self.desktop_since.set(Instant::now());
-            self.use_desktop();
-        }
+        self.desktop_since.set(Instant::now());
+        self.use_desktop();
     }
 
     /// Version 4 of the icon's messages puts the event in the low word of
@@ -653,6 +689,19 @@ fn numbers_screens(displays: &[Monitor]) -> bool {
     displays.len() > 1
 }
 
+/// The numbers in the menu of the displays with these `devices`.
+fn screen_numbers(displays: &[Monitor], devices: &[&str]) -> Vec<usize> {
+    if !numbers_screens(displays) {
+        return Vec::new();
+    }
+    let named = |display: &Monitor| devices.contains(&display.device.as_str());
+    let numbered = (1..).zip(displays);
+    numbered
+        .filter(|(_, display)| named(display))
+        .map(|(number, _)| number)
+        .collect()
+}
+
 /// Which of `displays` show the map, with the main one first: the person's
 /// choices that are connected, and without any the main display.
 fn shown<'a>(preferences: &Preferences, displays: &'a [Monitor]) -> Vec<&'a Monitor> {
@@ -669,6 +718,25 @@ fn shown<'a>(preferences: &Preferences, displays: &'a [Monitor]) -> Vec<&'a Moni
     }
     shown.sort_by_key(|display| !display.primary);
     shown
+}
+
+/// Whether the person wants the map on this display, which without a choice is
+/// the main one.
+fn chosen(preferences: &Preferences, display: &Monitor) -> bool {
+    if preferences.monitors.is_empty() {
+        display.primary
+    } else {
+        preferences.monitors.contains(&display.device)
+    }
+}
+
+/// Which of `displays` get the map. While these are not `all` of them, the one
+/// that Windows can't describe can be the chosen or the main one, and then no
+/// other display takes its place.
+fn targets<'a>(preferences: &Preferences, displays: &'a [Monitor], all: bool) -> Vec<&'a Monitor> {
+    let mut targets = shown(preferences, displays);
+    targets.retain(|display| all || chosen(preferences, display));
+    targets
 }
 
 /// The choices after the person selects `display`. Nothing when that takes the
@@ -711,7 +779,7 @@ fn refusal(screens: &[usize]) -> (String, String) {
     match screens {
         [] => (
             "The map couldn't go on the desktop".into(),
-            "Windows didn't allow it.\nTo try again, open the menu and turn Desktop background off and on.".into(),
+            "Windows didn't allow it.\nTo try again, open the menu. Clear the check mark of Desktop background, or of a screen in its list, then select it again.".into(),
         ),
         [screen] => (
             format!("The map couldn't go on Screen {screen}"),
@@ -769,6 +837,14 @@ mod tests {
         assert_eq!(shown(&on(&[]), &all), [b]);
         assert_eq!(shown(&on(&["gone"]), &all), [b]);
         assert_eq!(shown(&on(&["A", "B", "gone"]), &all), [b, a]);
+
+        // The display that Windows can't describe can be the chosen one.
+        assert_eq!(targets(&on(&["gone"]), &all, true), [b]);
+        assert!(targets(&on(&["gone"]), &all, false).is_empty());
+        assert_eq!(targets(&on(&["A", "gone"]), &all, false), [a]);
+        // Without a choice it can be the main one.
+        assert_eq!(targets(&on(&[]), &all, false), [b]);
+        assert!(targets(&on(&[]), &all[..1], false).is_empty());
 
         // Off: the selected display alone.
         assert_eq!(toggled(&off(&["C"]), &all, a), Some(names(&["A"])));

@@ -1,7 +1,7 @@
-use crate::host::desktop::{Attachment, Monitor};
+use crate::host::desktop::Found;
 
-/// Where Explorer lets the map go and every display, or why they can't be read.
-pub(super) type DesktopResult = Result<(Attachment, Vec<Monitor>), String>;
+/// The desktop and its displays, or why they can't be read.
+pub(super) type DesktopResult = Result<Found, String>;
 
 /// The search for the desktop and its displays. One worker runs at a time, so
 /// its answer needs no identity.

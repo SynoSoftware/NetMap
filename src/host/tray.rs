@@ -9,8 +9,10 @@ use windows::{
     core::{Error, PCWSTR, Result, w},
 };
 
-/// The message that Explorer sends to every window after it started: icons that
-/// it showed before are gone. Nothing when Windows can't register it.
+/// The message that Explorer sends to every window after it started, when the
+/// icons that it showed before are gone. It also comes after the main display's
+/// scale changed, with the icons still there. Nothing when Windows can't register
+/// it.
 pub(crate) fn taskbar_created() -> Option<u32> {
     // SAFETY: This registers a process-wide message name, no callback runs.
     let message = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
@@ -59,9 +61,13 @@ impl Tray {
         Ok(Self { data })
     }
 
-    /// Shows the icon again after Explorer lost it. Windows refuses this while
-    /// the icon is still there.
+    /// Shows the icon again after Explorer lost it.
     pub(crate) fn readd(&self) -> Result<()> {
+        // Windows changes an icon that is still there, but refuses to add it.
+        // SAFETY: The callback HWND and the HICON outlive the call.
+        if unsafe { Shell_NotifyIconW(NIM_MODIFY, &self.data) }.as_bool() {
+            return Ok(());
+        }
         add(&self.data)
     }
 
@@ -92,6 +98,8 @@ impl Drop for Tray {
     }
 }
 
+/// Adds the icon. It fails while this window already has one, so that `Tray::new`
+/// never takes over the icon of another Tray, which would delete it later.
 fn add(data: &NOTIFYICONDATAW) -> Result<()> {
     // SAFETY: The callback HWND and the HICON outlive both calls.
     unsafe {

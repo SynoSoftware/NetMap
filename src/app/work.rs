@@ -245,16 +245,19 @@ impl Work {
 
     /// The caller starts one at a time.
     pub fn discover_desktop(&mut self) -> io::Result<()> {
+        use crate::host::desktop;
         let reporter = self.reporter();
         #[cfg(test)]
         let gate = native_desktop::take_next();
         self.spawn("NetMap desktop discovery", move || {
-            let result = crate::host::desktop::discover()
-                .and_then(|attachment| match crate::host::desktop::monitors() {
-                    // The missing display can be one that the person chose, and
-                    // only an error makes Host try again.
-                    (_, Some(error)) => Err(error),
-                    (monitors, None) => Ok((attachment, monitors)),
+            let result = desktop::discover()
+                .and_then(|attachment| match desktop::monitors() {
+                    (displays, Some(error)) if displays.is_empty() => Err(error),
+                    (displays, error) => Ok(desktop::Found {
+                        attachment,
+                        displays,
+                        missing: error.map(|error| error.to_string()),
+                    }),
                 })
                 .map_err(|error| error.to_string());
             #[cfg(test)]

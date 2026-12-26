@@ -64,15 +64,15 @@ fn journey(host: &Host) -> Result<()> {
     command(host, ids::IDM_DESKTOP)?;
     let disabled = ready(host, &disabled_gate)?;
     require(
-        saved(host, true) && host.background_requested.get(),
-        "Enable Desktop did not save and request real discovery",
+        saved(host, true),
+        "Enable Desktop did not save before its discovery",
     )?;
     heartbeat(host)?;
     command(host, ids::IDM_DESKTOP)?;
     wait(
         host,
         "Disabling Desktop did not finish its actual preference save",
-        || Ok(saved(host, false) && !host.background_requested.get()),
+        || Ok(saved(host, false)),
     )?;
     disabled_gate.release().map_err(native_error)?;
     wait(
@@ -105,20 +105,12 @@ fn journey(host: &Host) -> Result<()> {
         "Re-enable did not start a fresh actual discovery",
     )?;
     host.recover_desktop();
-    require(
-        host.background_requested.get(),
-        "First recovery lost Desktop intent",
-    )?;
     for _ in 0..2 {
         // SAFETY: Deliver only a numeric notification to our owned Host. The
         // handler rediscovers current monitors; no OS topology is changed.
         unsafe {
             SendMessageW(host.window.get(), WM_DISPLAYCHANGE, None, None);
         }
-        require(
-            host.background_requested.get(),
-            "Repeated recovery lost pending Desktop intent",
-        )?;
     }
     heartbeat(host)?;
     require(
@@ -131,7 +123,6 @@ fn journey(host: &Host) -> Result<()> {
     require(
         obsolete_gate.passed()
             && current.id == obsolete.id + 1
-            && host.background_requested.get()
             && !host.on_desktop()
             && parent(map)? == host.window.get(),
         "Obsolete result published or repeated recovery did not coalesce a fresh job",
@@ -167,10 +158,7 @@ fn journey(host: &Host) -> Result<()> {
     // The window stays open, and both show the same map.
     normal_window(host, map)?;
     require(
-        valid
-            && attached_parent != host.window.get()
-            && class(attached_parent)? == "WorkerW"
-            && !host.background_requested.get(),
+        valid && attached_parent != host.window.get() && class(attached_parent)? == "WorkerW",
         "Current result did not establish the real owned-map/Explorer attachment",
     )?;
     continuity(host.app.map.viewport(), viewport)?;
@@ -184,6 +172,20 @@ fn journey(host: &Host) -> Result<()> {
         TICKS.get()
     );
     drop(current_gate);
+
+    // Explorer takes our window with it when it replaces the one behind its icons.
+    // SAFETY: Destroys only the map's own window, with no borrow held.
+    unsafe { DestroyWindow(desktop) }?;
+    host.refresh_sight();
+    require(!host.on_desktop(), "A lost desktop map still counted")?;
+    wait(host, "A lost desktop map did not come back", || {
+        Ok(host.on_desktop())
+    })?;
+    let desktop = host
+        .desktop_windows()
+        .first()
+        .copied()
+        .ok_or_else(|| failure("The desktop has no new map window"))?;
 
     // The window closes and opens, and the desktop keeps its map.
     host.close_map();
@@ -219,7 +221,7 @@ fn journey(host: &Host) -> Result<()> {
     wait(
         host,
         "Final Desktop disable did not save and take the map off the desktop",
-        || Ok(saved(host, false) && !host.on_desktop() && !host.background_requested.get()),
+        || Ok(saved(host, false) && !host.on_desktop()),
     )?;
     normal(host, map, viewport)?;
     heartbeat(host)?;
@@ -265,10 +267,7 @@ fn saved(host: &Host, desktop: bool) -> bool {
 
 fn normal(host: &Host, map: HWND, viewport: Viewport) -> Result<()> {
     normal_window(host, map)?;
-    require(
-        !host.on_desktop() && !host.background_requested.get(),
-        "Disabled Desktop did not stay off",
-    )?;
+    require(!host.on_desktop(), "Disabled Desktop did not stay off")?;
     continuity(host.app.map.viewport(), viewport)
 }
 

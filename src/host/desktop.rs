@@ -20,6 +20,16 @@ pub(crate) struct Monitor {
     pub(crate) primary: bool,
 }
 
+/// Where Explorer lets the map go, and the displays that Windows describes.
+#[derive(Clone, Debug)]
+pub(crate) struct Found {
+    pub(crate) attachment: Attachment,
+    /// At least one.
+    pub(crate) displays: Vec<Monitor>,
+    /// Why Windows couldn't describe another display.
+    pub(crate) missing: Option<String>,
+}
+
 /// A discovery result can cross Work's reply boundary. Native handles are
 /// borrowed identities, never ownership of Explorer's windows.
 #[derive(Clone, Debug)]

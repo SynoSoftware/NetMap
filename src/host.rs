@@ -81,7 +81,6 @@ struct Host {
     hosting_preferences: RefCell<Option<(bool, Vec<String>)>>,
     /// Whether NetMap ends now, so it opens its map for nobody.
     ending: Cell<bool>,
-    background_requested: Cell<bool>,
     /// What the window's frame and the card were last made for: the map's
     /// appearance, whether the map moves, and whether Windows shows transparency.
     frame: Cell<Option<(crate::map::Appearance, bool, bool)>>,
@@ -121,7 +120,6 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
         failure: RefCell::new(None),
         hosting_preferences: RefCell::new(None),
         ending: Cell::new(false),
-        background_requested: Cell::new(false),
         frame: Cell::new(None),
         hotkey: Default::default(),
         choosing: Cell::new(false),
@@ -509,7 +507,9 @@ impl Host {
         });
         match painted {
             Ok(()) => {}
-            Err(error) if on_desktop => self.desktop_lost(&error.to_string()),
+            Err(error) if on_desktop => {
+                self.desktop_lost(|desktop| desktop.window() == window, &error.to_string());
+            }
             Err(error) => self.fail(error),
         }
         if !on_desktop {
@@ -541,9 +541,11 @@ impl Host {
 
     fn can_draw_desktop(&self, window: HWND) -> bool {
         self.screen_available()
-            && self.desktops.borrow().iter().any(|desktop| {
-                desktop.window() == window && desktop.in_sight.get() > 0.0 && desktop.valid()
-            })
+            && self
+                .desktops
+                .borrow()
+                .iter()
+                .any(|desktop| desktop.window() == window && desktop.in_sight.get() > 0.0)
     }
 
     fn can_draw(&self) -> bool {
@@ -572,6 +574,11 @@ impl Host {
     /// display: it stops while nothing of it shows, and its key works while most
     /// of one display does.
     fn refresh_sight(&self) {
+        // Explorer can replace these windows without starting again.
+        self.desktop_lost(
+            |desktop| !desktop.valid(),
+            "Explorer replaced the windows behind its icons",
+        );
         let window = self.window.get();
         let in_sight = !self.window_open() || covering::window_in_sight(window);
         let mut changed = self.in_sight.replace(in_sight) != in_sight;
@@ -880,6 +887,7 @@ unsafe extern "system" fn main_proc(
                 }
             }
             _ if host.taskbar_created == Some(message) => {
+                host.restore_tray();
                 host.recover_desktop();
                 return LRESULT(0);
             }

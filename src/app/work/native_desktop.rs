@@ -68,7 +68,7 @@ impl DiscoveryGate {
     pub(crate) fn before_reply(&self, result: &DesktopResult) -> bool {
         let ready = Ready {
             id: self.id,
-            monitors: result.as_ref().map_or(0, |(_, monitors)| monitors.len()),
+            monitors: result.as_ref().map_or(0, |found| found.displays.len()),
             error: result.as_ref().err().cloned(),
         };
         if self.ready.try_send(ready).is_err() {
