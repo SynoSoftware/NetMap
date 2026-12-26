@@ -8,6 +8,7 @@ use std::{
 use super::{
     Bytes, Coverage, Event, Highlight, Model, Process, ProcessId, Protocol, Snapshot, Table,
     TcpRow, Tuple,
+    adapters::Adapters,
     etw::{self, Clock, Kind},
     processes::{Census, Processes},
     tables,
@@ -41,6 +42,8 @@ pub(crate) struct Collector {
     interval_limitation: Option<Arc<str>>,
     malformed: u64,
     native_losses: (u64, u64),
+    /// Measures the total while there is no trace.
+    adapters: Adapters,
 }
 
 impl Collector {
@@ -77,6 +80,7 @@ impl Collector {
             interval_limitation: None,
             malformed: 0,
             native_losses: (0, 0),
+            adapters: Adapters::default(),
         };
         let consumer = match etw::Session::start().and_then(|session| {
             let (consumer, events, control) = session.consumer(clock)?;
@@ -87,7 +91,7 @@ impl Collector {
         }) {
             Ok(consumer) => Some(consumer),
             Err(error) => {
-                collector.limitation = Some(format!("Traffic collection unavailable: {error}. Showing TCP table observations; rates and UDP are unavailable.").into());
+                collector.limitation = Some(format!("Traffic collection unavailable: {error}. Showing TCP table observations and the total rates of the network adapters; the rates of each connection and UDP are unavailable.").into());
                 None
             }
         };
@@ -271,7 +275,12 @@ impl Collector {
         let now = self.clock.now()?;
         let sampled = Instant::now();
         let coverage = std::mem::replace(&mut self.coverage, Coverage::Complete);
-        let snapshot = Arc::new(self.model.publish(now, highlight, coverage));
+        let mut snapshot = self.model.publish(now, highlight, coverage);
+        if self.limitation.is_some() {
+            // There is no trace. The connections stay useful without the total.
+            snapshot.rates = self.adapters.sample(now).unwrap_or_default();
+        }
+        let snapshot = Arc::new(snapshot);
         self.model
             .retain_processes(|process| self.processes.is_current(process));
         let processes =
@@ -463,6 +472,7 @@ mod tests {
             interval_limitation: None,
             malformed: 0,
             native_losses: (0, 0),
+            adapters: Adapters::default(),
         }
     }
 

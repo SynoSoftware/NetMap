@@ -410,7 +410,7 @@ impl Host {
         self.displays.replace(displays);
         items.push(command(
             ids::IDM_CAPTURE,
-            "Measure speeds",
+            crate::app::MEASURE_CONNECTIONS,
             self.app.capturing(),
         ));
         if let Some(label) = self.app.city_command() {

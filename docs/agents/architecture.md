@@ -98,6 +98,7 @@ NetMap/
 |   |   `-- origin.rs             # Manual/default origin and request lifetime
 |   |-- connections.rs            # Collector lifecycle and snapshot publication
 |   |-- connections/
+|   |   |-- adapters.rs           # Total speeds without administrator rights
 |   |   |-- collector.rs           # Source coordination and publication cadence
 |   |   |-- model.rs              # Identity, reconciliation, bytes and retention
 |   |   |-- etw.rs                # Trace session, schemas and event decoding
@@ -390,7 +391,8 @@ Use one Connections owner with complementary native sources: real-time ETW
 provides traffic events and byte measurements; endpoint-table reads seed and
 reconcile current socket facts. These feed one authority, not alternative
 monitoring implementations. No raw packet capture, driver, network proxy or
-separate EStats rate path is planned.
+separate EStats rate path is planned. Without the rights for a trace, the counters
+of the network adapters give the total rates, and only those.
 
 - Start a named application-owned real-time ETW session for the Windows system
   network events; do not take over or stop another tool's kernel logger. Consume

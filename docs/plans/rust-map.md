@@ -1601,18 +1601,22 @@ collection path; a normal launch reports insufficient coverage clearly. The
 port does not change group membership, install a service or add a collector
 process without a demonstrated need.
 
-Setup asks whether NetMap may run as administrator to see more traffic, because
-not everyone wants to give a program these rights. Without them NetMap shows the
-TCP connections, without speeds and without UDP. When the person allows it, Setup
+Setup asks whether NetMap may run as administrator to show traffic for each
+connection, because not everyone wants to give a program these rights. Without them
+NetMap shows the TCP connections and the total speeds, but no traffic on the lines
+and no UDP. The total then comes from the counters of the network adapters. Only
+real adapters count, because what a VPN carries passes a real adapter too. These
+counters include what the local network and the packets themselves add, so the
+total is a little higher than the one measured as administrator. When the person allows it, Setup
 registers a scheduled task that runs the collector as administrator, so an
 administrator account sees no prompt when NetMap starts. Only administrators can
 change the task and the program that it runs. In a folder outside Program Files
 other programs can replace that program, so there Setup does not ask and registers
 no task.
 
-NetMap never asks for the rights by itself. Without the task it starts without
-speeds, and Measure speeds in the menu shows Windows' own administrator prompt for
-this one run. A running shared collector needs no prompt.
+NetMap never asks for the rights by itself. Without the task it starts with the
+total speeds only, and Show traffic for each connection in the menu shows Windows'
+own administrator prompt for this one run. A running shared collector needs no prompt.
 
 Interrupted prior runs must not terminate unrelated trace sessions. After sleep
 or network changes, collection recovers and reports intervals with missing facts.

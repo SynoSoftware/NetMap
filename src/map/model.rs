@@ -416,7 +416,7 @@ impl Model {
     pub fn describe(&self, destination: &Destination) -> String {
         let facts = self.facts(destination);
         let rates = facts.rates.map_or_else(
-            || "Speeds are off".to_string(),
+            || "Traffic isn't measured".to_string(),
             |rates| {
                 let partial = if facts.partial {
                     "\nSome traffic isn't measured"

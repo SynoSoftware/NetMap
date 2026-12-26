@@ -36,6 +36,9 @@ mod status;
 mod storage;
 pub(crate) mod work;
 pub const REFRESH_MESSAGE: u32 = WM_APP + 2;
+/// The command that starts the measurement with administrator rights. Setup's
+/// checkbox has the same words.
+pub const MEASURE_CONNECTIONS: &str = "Show traffic for each connection";
 
 type DesktopResult =
     std::result::Result<(host::desktop::Attachment, Vec<host::desktop::Monitor>), String>;
@@ -378,11 +381,14 @@ impl Application {
                         crate::units::rate(rates.received),
                         crate::units::rate(rates.sent)
                     ),
-                    None if snapshot.coverage == Coverage::Restricted => "Speeds are off.".into(),
                     None => "Measuring speeds…".into(),
                 };
-                if matches!(snapshot.coverage, Coverage::Lost { .. }) {
-                    status += " Some traffic isn't measured.";
+                match snapshot.coverage {
+                    Coverage::Lost { .. } => status += " Some traffic isn't measured.",
+                    Coverage::Restricted => {
+                        status += " The traffic of each connection isn't measured."
+                    }
+                    Coverage::WarmingUp | Coverage::Complete => {}
                 }
                 status += &format!(" {} active.", snapshot.counts.transferring);
                 *self.status.borrow_mut() = status;
@@ -486,11 +492,15 @@ impl Application {
                 self.work.borrow_mut().configure_connections(highlight);
                 redraw = true;
             }
-            let rates = self
-                .connections
-                .borrow()
-                .as_ref()
-                .and_then(|publication| publication.snapshot.rates);
+            let rates = self.connections.borrow().as_ref().and_then(|publication| {
+                let snapshot = &publication.snapshot;
+                // A measurement that takes over has no speeds at first. The ones
+                // from before stay, so the numbers don't jump.
+                let starts = snapshot.coverage == Coverage::WarmingUp;
+                snapshot
+                    .rates
+                    .or_else(|| self.map.rates().filter(|_| starts))
+            });
             redraw |= self.map.set_rates(rates);
             if self.collection_allowed.get()
                 && !self.wake.get().is_invalid()
@@ -677,8 +687,8 @@ impl Application {
                 .is_some_and(|publication| publication.snapshot.coverage == Coverage::Complete)
     }
 
-    /// Whether Windows keeps the speeds from NetMap until an administrator
-    /// allows the capture.
+    /// Whether Windows keeps the traffic of each connection from NetMap until an
+    /// administrator allows the capture.
     pub fn restricted(&self) -> bool {
         self.connections
             .borrow()
@@ -690,8 +700,10 @@ impl Application {
     pub fn problem(&self) -> Option<Problem> {
         if let CaptureRequest::Failed(error) = &*self.capture.borrow() {
             return Some(Problem {
-                title: "Speeds are off",
-                text: format!("{error}\nTo turn them on, open the menu and select Measure speeds."),
+                title: "The traffic of each connection isn't shown",
+                text: format!(
+                    "{error}\nTo try again, open the menu and select {MEASURE_CONNECTIONS}."
+                ),
             });
         }
         if let City::Failed(error) = &*self.city.borrow() {

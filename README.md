@@ -34,8 +34,9 @@ the capture command requests elevation for the same collector in a separate
 process; ordinary viewers subscribe through a restricted read-only local pipe.
 Setup asks whether NetMap may run as administrator. If it may, the installed
 NetMap starts that process through a scheduled task and shows no prompt. Otherwise
-Windows asks only when the person selects **Measure speeds** in the menu.
-Without tracing rights or a broker, NetMap shows TCP connections without traffic. Controlled production ETW and authenticated broker
+Windows asks only when the person selects **Show traffic for each connection** in
+the menu. Without tracing rights or a broker, NetMap shows TCP connections, and only
+the total speeds, which it reads from the network adapters. Controlled production ETW and authenticated broker
 source-replacement checks pass under their recorded scopes. Complete Windows
 hosting, visual/performance and resource acceptance remains open; see the
 [current acceptance checkpoint](docs/plans/rust-map.md#current-acceptance-checkpoint-2026-10-24)

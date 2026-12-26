@@ -9,7 +9,7 @@ Use `-ISCCPath 'C:/path/to/ISCC.exe'` for a nonstandard compiler location.
 The installer requires Inno Setup 7 and targets Windows 11 x64. It installs for
 all users of the PC under `C:/Program Files/NetMap`, so it asks for
 administrator permission once. NetMap starts its own `netmap.exe` as
-administrator to measure speeds. In a folder that the person can write to, any
+administrator to measure each connection. In a folder that the person can write to, any
 program of theirs could replace that file and get administrator rights at the
 next prompt. A person who chooses another folder in Setup loses this protection
 unless that folder is protected too.
@@ -24,7 +24,8 @@ settings, and the last page. Keep them standard; the person must meet the pages
 that they know from other installers. One setting is whether the map is the
 desktop background, which also starts NetMap at sign-in. It is off, unless an
 update finds it on. The other is whether NetMap may run as administrator, which
-speeds and UDP connections need.
+the traffic of each connection and UDP connections need. The total speeds show
+without it.
 
 Setup keeps the administrator choice itself, as Inno's previous data; without it
 there is no scheduled task. For the desktop an update runs

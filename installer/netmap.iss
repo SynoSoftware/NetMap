@@ -117,7 +117,7 @@ UninstallDataCorrupted=NetMap can't be uninstalled.%n%nThis file is damaged:%n%1
 
 [CustomMessages]
 Desktop=Use as desktop background
-Administrator=Run as administrator to see more traffic
+Administrator=Show traffic for each connection (runs as administrator)
 DesktopFailed=Your choice for the desktop background couldn't be saved.%n%nTo set it, open the NetMap menu and select Desktop background.
 ClosingProgram=Closing NetMap
 ClosingDescription=This takes a few seconds.
@@ -285,8 +285,9 @@ begin
   RunTaskCommand('/Delete /F /TN NetMap');
 end;
 
-{ Lets NetMap measure speeds as administrator without a prompt at each start.
-  NetMap starts this task by its name, and measures no speeds when there is none.
+{ Lets NetMap measure each connection as administrator without a prompt at each
+  start. NetMap starts this task by its name. Without it, NetMap shows only the
+  total speeds.
   Windows would not start a task on battery and would end it after three days. }
 procedure CreateTask;
 var
@@ -324,7 +325,7 @@ begin
   TaskFile := ExpandConstant('{tmp}\task.xml');
   if not SaveStringsToUTF8FileWithoutBOM(TaskFile, [Task], False) or
     not RunTaskCommand('/Create /F /TN NetMap /XML "' + TaskFile + '"') then
-    Log('NetMap will measure no speeds until the person selects Measure speeds.');
+    Log('NetMap will show only the total speeds until the person selects Show traffic for each connection.');
 end;
 
 procedure ShowWhatsNew(Sender: TObject);

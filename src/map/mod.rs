@@ -292,6 +292,9 @@ impl Map {
         state.revision += 1;
         true
     }
+    pub fn rates(&self) -> Option<Rates> {
+        self.state.borrow().speeds.rates
+    }
     pub fn set_traffic(&self, traffic: Arc<str>) -> bool {
         let mut state = self.state.borrow_mut();
         if state.traffic == traffic {
