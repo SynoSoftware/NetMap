@@ -465,15 +465,16 @@ impl Target {
 }
 
 /// How clearly each group shows: fully while it has traffic, and otherwise as
-/// its establishment highlight fades.
-struct Visibility {
+/// its establishment highlight fades. It decides which places a person can see,
+/// point at and step through.
+pub(super) struct Visibility {
     groups: Vec<f32>,
     /// The time until one of them changes.
     next: Option<Duration>,
 }
 
 impl Visibility {
-    fn new(prepared: &Prepared) -> Self {
+    pub fn new(prepared: &Prepared) -> Self {
         let now = prepared.now;
         let static_marks = prepared.appearance.static_marks();
         // Each step redraws the picture, so all groups fade at the same steps.
@@ -519,7 +520,7 @@ impl Visibility {
         Self { groups, next }
     }
 
-    fn of(&self, destination: &Destination) -> f32 {
+    pub fn of(&self, destination: &Destination) -> f32 {
         destination
             .members()
             .map(|member| self.groups[member.group])

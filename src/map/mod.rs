@@ -99,6 +99,13 @@ struct State {
 const REST: Duration = Duration::from_millis(250);
 
 impl State {
+    /// The time on the collection clock.
+    fn now(&self) -> Duration {
+        self.sampled.map_or(Duration::ZERO, |(at, sampled)| {
+            at.saturating_add(sampled.elapsed())
+        })
+    }
+
     /// The view whose scale groups the places. The window and the desktop show
     /// the same places, and opening the window changes none on the desktop.
     fn grouping(&self) -> Viewport {
@@ -712,25 +719,16 @@ impl Map {
         pointed: Option<&model::DestinationKey>,
         backwards: bool,
     ) -> Option<model::DestinationKey> {
-        let state = self.state.borrow();
-        if state.viewport.scale <= 0.0 {
+        let prepared = self.prepared(None);
+        if prepared.viewport.scale <= 0.0 {
             return None;
         }
-        let now = state.sampled.map_or(Duration::ZERO, |(at, sampled)| {
-            at.saturating_add(sampled.elapsed())
-        });
-        let highlight = state.highlight?;
-        let destinations: Vec<_> = state
+        let visibility = renderer::Visibility::new(&prepared);
+        let destinations: Vec<_> = prepared
             .model
             .destinations
             .iter()
-            .filter(|destination| {
-                state.model.groups_of(destination).any(|group| {
-                    group.active > 0
-                        || highlight.opacity(group.introduced, now, state.appearance.static_marks())
-                            > 0.0
-                })
-            })
+            .filter(|destination| visibility.of(destination) > 0.0)
             .collect();
         if destinations.is_empty() {
             return None;
@@ -876,9 +874,7 @@ impl Map {
             world: state.world.clone(),
             model: Arc::clone(&state.model),
             origin: state.origin,
-            now: state.sampled.map_or(Duration::ZERO, |(at, sampled)| {
-                at.saturating_add(sampled.elapsed())
-            }),
+            now: state.now(),
             highlight: state.highlight,
             pointed,
             appearance: state.appearance,
@@ -891,5 +887,77 @@ impl Map {
             dots: (state.dots != Dots::Off).then_some(state.dot_speed),
             revision: state.revision,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geolocation::Location;
+
+    /// A sized map that shows one place, whose only connection came at 100
+    /// seconds.
+    fn map(rates: Option<Rates>, at: Duration, sampled: Instant) -> Map {
+        let mut observation = crate::app::native_checks::observations().remove(0);
+        observation.rates = rates;
+        let location = Location {
+            code: "US".into(),
+            country: "United States".into(),
+            city: None,
+            point: Some(Point {
+                longitude: 10.0,
+                latitude: 0.0,
+            }),
+        };
+        let world = World {
+            sections: Box::new([]),
+            countries: Box::new([]),
+        };
+        let mut model = model::Model::arrange(
+            &world,
+            [model::Located {
+                observation: &observation,
+                location: Some(&location),
+            }],
+            true,
+            0.0,
+            1.0,
+        );
+        model.sampled = at;
+        let map = Map::default();
+        map.resize(1280, 720, 96);
+        map.set_model(Arc::new(model), at, sampled);
+        map
+    }
+
+    #[test]
+    fn the_keys_reach_a_light_that_the_picture_still_shows() {
+        // The highlight ends at 130 seconds. The picture fades in steps, so at
+        // 131 seconds it still shows the light as it was in the sample.
+        let sampled = Instant::now().checked_sub(Duration::from_secs(2)).unwrap();
+        let map = map(None, Duration::from_secs(129), sampled);
+        map.set_highlight(Highlight {
+            bright: Duration::from_secs(10),
+            fade: Duration::from_secs(20),
+        });
+        assert!(map.cycle(None, false).is_some());
+        // Without the fade, the light goes on time.
+        map.set_appearance(Appearance {
+            animations: false,
+            ..Appearance::default()
+        });
+        assert!(map.cycle(None, false).is_none());
+    }
+
+    #[test]
+    fn the_keys_reach_a_busy_place_without_a_highlight() {
+        let busy = Rates {
+            received: 1.0,
+            sent: 0.0,
+        };
+        let now = Instant::now();
+        let at = Duration::from_secs(1000);
+        assert!(map(Some(busy), at, now).cycle(None, false).is_some());
+        assert!(map(None, at, now).cycle(None, false).is_none());
     }
 }
