@@ -14,7 +14,7 @@ See where in the world your PC connects, live on a map that can also be your des
 
 ### On your desktop
 
-- **Keep the map in sight.** Open the menu and select **Desktop background**, or select it in Setup. The map then shows behind your icons, and comes back each time you sign in.
-- **Use any of your screens.** Open the menu, point to **Display**, and select each screen that shows the map.
-- **Keep working as before.** Your icons and clicks work as always, and the map follows Windows' light or dark theme.
-- **Place the map where you want it.** Zoom and move it in the window, and the desktop moves along. Or select **Move map**, also with a shortcut that **Change shortcut** sets.
+- **Keep the map in sight.** Open the menu and turn on **Desktop background**, or select it in Setup. The map then shows behind your icons, and comes back each time you sign in.
+- **Use any of your screens.** Open the menu, point to **Desktop background**, and select each screen that shows the map.
+- **Keep working as before.** Your icons and clicks work as always, and the map follows Windows' light or dark theme. To keep one of them, point to **Theme** in the menu.
+- **Place the map where you want it.** Zoom and move it in the window, and the desktop moves along. Or right-click the NetMap icon on the taskbar and select **Move map**, also with a shortcut that **Change shortcut** sets.

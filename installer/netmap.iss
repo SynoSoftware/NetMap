@@ -108,7 +108,7 @@ ErrorFunctionFailedWithMessage=%3 (%1, code %2)
 
 ConfirmUninstall=Uninstall %1?%n%nIf %1 is running, it closes.%nYour settings and city data stay on this PC.
 UninstalledAll=%1 is uninstalled.%n%nYour settings and city data are still in this folder:%n%%LOCALAPPDATA%%\NetMap
-UninstalledMost=%1 is uninstalled, but some files are left.%n%nIf %1 is running, select Exit in its menu.%nThen delete the folder it was installed in.
+UninstalledMost=%1 is uninstalled, but some files are left.%n%nIf %1 is running, right-click its icon on the taskbar and select Exit.%nThen delete the folder it was installed in.
 OnlyAdminCanUninstall=You need administrator rights to uninstall NetMap.%n%nSign in as an administrator, then try again.
 UninstallNotFound=NetMap can't be uninstalled.%n%nThis file is missing:%n%1
 UninstallOpenError=NetMap can't be uninstalled.%n%nThis file can't be opened:%n%1

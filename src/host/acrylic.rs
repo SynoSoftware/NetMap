@@ -280,10 +280,12 @@ impl Drop for Buffers {
 }
 
 /// The colours of a small acrylic window.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Surface {
     pub ink: COLORREF,
     pub soft: COLORREF,
+    /// The text of a command that has nothing to do now.
+    pub off: COLORREF,
     pub down: COLORREF,
     pub up: COLORREF,
     /// The text of the row under the pointer or the keyboard focus.
@@ -305,12 +307,14 @@ impl Surface {
         let dark = colors.background.r < 0.5;
         if appearance.contrast.is_some() {
             use windows::Win32::Graphics::Gdi::{
-                COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT,
+                COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
+                COLOR_WINDOWTEXT,
             };
             let ink = system(COLOR_WINDOWTEXT.0);
             return Self {
                 ink,
                 soft: ink,
+                off: system(COLOR_GRAYTEXT.0),
                 down: ink,
                 up: ink,
                 chosen: system(COLOR_HIGHLIGHTTEXT.0),
@@ -330,6 +334,7 @@ impl Surface {
         Self {
             ink,
             soft: mix(base, tint, if dark { 201 } else { 163 }),
+            off: mix(base, tint, 93),
             down: COLORREF(super::appearance::colorref(colors.download)),
             up: COLORREF(super::appearance::colorref(colors.upload)),
             chosen: ink,

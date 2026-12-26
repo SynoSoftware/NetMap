@@ -1,6 +1,9 @@
-use super::*;
+use super::{menu::Tick, *};
 use crate::{
-    app::settings::{Change, Preferences},
+    app::{
+        MEASURE_CONNECTIONS, UPDATE_CITIES,
+        settings::{Change, Preferences, Theme},
+    },
     map::Input,
 };
 use windows::Win32::{
@@ -9,6 +12,11 @@ use windows::Win32::{
 };
 
 const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
+static THEMES: [(u16, &str, Theme); 3] = [
+    (ids::IDM_THEME_SYSTEM, "Use system setting", Theme::System),
+    (ids::IDM_THEME_LIGHT, "Light", Theme::Light),
+    (ids::IDM_THEME_DARK, "Dark", Theme::Dark),
+];
 /// How long a new NetMap waits for Explorer to accept its icon and its map.
 const EXPLORER_WAIT: Duration = Duration::from_secs(15);
 
@@ -88,20 +96,12 @@ impl Host {
             .collect()
     }
 
-    /// Whether the map is on the desktop now or on its way there. The saved
-    /// choice can differ, because Explorer can refuse the map.
-    fn behind_icons(&self) -> bool {
-        self.on_desktop() || self.background_requested.get()
-    }
-
     pub(super) fn hosting_command(&self, id: u16) -> bool {
         match id {
             ids::IDM_OPEN_MAP => self.open_map(),
             ids::IDM_CLOSE_MAP => self.close_map(),
             ids::IDM_MOVE_MAP => self.move_map(),
             ids::IDM_MOVE_KEY => self.change_key(),
-            // NetMap has no way to end the capture except to end itself.
-            ids::IDM_CAPTURE if self.app.capturing() => {}
             ids::IDM_CAPTURE => self.app.start_capture(true),
             ids::IDM_GET_CITY => self.app.download_city(),
             ids::IDM_DISPLAY_FIRST..=ids::IDM_DISPLAY_LAST => {
@@ -121,7 +121,13 @@ impl Host {
                 let desktop = !self.app.preferences().chosen().desktop;
                 self.app.change_preferences([Change::Desktop(desktop)]);
             }
-            _ => return false,
+            _ => {
+                let change = choice(&THEMES, id).map(Change::Theme);
+                let Some(change) = change else {
+                    return false;
+                };
+                self.app.change_preferences([change]);
+            }
         }
         true
     }
@@ -160,6 +166,7 @@ impl Host {
                 self.layout().map_err(|error| error.to_string())?;
                 self.show_saved_view();
                 self.refresh_activity();
+                self.refresh_menu();
             }
             refused.map_or(Ok(()), |error| Err(error.to_string()))
         });
@@ -248,7 +255,7 @@ impl Host {
         eprintln!("The map could not go on the desktop: {error}");
         self.hosting_error(
             "The map couldn't go on the desktop",
-            "Windows didn't allow it.\nTo try again, turn Desktop background off and on in the menu.",
+            "Windows didn't allow it.\nTo try again, open the menu and turn Desktop background off and on.",
         );
     }
 
@@ -329,11 +336,10 @@ impl Host {
     /// `lparam` and the icon's screen point in `wparam`.
     pub(super) fn tray_message(&self, wparam: WPARAM, lparam: LPARAM) {
         match (lparam.0 & 0xffff) as u32 {
-            // On the desktop the map already shows, so the icon gives its menu.
-            NIN_SELECT | NIN_KEYSELECT if !self.behind_icons() => self.open_map(),
-            NIN_SELECT | NIN_KEYSELECT | WM_CONTEXTMENU => {
-                self.open_menu(point(wparam.0 as isize), false);
-            }
+            // A single click does nothing. A window that it opened would close
+            // the hidden icons, and the second click would hit what is below.
+            WM_LBUTTONDBLCLK | NIN_KEYSELECT => self.open_map(),
+            WM_CONTEXTMENU => self.open_menu(point(wparam.0 as isize), false),
             _ => {}
         }
     }
@@ -343,78 +349,107 @@ impl Host {
     pub(super) fn open_menu(&self, at: POINT, on_map: bool) {
         self.app.hover_map(None);
         self.refresh_card();
-        let command = |id, label: &str, checked| menu::Item::Command {
-            id,
-            label: label.into(),
-            shortcut: String::new(),
-            checked,
-        };
-        let mut items = vec![
-            if on_map {
-                menu::Item::Command {
-                    id: ids::IDM_CLOSE_MAP,
-                    label: if self.moving() {
-                        "Back to desktop".into()
-                    } else {
-                        "Close map".into()
-                    },
-                    shortcut: "Esc".into(),
-                    checked: false,
-                }
-            } else {
-                command(ids::IDM_OPEN_MAP, "Open map", false)
-            },
-            command(
-                ids::IDM_DESKTOP,
-                "Desktop background",
-                self.background_enabled(),
-            ),
-        ];
-        if self.on_desktop() && !self.moving() {
-            items.push(menu::Item::Command {
-                id: ids::IDM_MOVE_MAP,
-                label: "Move map".into(),
-                shortcut: self.app.preferences().committed.move_key.to_string(),
-                checked: false,
-            });
-        }
-        if self.on_desktop() {
-            items.push(command(ids::IDM_MOVE_KEY, "Change shortcut", false));
-        }
-        let displays = desktop::monitors().unwrap_or_default();
-        if displays.len() > 1 {
-            let shown = self.shown(&displays);
-            items.push(menu::Item::Submenu {
-                label: "Display",
-                items: (ids::IDM_DISPLAY_FIRST..=ids::IDM_DISPLAY_LAST)
-                    .zip(&displays)
-                    .enumerate()
-                    .map(|(index, (id, display))| {
-                        let checked = shown.contains(&display);
-                        command(id, &display.label(index + 1), checked)
-                    })
-                    .collect(),
-            });
-        }
-        self.displays.replace(displays);
-        items.push(command(
-            ids::IDM_CAPTURE,
-            crate::app::MEASURE_CONNECTIONS,
-            self.app.capturing(),
-        ));
-        if self.app.can_update_city() {
-            items.push(command(ids::IDM_GET_CITY, crate::app::UPDATE_CITIES, false));
-        }
-        items.extend([menu::Item::Separator, command(ids::IDM_EXIT, "Exit", false)]);
-        if let Err(error) = menu::open(
+        // Read once, because each row stands for a place in this list.
+        self.displays
+            .replace(desktop::monitors().unwrap_or_default());
+        let opened = menu::open(
             self.window.get(),
             Rc::clone(&self.accessibility),
             self.surface(),
-            items,
+            self.menu_items(on_map),
             at,
-        ) {
-            self.hosting_error("The menu couldn't open", &error.to_string());
+        );
+        match opened {
+            Ok(menu) => self.menu.set((menu, on_map)),
+            Err(error) => self.hosting_error("The menu couldn't open", &error.to_string()),
         }
+    }
+
+    /// Shows the person's choices in a menu that stayed open.
+    pub(super) fn refresh_menu(&self) {
+        let (menu, on_map) = self.menu.get();
+        menu::refresh(menu, self.surface(), || self.menu_items(on_map));
+    }
+
+    /// The menu's rows. The map's own menu has what changes the map in sight, and
+    /// the icon's has all of NetMap. In each, the rows stay the same, and what has
+    /// nothing to do now is disabled.
+    fn menu_items(&self, on_map: bool) -> Vec<menu::Item> {
+        let chosen = self.app.preferences().chosen();
+        let item = |id, label: &str, shortcut: &str, tick, enabled| menu::Item::Command {
+            id,
+            label: label.into(),
+            shortcut: shortcut.into(),
+            tick,
+            enabled,
+        };
+        let command = |id, label: &str, enabled| item(id, label, "", Tick::None, enabled);
+
+        let displays = self.displays.borrow();
+        let background = if displays.len() > 1 {
+            let shown = shown(&chosen, &displays);
+            let ids = ids::IDM_DISPLAY_FIRST..=ids::IDM_DISPLAY_LAST;
+            let screens = ids
+                .zip(&*displays)
+                .enumerate()
+                .map(|(index, (id, display))| {
+                    let tick = Tick::Check(shown.contains(&display));
+                    item(id, &display.label(index + 1), "", tick, true)
+                });
+            menu::Item::Submenu {
+                label: "Desktop background",
+                items: screens.collect(),
+            }
+        } else {
+            let tick = Tick::Check(chosen.desktop);
+            item(ids::IDM_DESKTOP, "Desktop background", "", tick, true)
+        };
+
+        let mut view = vec![
+            menu::Item::Submenu {
+                label: "Theme",
+                items: rows(&THEMES, chosen.theme, true).collect(),
+            },
+            menu::Item::Separator,
+        ];
+        let close = |label| item(ids::IDM_CLOSE_MAP, label, "Esc", Tick::None, true);
+        // Explorer can refuse the map that the person chose to have there.
+        let on_desktop = chosen.desktop && self.on_desktop();
+        let exit = command(ids::IDM_EXIT, "Exit", true);
+        let shortcut = command(ids::IDM_MOVE_KEY, "Change shortcut…", on_desktop);
+        if on_map && self.moving() {
+            view.extend([shortcut, menu::Item::Separator, close("Back to desktop")]);
+            return view;
+        }
+        view.extend([
+            // NetMap has no way to end the capture except to end itself.
+            command(
+                ids::IDM_CAPTURE,
+                MEASURE_CONNECTIONS,
+                self.app.can_capture(),
+            ),
+            command(ids::IDM_GET_CITY, UPDATE_CITIES, self.app.can_update_city()),
+            menu::Item::Separator,
+        ]);
+        if on_map {
+            let mut items = vec![background, menu::Item::Separator];
+            items.append(&mut view);
+            items.extend([close("Close map"), exit]);
+            return items;
+        }
+        let key = chosen.move_key.to_string();
+        let moves = on_desktop && !self.moving();
+        let mut items = vec![
+            command(ids::IDM_OPEN_MAP, "Open map", true),
+            menu::Item::Separator,
+            background,
+            item(ids::IDM_MOVE_MAP, "Move map", &key, Tick::None, moves),
+            shortcut,
+            menu::Item::Separator,
+        ];
+        items.append(&mut view);
+        items.push(exit);
+        items
     }
 
     /// The surface of the menu and the hover card. Both blur what lies behind
@@ -452,6 +487,29 @@ impl Host {
     }
 }
 
+/// What the command `id` stands for in a list of choices.
+fn choice<T: Copy>(choices: &[(u16, &str, T)], id: u16) -> Option<T> {
+    let found = choices.iter().find(|(command, ..)| *command == id);
+    found.map(|(.., value)| *value)
+}
+
+/// The rows of a list of choices, of which `chosen` is the one in use.
+fn rows<T: Copy + PartialEq>(
+    choices: &[(u16, &str, T)],
+    chosen: T,
+    enabled: bool,
+) -> impl Iterator<Item = menu::Item> {
+    choices
+        .iter()
+        .map(move |&(id, label, value)| menu::Item::Command {
+            id,
+            label: label.into(),
+            shortcut: String::new(),
+            tick: Tick::Bullet(value == chosen),
+            enabled,
+        })
+}
+
 /// Which of `displays` show the map.
 fn shown<'a>(
     preferences: &Preferences,
@@ -463,6 +521,7 @@ fn shown<'a>(
         Vec::new()
     }
 }
+
 /// The screen point that a mouse or menu message packs into one value.
 pub(super) fn point(packed: isize) -> POINT {
     POINT {

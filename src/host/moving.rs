@@ -178,7 +178,7 @@ impl Host {
         if let Some(refused) = self.hotkey.set(window, key) {
             self.hosting_error(
                 &format!("{refused} doesn't move the map"),
-                "Another app uses this shortcut.\nTo change it, open the menu and select Change shortcut.",
+                "Another app uses this shortcut.\nTo change it, right-click the NetMap icon on the taskbar and select Change shortcut.",
             );
         }
     }

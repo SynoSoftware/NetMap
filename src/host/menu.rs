@@ -7,7 +7,7 @@ use super::{
     acrylic::{self, Buffers, Canvas, Font, Surface, scale},
 };
 use std::{
-    cell::{Cell, OnceCell},
+    cell::{Cell, OnceCell, RefCell},
     rc::Rc,
 };
 use windows::{
@@ -17,12 +17,13 @@ use windows::{
             BeginPaint, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, EndPaint,
             InvalidateRect, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, PAINTSTRUCT,
         },
-        System::LibraryLoader::GetModuleHandleW,
+        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
         UI::{
             HiDpi::GetDpiForMonitor,
             Input::KeyboardAndMouse::{
-                GetFocus, SetFocus, VIRTUAL_KEY, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT,
-                VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+                EnableWindow, GetActiveWindow, GetFocus, SetActiveWindow, SetFocus, VIRTUAL_KEY,
+                VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE,
+                VK_TAB, VK_UP,
             },
             WindowsAndMessaging::*,
         },
@@ -40,7 +41,20 @@ const LEAST_WIDTH: i32 = 236;
 const RADIUS: i32 = 4;
 
 const CHECK: &str = "\u{e73e}";
+const BULLET: &str = "\u{e915}";
 const MORE: &str = "\u{e76c}";
+
+/// What stands before a row. A setting keeps the menu open, so the person can
+/// compare the choices.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Tick {
+    /// The row is a command.
+    None,
+    /// A setting of its own, on or off.
+    Check(bool),
+    /// One of several choices, chosen or not.
+    Bullet(bool),
+}
 
 pub(super) enum Item {
     Command {
@@ -48,7 +62,9 @@ pub(super) enum Item {
         id: u16,
         label: String,
         shortcut: String,
-        checked: bool,
+        tick: Tick,
+        /// Whether it has something to do now.
+        enabled: bool,
     },
     Submenu {
         label: &'static str,
@@ -66,8 +82,30 @@ impl Item {
         }
     }
 
-    fn checked(&self) -> bool {
-        matches!(self, Self::Command { checked: true, .. })
+    /// Whether the pointer and the keys can choose it.
+    fn enabled(&self) -> bool {
+        match self {
+            Self::Command { enabled, .. } => *enabled,
+            Self::Submenu { .. } => true,
+            Self::Separator => false,
+        }
+    }
+
+    /// What screen readers say for it.
+    fn name(&self) -> HSTRING {
+        let label = self.label().unwrap_or_default();
+        let state = match self {
+            Self::Submenu { .. } => ", submenu",
+            Self::Command { tick, .. } => match tick {
+                Tick::Check(true) => ", on",
+                Tick::Check(false) => ", off",
+                Tick::Bullet(true) => ", selected",
+                Tick::Bullet(false) => ", not selected",
+                Tick::None => "",
+            },
+            Self::Separator => "",
+        };
+        HSTRING::from(format!("{label}{state}"))
     }
 }
 
@@ -76,7 +114,7 @@ pub(super) struct Menu {
     owner: HWND,
     /// The menu that opened this submenu.
     parent: Option<HWND>,
-    items: Rc<[Item]>,
+    items: RefCell<Rc<[Item]>>,
     bounds: Vec<RECT>,
     /// One child window for each item that is not a separator.
     rows: OnceCell<Vec<Option<HWND>>>,
@@ -89,7 +127,7 @@ pub(super) struct Menu {
 
 /// What a menu and its submenu share.
 struct Style {
-    surface: Surface,
+    surface: Cell<Surface>,
     accessibility: Rc<Accessibility>,
     text: Font,
     caption: Font,
@@ -124,14 +162,14 @@ pub(super) fn register(instance: HINSTANCE) -> Result<()> {
 
 /// Opens the menu at a screen point and gives it the focus. The menu closes
 /// itself when the person chooses a command, presses Esc or turns elsewhere,
-/// and posts the chosen command to `owner`.
+/// and posts the chosen command to `owner`. A setting leaves it open.
 pub(super) fn open(
     owner: HWND,
     accessibility: Rc<Accessibility>,
     surface: Surface,
     items: Vec<Item>,
     at: POINT,
-) -> Result<()> {
+) -> Result<HWND> {
     let mut dpi = (96, 96);
     // SAFETY: Reads the monitor under a point into local values.
     unsafe {
@@ -144,7 +182,7 @@ pub(super) fn open(
     }
     let dpi = dpi.0;
     let style = Rc::new(Style {
-        surface,
+        surface: Cell::new(surface),
         accessibility,
         text: Font::text(14, 400, dpi)?,
         caption: Font::text(12, 400, dpi)?,
@@ -166,7 +204,36 @@ pub(super) fn open(
         let _ = SetForegroundWindow(window);
         let _ = SetFocus(Some(window));
     }
-    Ok(())
+    Ok(window)
+}
+
+/// Shows what the person's choice changed, if the menu `window` is still open.
+/// `items` has the rows that the menu opened with.
+pub(super) fn refresh(window: HWND, surface: Surface, items: impl FnOnce() -> Vec<Item>) {
+    let mut class = [0u16; 16];
+    // SAFETY: Windows can give the number of a closed menu to another window, so
+    // the class and the thread show first that this one is a menu of ours.
+    let menu = unsafe {
+        let length = GetClassNameW(window, &mut class).max(0) as usize;
+        if GetWindowThreadProcessId(window, None) != GetCurrentThreadId()
+            || !class[..length]
+                .iter()
+                .copied()
+                .eq("NetMap.Menu".encode_utf16())
+        {
+            return;
+        }
+        state(window).as_ref()
+    };
+    if let Some(menu) = menu {
+        if menu.style.surface.replace(surface) != surface {
+            surface.apply(window);
+            if let Some((_, submenu)) = menu.submenu.get() {
+                surface.apply(submenu);
+            }
+        }
+        menu.update(items().into());
+    }
 }
 
 impl Menu {
@@ -190,7 +257,7 @@ impl Menu {
             window: Cell::default(),
             owner,
             parent,
-            items,
+            items: RefCell::new(items),
             bounds,
             rows: OnceCell::new(),
             submenu: Cell::new(None),
@@ -229,17 +296,14 @@ impl Menu {
     /// Creates the row windows and shows the surface behind them.
     fn fill(&self, instance: HINSTANCE) -> Result<()> {
         let window = self.window.get();
-        let mut rows = Vec::with_capacity(self.items.len());
-        for (index, (item, bounds)) in self.items.iter().zip(&self.bounds).enumerate() {
-            let Some(label) = item.label() else {
+        let items = self.items();
+        let mut rows = Vec::with_capacity(items.len());
+        for (index, (item, bounds)) in items.iter().zip(&self.bounds).enumerate() {
+            if item.label().is_none() {
                 rows.push(None);
                 continue;
-            };
-            let name = if item.checked() {
-                HSTRING::from(format!("{label}, on"))
-            } else {
-                HSTRING::from(label)
-            };
+            }
+            let name = item.name();
             // SAFETY: The row is a child of this live window, and Windows
             // copies its name.
             let row = unsafe {
@@ -247,7 +311,11 @@ impl Menu {
                     Default::default(),
                     w!("NetMap.MenuRow"),
                     PCWSTR(name.as_ptr()),
-                    WS_CHILD | WS_VISIBLE,
+                    if item.enabled() {
+                        WS_CHILD | WS_VISIBLE
+                    } else {
+                        WS_CHILD | WS_VISIBLE | WS_DISABLED
+                    },
                     bounds.left,
                     bounds.top,
                     bounds.right - bounds.left,
@@ -262,8 +330,43 @@ impl Menu {
             rows.push(Some(row));
         }
         let _ = self.rows.set(rows);
-        self.style.surface.apply(window);
+        self.style.surface.get().apply(window);
         Ok(())
+    }
+
+    fn items(&self) -> Rc<[Item]> {
+        Rc::clone(&self.items.borrow())
+    }
+
+    /// Shows the same rows with their ticks and commands as they are now.
+    fn update(&self, items: Rc<[Item]>) {
+        // The map can stop moving meanwhile, and the menu then has other rows.
+        if items.len() != self.bounds.len() {
+            return;
+        }
+        self.items.replace(Rc::clone(&items));
+        for (index, item) in items.iter().enumerate() {
+            if let Some(row) = self.row(index) {
+                // SAFETY: The row is a live child of this menu, and Windows
+                // copies its name. No borrow is held.
+                unsafe {
+                    let _ = SetWindowTextW(row, &item.name());
+                    // A disabled row would keep the keys from the menu.
+                    if !item.enabled() && GetFocus() == row {
+                        let _ = SetFocus(Some(self.window.get()));
+                    }
+                    let _ = EnableWindow(row, item.enabled());
+                }
+            }
+        }
+        if let Some((index, window)) = self.submenu.get()
+            && let Item::Submenu { items, .. } = &items[index]
+            // SAFETY: The open submenu is live and belongs to this thread.
+            && let Some(submenu) = unsafe { state(window).as_ref() }
+        {
+            submenu.update(Rc::clone(items));
+        }
+        self.redraw();
     }
 
     fn row(&self, index: usize) -> Option<HWND> {
@@ -303,7 +406,8 @@ impl Menu {
     }
 
     fn step(&self, forward: bool) {
-        let count = self.items.len();
+        let items = self.items();
+        let count = items.len();
         let start = self.current();
         let mut index = match start {
             Some(index) => index,
@@ -312,7 +416,7 @@ impl Menu {
         };
         for _ in 0..count {
             index = (index + if forward { 1 } else { count - 1 }) % count;
-            if self.row(index).is_some() {
+            if items[index].enabled() {
                 self.highlight(index);
                 return;
             }
@@ -320,10 +424,12 @@ impl Menu {
     }
 
     fn choose(&self, index: usize, keyboard: bool) {
-        match &self.items[index] {
-            Item::Command { id, .. } => {
+        match &self.items()[index] {
+            Item::Command { id, tick, .. } => {
                 let (owner, id) = (self.owner, *id);
-                self.dismiss();
+                if *tick == Tick::None {
+                    self.dismiss();
+                }
                 // SAFETY: Posting lets the menu finish closing before the
                 // command runs.
                 unsafe {
@@ -337,7 +443,8 @@ impl Menu {
     }
 
     fn open_submenu(&self, index: usize, keyboard: bool) {
-        let Item::Submenu { items, .. } = &self.items[index] else {
+        let all = self.items();
+        let Item::Submenu { items, .. } = &all[index] else {
             return;
         };
         let window = match self.submenu.get() {
@@ -411,8 +518,9 @@ impl Menu {
             VK_DOWN | VK_TAB => self.step(true),
             VK_UP => self.step(false),
             VK_HOME | VK_END => {
-                let rows = 0..self.items.len();
-                let row = |index: &usize| self.row(*index).is_some();
+                let items = self.items();
+                let rows = 0..items.len();
+                let row = |index: &usize| items[*index].enabled();
                 let index = if VIRTUAL_KEY(key) == VK_HOME {
                     rows.clone().find(row)
                 } else {
@@ -445,7 +553,25 @@ impl Menu {
                 None if VIRTUAL_KEY(key) == VK_ESCAPE => self.dismiss(),
                 None => {}
             },
-            _ => return false,
+            _ => return self.find(key),
+        }
+        true
+    }
+
+    /// Goes to the next row that starts with a typed letter, as in the menus of
+    /// Windows.
+    fn find(&self, key: u16) -> bool {
+        let Some(letter) = char::from_u32(key.into()).filter(char::is_ascii_alphanumeric) else {
+            return false;
+        };
+        let items = self.items();
+        let after = self.current().map_or(0, |index| index + 1);
+        let found = (after..items.len()).chain(0..after).find(|&index| {
+            let starts = |label: &str| label.starts_with([letter, letter.to_ascii_lowercase()]);
+            items[index].enabled() && items[index].label().is_some_and(starts)
+        });
+        if let Some(index) = found {
+            self.highlight(index);
         }
         true
     }
@@ -462,6 +588,29 @@ impl Menu {
         self.open_submenu(index, false);
     }
 
+    /// Follows the pointer onto a disabled row, which then has no highlight.
+    /// Windows gives this menu the messages of such a row.
+    fn point_off(&self, y: i32) {
+        let mut at = POINT::default();
+        // SAFETY: Reads the pointer into a local.
+        if unsafe { GetCursorPos(&mut at) }.is_err() || self.pointer.replace(at) == at {
+            return;
+        }
+        let items = self.items();
+        let mut rows = items.iter().zip(&self.bounds);
+        let off = rows.any(|(item, row)| {
+            item.label().is_some() && !item.enabled() && (row.top..row.bottom).contains(&y)
+        });
+        if off && self.current().is_some() {
+            // SAFETY: The focus leaves an open submenu before that closes.
+            unsafe {
+                let _ = SetFocus(Some(self.window.get()));
+            }
+            self.close_submenu();
+            self.redraw();
+        }
+    }
+
     fn redraw(&self) {
         // SAFETY: Marks this thread's own window.
         unsafe {
@@ -471,14 +620,15 @@ impl Menu {
 
     fn paint(&self) {
         let style = &*self.style;
-        let surface = &style.surface;
+        let surface = &style.surface.get();
         let px = |value| scale(value, style.dpi);
         let current = self.current();
         let Some(mut canvas) = Canvas::new(self.window.get(), surface) else {
             return;
         };
         let line = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX;
-        for (index, (item, row)) in self.items.iter().zip(&self.bounds).enumerate() {
+        let items = self.items();
+        for (index, (item, row)) in items.iter().zip(&self.bounds).enumerate() {
             let Some(label) = item.label() else {
                 let top = (row.top + row.bottom) / 2;
                 let bounds = RECT {
@@ -500,16 +650,26 @@ impl Menu {
                     surface.chosen
                 };
                 (surface.chosen, soft)
-            } else {
+            } else if item.enabled() {
                 (surface.ink, surface.soft)
+            } else {
+                (surface.off, surface.off)
             };
             let inner = RECT {
                 left: row.left + px(INSET),
                 right: row.right - px(INSET),
                 ..*row
             };
-            if item.checked() {
-                canvas.text(CHECK, inner, line | DT_LEFT, &style.glyphs, ink);
+            let mark = match item {
+                Item::Command { tick, .. } => match tick {
+                    Tick::Check(true) => Some(CHECK),
+                    Tick::Bullet(true) => Some(BULLET),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(mark) = mark {
+                canvas.text(mark, inner, line | DT_LEFT, &style.glyphs, ink);
             }
             let text = RECT {
                 left: inner.left + px(MARK),
@@ -608,6 +768,10 @@ unsafe extern "system" fn menu_proc(
                 return LRESULT(0);
             }
             WM_KEYDOWN if menu.key(wparam.0 as u16) => return LRESULT(0),
+            WM_MOUSEMOVE => {
+                menu.point_off(i32::from((lparam.0 >> 16) as i16));
+                return LRESULT(0);
+            }
             WM_ACTIVATE if wparam.0 as u32 & 0xffff == WA_INACTIVE => {
                 let next = HWND(lparam.0 as *mut _);
                 let ours = menu.parent == Some(next)
@@ -619,6 +783,20 @@ unsafe extern "system" fn menu_proc(
                     menu.dismiss();
                 }
                 return LRESULT(0);
+            }
+            WM_CLOSE => {
+                // Windows gives the activation of a destroyed window to its
+                // owner. This menu's owner is the window that the person came
+                // from. The submenu's owner is this menu, which goes too, so
+                // another program would come to the front.
+                let submenu = menu.submenu.get().map(|(_, submenu)| submenu);
+                // SAFETY: Reads and changes the activation among this thread's
+                // own live windows.
+                unsafe {
+                    if submenu == Some(GetActiveWindow()) {
+                        let _ = SetActiveWindow(window);
+                    }
+                }
             }
             WM_NCDESTROY => {
                 // SAFETY: The rows are gone. The slot is cleared before the Box

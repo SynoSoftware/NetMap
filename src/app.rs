@@ -688,6 +688,11 @@ impl Application {
                 .is_some_and(|publication| publication.snapshot.coverage == Coverage::Complete)
     }
 
+    /// Whether the capture neither runs nor starts now.
+    pub fn can_capture(&self) -> bool {
+        matches!(*self.capture.borrow(), CaptureRequest::Idle) && !self.capturing()
+    }
+
     /// Whether Windows keeps the traffic of each connection from NetMap until an
     /// administrator allows the capture.
     pub fn restricted(&self) -> bool {
@@ -808,7 +813,7 @@ impl Application {
 
     /// Starts to measure speeds. `ask` lets Windows show its administrator prompt.
     pub fn start_capture(&self, ask: bool) {
-        if matches!(*self.capture.borrow(), CaptureRequest::Requesting) {
+        if !self.can_capture() {
             return;
         }
         let owner = self.presentation.get().unwrap_or(self.wake.get());

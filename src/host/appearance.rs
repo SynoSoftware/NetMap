@@ -36,6 +36,7 @@ impl Host {
             if let Some(card) = self.card.get() {
                 card.set_surface(self.surface());
             }
+            self.refresh_menu();
             if self.app.map.set_appearance(appearance) {
                 self.apply_map_update(crate::map::Update {
                     changed: true,

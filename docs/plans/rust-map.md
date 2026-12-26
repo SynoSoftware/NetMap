@@ -1200,6 +1200,30 @@ one menu, which a right-click on the map or on the tray icon opens. Esc closes t
 window, and the map returns to the desktop. Only Exit stops NetMap. Pointing at a
 place, or choosing it with the arrow keys, shows its facts in a small card.
 
+NetMap has three menus, because a menu holds what the person can use at that place:
+
+- The tray icon stands for all of NetMap. Its menu has every command, because the
+  window can be closed, and it alone has Move map.
+- The window shows a map. Its menu has what changes that map, Desktop background,
+  because Windows can hide the tray icon, Close map, and Exit, so nobody has to
+  look for the tray icon to stop NetMap. It has no Move map: there the person
+  drags the map, and the desktop follows.
+- While the map moves on the desktop, its menu has only what changes the look of
+  the map, Change shortcut and Back to desktop.
+
+The menus follow Fluent 2. Each always has the same rows, so nothing moves:
+
+- A command starts with a verb. One without anything to do now is disabled, and
+  one that asks for more ends with an ellipsis. It closes the menu.
+- A setting names what it shows. A check mark shows what is on, and a bullet the one choice
+  of several. It keeps the menu open, so the person can compare the choices, until
+  Esc or a click elsewhere.
+- Desktop background has a check mark for each screen. With one screen, the row
+  itself has it.
+- Rejected: Off beside the screens and a separate background switch, because a
+  screen without its check mark already says it; and a check mark on Measure
+  speeds, because the person can't clear it.
+
 The map shows places in Cities detail. NetMap ships country data, which places
 each connection in its country until there is city data. It downloads the city
 data by itself when it has none, and again after a failure when the network
@@ -1342,9 +1366,9 @@ each transition, whether invoked from the tray or the window menu. Screensaver
 activation is a Windows launch/lifetime path using the same compiled map modules.
 
 - A new installation starts with the background off; remember the choice.
-  Provide Open map, Use as desktop background and Exit through the tray. A click
-  on the tray icon opens that menu while the map is on the desktop; otherwise it
-  opens the map. In
+  Provide Open map, Desktop background and Exit through the tray. A
+  double-click on the tray icon, or Enter, opens the map. A right-click opens the
+  menu. A single click does nothing. In
   window mode, the title bar moves the window; dragging inside the map pans it.
 - Desktop mode is passive. Icons, icon selection, drag-and-drop, desktop menus
   and ordinary shortcuts remain Explorer's. Do not use global input hooks or
@@ -1365,6 +1389,8 @@ activation is a Windows launch/lifetime path using the same compiled map modules
   other programs can use the same keys the rest of the time.
   Change shortcut in the menu takes the next keys pressed: Win, Ctrl or Alt with
   a letter, a digit or F1 to F24, unless another program holds them.
+- The map, its window and its menus follow the theme of Windows, or stay light or
+  dark when the person selects that under Theme in the menu.
 - Preserve zoom, geographic centre, map detail and the pointed destination
   through a mode change. Resize only constrains the view as the
   existing viewport already does. Clear transient hover and end an active drag

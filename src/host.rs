@@ -84,6 +84,8 @@ struct Host {
     saved_view: Cell<Option<crate::map::View>>,
     /// The displays that the open menu lists.
     displays: RefCell<Vec<desktop::Monitor>>,
+    /// The menu that opened last, and whether the map opened it.
+    menu: Cell<(HWND, bool)>,
     /// Whether NetMap may still ask once for the right to measure speeds.
     may_measure: Cell<bool>,
     /// The maps behind the icons, with the main display's first.
@@ -119,6 +121,7 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
         choosing: Cell::new(false),
         saved_view: Cell::new(None),
         displays: RefCell::default(),
+        menu: Cell::default(),
         may_measure: Cell::new(false),
         desktops: RefCell::default(),
         tray: OnceCell::new(),
@@ -818,6 +821,7 @@ unsafe extern "system" fn main_proc(
             }
             WM_COMMAND => {
                 if host.hosting_command(wparam.0 as u16) {
+                    host.refresh_menu();
                     return LRESULT(0);
                 }
             }

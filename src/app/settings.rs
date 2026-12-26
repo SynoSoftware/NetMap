@@ -51,6 +51,7 @@ pub enum Change {
     Desktop(bool),
     Displays(Vec<String>),
     MoveKey(Shortcut),
+    Theme(Theme),
 }
 
 impl Preferences {
@@ -60,6 +61,7 @@ impl Preferences {
                 Change::Desktop(desktop) => self.desktop = desktop,
                 Change::Displays(monitors) => self.monitors = monitors,
                 Change::MoveKey(key) => self.move_key = key,
+                Change::Theme(theme) => self.theme = theme,
             }
         }
     }
