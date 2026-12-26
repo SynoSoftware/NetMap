@@ -510,13 +510,22 @@ impl Routes {
         }
         let ink = self.ink.as_ref().unwrap();
         let mask = &self.mask.as_ref().unwrap().1;
-        let mut glowed = false;
-        // Each turn's arcs fade at their own origin.
-        for (turn, origin) in (-1..=1).zip(view.copies(origin)) {
+        // Halfway around the world from an origin, the next turn's copy begins.
+        // Both share the edge, so their glows leave no gap and never overlap.
+        let place = view.coordinates(origin);
+        let edges = [-540.0, -180.0, 180.0, 540.0]
+            .map(|longitude| view.to_screen(place + Vector2::new(longitude, 0.0)).X);
+        // Each turn's arcs and glow fade at their own origin.
+        for ((turn, origin), edge) in (-1..=1).zip(view.copies(origin)).zip(edges.windows(2)) {
+            let (left, right) = (edge[0], edge[1]);
+            let glow = self
+                .glow
+                .as_ref()
+                .filter(|_| left < view.size.X && right > 0.0);
             let mut arcs = showing(activity, &self.arcs)
                 .filter(|(route, _)| self.paints[&route.key].guide.reaches(view, turn))
                 .peekable();
-            if arcs.peek().is_none() {
+            if glow.is_none() && arcs.peek().is_none() {
                 continue;
             }
             // SAFETY: BeginDraw is live, and the layer is popped below.
@@ -540,9 +549,17 @@ impl Routes {
                 };
                 device.context.PushLayer(&layer, None::<&ID2D1Layer>);
                 std::mem::ManuallyDrop::drop(&mut layer.opacityBrush);
-                // One image holds the glow of every turn.
-                if let Some(glow) = self.glow.as_ref().filter(|_| !glowed) {
-                    glowed = true;
+                // One image holds the glow of every turn, so each draws its part.
+                if let Some(glow) = glow {
+                    device.context.PushAxisAlignedClip(
+                        &D2D_RECT_F {
+                            left,
+                            top: 0.0,
+                            right,
+                            bottom: view.size.Y,
+                        },
+                        D2D1_ANTIALIAS_MODE_ALIASED,
+                    );
                     device.context.SetTransform(&glow.view.onto(view));
                     device.context.DrawImage(
                         &glow.image,
@@ -551,6 +568,7 @@ impl Routes {
                         D2D1_INTERPOLATION_MODE_LINEAR,
                         D2D1_COMPOSITE_MODE_SOURCE_OVER,
                     );
+                    device.context.PopAxisAlignedClip();
                 }
                 for (route, shown) in arcs {
                     let paint = &self.paints[&route.key];
