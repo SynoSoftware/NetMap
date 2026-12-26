@@ -15,14 +15,12 @@ use windows::{
 
 use crate::{
     connections::{Coverage, Highlight, Publication},
-    geolocation::{
-        Availability, Report,
-        dataset::{self, Error as DatasetError, Phase},
-    },
+    geolocation::{Report, dataset::Error as DatasetError},
     host,
     map::{Frame, Map, SpeedCorner, Update, model::DestinationKey},
 };
 
+mod cities;
 mod desktop;
 mod installation;
 mod launch;
@@ -65,12 +63,7 @@ pub struct Application {
     scene_error: RefCell<Option<String>>,
     presentation: Cell<Option<HWND>>,
     locations: RefCell<Option<Report>>,
-    city: RefCell<City>,
-    /// Whether NetMap gets missing city data by itself.
-    completes_cities: Cell<bool>,
-    /// The month of the city data that the server has newer data for.
-    outdated_cities: RefCell<Option<Box<str>>>,
-    cities_checked: Cell<Option<Instant>>,
+    cities: RefCell<cities::Cities>,
     usage: Cell<Option<crate::map::Usage>>,
     settings: RefCell<settings::Settings>,
     /// What went wrong and the person has not heard of yet.
@@ -96,21 +89,6 @@ struct SceneKey {
     meridian: f32,
     scale: f32,
     shown: windows_numerics::Vector2,
-}
-
-enum City {
-    Idle,
-    Running(Phase),
-    Failed,
-}
-
-impl City {
-    /// Lets a download that failed start again.
-    fn retry(&mut self) {
-        if matches!(self, Self::Failed) {
-            *self = Self::Idle;
-        }
-    }
 }
 
 /// A request to start the capture. `ask` says that the person made it, and so
@@ -255,10 +233,7 @@ impl Application {
             scene_error: RefCell::new(None),
             presentation: Cell::new(None),
             locations: RefCell::new(None),
-            city: RefCell::new(City::Idle),
-            completes_cities: Cell::new(false),
-            outdated_cities: RefCell::new(None),
-            cities_checked: Cell::new(None),
+            cities: RefCell::new(cities::Cities::default()),
             usage: Cell::new(None),
             settings: RefCell::new(settings::Settings::default()),
             problems: RefCell::default(),
@@ -290,7 +265,7 @@ impl Application {
         let network_changed = self.work.borrow().network_changed();
         if network_changed {
             self.origin.borrow_mut().network_changed(now);
-            self.city.borrow_mut().retry();
+            self.cities.borrow_mut().network_changed();
             self.complete_cities();
         }
         let reply = self.work.borrow_mut().reply();
@@ -418,21 +393,9 @@ impl Application {
                     self.locations.replace(Some(report));
                 }
             }
-            work::Reply::CityOutdated(month) => {
-                self.outdated_cities.replace(Some(month));
-            }
-            work::Reply::CityProgress(phase) => {
-                self.city.replace(City::Running(phase));
-            }
-            work::Reply::CityFinished(result) => {
-                self.city.replace(match result {
-                    Ok(()) | Err(DatasetError::Cancelled) => City::Idle,
-                    Err(error) => {
-                        self.city_failed(&error.to_string());
-                        City::Failed
-                    }
-                });
-            }
+            work::Reply::CityOutdated(month) => self.cities.borrow_mut().outdated(month),
+            work::Reply::CityProgress(phase) => self.cities.borrow_mut().progress(phase),
+            work::Reply::CityFinished(result) => self.city_finished(result),
         }
         redraw |= self.reconcile_origin(now);
         redraw |= self.apply_theme();
@@ -468,7 +431,9 @@ impl Application {
         }
         self.complete_cities();
         self.check_cities(now);
-        redraw |= self.map.set_note(&self.city_status().unwrap_or_default());
+        redraw |= self
+            .map
+            .set_note(&self.cities.borrow().status().unwrap_or_default());
         self.prepare_scene();
         self.refresh_presentation(redraw);
     }
@@ -637,13 +602,6 @@ impl Application {
         });
     }
 
-    fn city_failed(&self, error: &str) {
-        self.report(Problem {
-            title: "City data couldn't be downloaded",
-            text: format!("{error}\nTo try again, open the menu and select {UPDATE_CITIES}."),
-        });
-    }
-
     pub fn pointed_description(&self) -> Option<String> {
         self.map.describe(self.pointed.borrow().as_ref()?)
     }
@@ -762,79 +720,40 @@ impl Application {
         }
     }
 
-    /// What the map says about the city data; nothing while it is there.
-    pub fn city_status(&self) -> Option<String> {
-        match &*self.city.borrow() {
-            City::Running(Phase::Downloading {
-                bytes,
-                total: Some(total),
-            }) => Some(format!(
-                "Getting city data · {}%",
-                bytes * 100 / (*total).max(1)
-            )),
-            City::Running(Phase::Downloading { total: None, .. }) => {
-                Some("Getting city data".into())
-            }
-            City::Running(_) => Some("Preparing city data".into()),
-            City::Idle | City::Failed => None,
-        }
-    }
-
-    /// The month of the city data in use.
-    fn city_month(&self) -> Option<Box<str>> {
-        match &self.locations.borrow().as_ref()?.cities {
-            Availability::Ready { month } => Some(month.clone()),
-            _ => None,
-        }
-    }
-
-    fn has_cities(&self) -> bool {
-        self.city_month().is_some()
-    }
-
     pub fn can_download_city(&self) -> bool {
-        self.locations.borrow().is_some() && !matches!(*self.city.borrow(), City::Running(_))
+        self.cities
+            .borrow()
+            .can_download(self.locations.borrow().as_ref())
     }
 
-    /// Whether there is city data to get: any while there is none, and then only
-    /// newer data.
     pub fn can_update_city(&self) -> bool {
-        let month = self.city_month();
-        self.can_download_city() && (month.is_none() || *self.outdated_cities.borrow() == month)
+        self.cities
+            .borrow()
+            .can_update(self.locations.borrow().as_ref())
     }
 
-    /// Asks the server for newer city data, once an hour while the calendar
-    /// allows some and none is known.
-    fn check_cities(&self, now: Instant) {
-        const PAUSE: Duration = Duration::from_hours(1);
-        let Some(month) = self.city_month() else {
-            return;
-        };
-        let recent = |checked| now.saturating_duration_since(checked) < PAUSE;
-        if !self.completes_cities.get()
-            || self.outdated_cities.borrow().as_ref() == Some(&month)
-            || self.cities_checked.get().is_some_and(recent)
-            || !dataset::may_be_newer(&month)
-        {
-            return;
-        }
-        self.cities_checked.set(Some(now));
-        // Without a free worker, it asks an hour later.
-        let _ = self.work.borrow_mut().check_city(month);
-    }
-
-    /// Lets NetMap get missing city data by itself, now and after a failure
-    /// when the network changes.
+    /// Only the window's Host calls this; the screen saver never downloads.
     pub fn allow_city_download(&self) {
-        self.completes_cities.set(true);
+        self.cities.borrow_mut().allow_download();
+    }
+
+    fn check_cities(&self, now: Instant) {
+        let month = self
+            .cities
+            .borrow_mut()
+            .check(self.locations.borrow().as_ref(), now);
+        if let Some(month) = month {
+            // Without a free worker, it asks an hour later.
+            let _ = self.work.borrow_mut().check_city(month);
+        }
     }
 
     fn complete_cities(&self) {
-        if self.completes_cities.get()
-            && self.can_download_city()
-            && !self.has_cities()
-            && matches!(*self.city.borrow(), City::Idle)
-        {
+        let missing = self
+            .cities
+            .borrow()
+            .downloads_by_itself(self.locations.borrow().as_ref());
+        if missing {
             self.download_city();
         }
     }
@@ -845,18 +764,21 @@ impl Application {
         }
         let result =
             data_directory().and_then(|directory| self.work.borrow_mut().download_city(directory));
-        self.city.replace(match result {
-            Ok(()) => City::Running(Phase::Downloading {
-                bytes: 0,
-                total: None,
-            }),
-            Err(error) => {
-                self.city_failed(&error.to_string());
-                City::Failed
-            }
-        });
-        let redraw = self.map.set_note(&self.city_status().unwrap_or_default());
+        match result {
+            Ok(()) => self.cities.borrow_mut().started(),
+            Err(error) => self.city_finished(Err(error.into())),
+        }
+        let redraw = self
+            .map
+            .set_note(&self.cities.borrow().status().unwrap_or_default());
         self.refresh_presentation(redraw);
+    }
+
+    fn city_finished(&self, result: std::result::Result<(), DatasetError>) {
+        let finished = self.cities.borrow_mut().finished(result);
+        if let Err(problem) = finished {
+            self.report(problem);
+        }
     }
 
     pub fn cancel_work(&self) {
@@ -996,6 +918,7 @@ mod tests {
     use crate::{
         connections::{Bytes, Rates, Snapshot, Window},
         geography::World,
+        geolocation::{Availability, dataset::Phase},
     };
 
     fn connections(source: work::Source) -> work::Reply {
@@ -1154,14 +1077,18 @@ mod tests {
         let report = |cities| {
             app.locations.replace(Some(Report { version: 1, cities }));
         };
+        let status = || app.cities.borrow().status();
         report(Availability::Missing);
         assert!(app.can_update_city());
-        app.city.replace(City::Running(Phase::Downloading {
-            bytes: 45,
-            total: Some(100),
-        }));
+        app.accept_reply(
+            work::Reply::CityProgress(Phase::Downloading {
+                bytes: 45,
+                total: Some(100),
+            }),
+            Instant::now(),
+        );
         assert!(!app.can_update_city());
-        assert_eq!(app.city_status().unwrap(), "Getting city data · 45%");
+        assert_eq!(status().unwrap(), "Getting city data · 45%");
         app.accept_reply(
             work::Reply::CityFinished(Err(DatasetError::File(std::io::Error::other(
                 "Disk is full",
@@ -1169,7 +1096,7 @@ mod tests {
             Instant::now(),
         );
         assert!(app.can_update_city());
-        assert_eq!(app.city_status(), None);
+        assert_eq!(status(), None);
         // The person hears of each problem once, also when another follows it.
         app.accept_reply(
             work::Reply::World(Err(std::io::Error::other("It is damaged."))),
@@ -1190,7 +1117,7 @@ mod tests {
         assert!(!app.can_update_city());
         app.accept_reply(work::Reply::CityOutdated("2024-10".into()), Instant::now());
         assert!(app.can_update_city());
-        assert_eq!(app.city_status(), None);
+        assert_eq!(status(), None);
         // An update that arrived answers what the server said about the old data.
         report(Availability::Ready {
             month: "2026-12".into(),

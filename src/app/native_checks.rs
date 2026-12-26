@@ -74,7 +74,7 @@ pub(crate) fn origin_point(app: &Application) -> Option<Point> {
 }
 
 pub(crate) fn city_failed(app: &Application) -> bool {
-    matches!(*app.city.borrow(), City::Failed)
+    app.cities.borrow().failed()
 }
 
 /// Supply a controlled discovery answer without submitting public HTTP. Lookup,

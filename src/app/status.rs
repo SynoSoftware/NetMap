@@ -49,7 +49,9 @@ impl Application {
         if let Some(description) = self.pointed_description() {
             status = format!("{description}. {status}");
         }
-        self.city_status()
+        self.cities
+            .borrow()
+            .status()
             .map(|city| format!("{city}. {status}"))
             .unwrap_or(status)
     }
