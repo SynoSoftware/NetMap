@@ -95,7 +95,7 @@ NetMap/
 |   |   |-- settings/
 |   |   |   |-- shortcut.rs       # The key that moves the map
 |   |   |   `-- storage.rs        # Worker-only preference encoding and recoverable commit
-|   |   `-- origin.rs             # Manual/default origin and request lifetime
+|   |   `-- origin.rs             # Origin and request lifetime
 |   |-- connections.rs            # Collector lifecycle and snapshot publication
 |   |-- connections/
 |   |   |-- adapters.rs           # Total speeds without administrator rights
@@ -336,7 +336,7 @@ path rather than starting threads or waiting for workers.
 
 Replies are typed and carry their work owner, purpose and current request/lifetime
 identity.
-A changed route or manual-origin choice supersedes an earlier origin lookup;
+A changed route supersedes an earlier origin lookup;
 a dataset replacement supersedes earlier location results. Application-owned
 connection, origin, geolocation and dataset replies are checked against the
 application/request/dataset lifetime, never the HWND that happened to be visible

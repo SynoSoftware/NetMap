@@ -1450,8 +1450,7 @@ zoom. A fitted overview stays fitted
 and follows the current origin's central meridian. Finish any active drag at
 its current view and clear transient hover before applying the change.
 
-This applies when an origin becomes known, an automatic or manual origin
-changes, or an origin becomes unavailable. Later drag completion must not
+This applies when an origin becomes known, changes or becomes unavailable. Later drag completion must not
 restore the view from before that change.
 
 ### Projection, placement and navigation
@@ -1640,12 +1639,11 @@ must not request elevation. The collector implementation remains shared.
   overview obtains the current public egress address with one HTTPS request to
   https://api64.ipify.org, then geolocates it locally. Run this on startup and a
   debounced route/adapter change, with timeout/backoff on failure, never once per
-  remote endpoint. Disclose the public-address request and permit a saved manual
-  origin instead. No remote connection list or destination addresses are
-  submitted to the origin provider.
+  remote endpoint. Disclose the public-address request. No remote connection list
+  or destination addresses are submitted to the origin provider. The person can't
+  set the origin.
 - The origin denotes the default-route egress location, not a measured starting
-  coordinate for every socket on every adapter. Manual origin overrides that
-  display choice. Origin changes follow [the viewport contract](#origin-and-viewport).
+  coordinate for every socket on every adapter. Origin changes follow [the viewport contract](#origin-and-viewport).
   If lookup is unavailable or stale after a network change, keep destinations
   visible and indicate unknown origin instead of drawing misleading arcs. With
   multiple concurrent VPN/proxy routes, report the limitation of one overview

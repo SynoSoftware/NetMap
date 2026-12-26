@@ -1,31 +1,18 @@
-use super::{Detail, Origin, Preferences, Shortcut, Theme};
-use crate::geography::Point;
+use super::{Detail, Preferences, Shortcut, Theme};
 use std::{io, path::Path};
 
 /// Stands between the names of displays, which cannot hold it.
 const NEXT: &str = "|";
 
 fn encode(value: &Preferences) -> String {
-    let (origin, point) = match value.origin {
-        Origin::Automatic => (
-            "automatic",
-            Point {
-                latitude: 0.0,
-                longitude: 0.0,
-            },
-        ),
-        Origin::Manual(point) => ("manual", point),
-    };
     format!(
-        "NetMap preferences 1\ndetail={}\nbright={}\nfade={}\norigin={origin}\nlatitude={}\nlongitude={}\ndesktop={}\nmonitor={}\nmove_key={}\ntheme={}\n",
+        "NetMap preferences 1\ndetail={}\nbright={}\nfade={}\ndesktop={}\nmonitor={}\nmove_key={}\ntheme={}\n",
         match value.detail {
             Detail::Countries => "countries",
             Detail::Cities => "cities",
         },
         value.bright_seconds,
         value.fade_seconds,
-        point.latitude,
-        point.longitude,
         value.desktop,
         value.monitors.join(NEXT),
         value.move_key,
@@ -44,15 +31,8 @@ fn valid(value: &Preferences) -> bool {
         .bright_seconds
         .checked_add(value.fade_seconds)
         .and_then(|seconds| seconds.checked_mul(1000));
-    let placed = match value.origin {
-        Origin::Automatic => true,
-        Origin::Manual(point) => {
-            (-90.0..=90.0).contains(&point.latitude) && (-180.0..=180.0).contains(&point.longitude)
-        }
-    };
     value.bright_seconds > 0
         && highlight.is_some()
-        && placed
         && value.monitors.iter().all(|monitor| {
             monitor.len() <= 256
                 && !monitor.contains(NEXT)
@@ -89,14 +69,6 @@ fn decode(text: &str) -> io::Result<Preferences> {
         },
         bright_seconds: field("bright")?.parse().map_err(|_| invalid())?,
         fade_seconds: field("fade")?.parse().map_err(|_| invalid())?,
-        origin: match field("origin")? {
-            "automatic" => Origin::Automatic,
-            "manual" => Origin::Manual(Point {
-                latitude: field("latitude")?.parse().map_err(|_| invalid())?,
-                longitude: field("longitude")?.parse().map_err(|_| invalid())?,
-            }),
-            _ => return Err(invalid()),
-        },
         desktop: match fields.get("desktop").copied() {
             None => Preferences::default().desktop,
             Some(desktop) => desktop.parse().map_err(|_| invalid())?,
@@ -143,23 +115,32 @@ fn read_current(file: &crate::app::storage::File<'_>) -> io::Result<Preferences>
     }
 }
 
-pub fn save(directory: &Path, previous: &Preferences, desired: &Preferences) -> io::Result<()> {
-    if !valid(desired) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "NetMap can't use these settings.",
-        ));
-    }
+/// Changes the saved choices, and returns them as they are now. `change` gets
+/// what the file holds, so a file that can't be read is never overwritten; one
+/// with damaged contents gets the defaults.
+pub fn change(
+    directory: &Path,
+    change: impl FnOnce(&mut Preferences) -> io::Result<()>,
+) -> io::Result<Preferences> {
     // Another NetMap process must not interleave this small transaction. An
     // exclusive non-waiting open gives it a retryable error. The empty file
     // persists; the native handle owns the lock and cannot leave a stale lock.
     let file = crate::app::storage::File::open(directory, "preferences")?;
     let previous = match read_current(&file) {
         Ok(previous) => previous,
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => previous.clone(),
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => Preferences::default(),
         Err(error) => return Err(error),
     };
-    file.commit(&encode(&previous), &encode(desired))
+    let mut desired = previous.clone();
+    change(&mut desired)?;
+    if !valid(&desired) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "NetMap can't use these settings.",
+        ));
+    }
+    file.commit(&encode(&previous), &encode(&desired))?;
+    Ok(desired)
 }
 
 #[cfg(test)]
@@ -177,10 +158,6 @@ mod tests {
     #[test]
     fn saved_choices_round_trip_and_malformed_values_are_rejected() {
         let value = Preferences {
-            origin: Origin::Manual(Point {
-                latitude: -5.5,
-                longitude: 123.25,
-            }),
             detail: Detail::Cities,
             theme: Theme::Dark,
             desktop: true,
@@ -190,7 +167,6 @@ mod tests {
         };
         assert_eq!(decode(&encode(&value)).unwrap(), value);
         assert!(decode(&encode(&value).replace("bright=10", "bright=0")).is_err());
-        assert!(decode(&encode(&value).replace("123.25", "NaN")).is_err());
         assert!(decode(&(encode(&value) + "bright=20\n")).is_err());
         let legacy = encode(&Preferences::default())
             .lines()
@@ -203,7 +179,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(decode(&legacy).unwrap(), Preferences::default());
-        let removed = "speeds=top-left\nshow_cpu=true\nexcluded=C:\\a.exe\nexcluded=C:\\b.exe\n";
+        let removed = "speeds=top-left\nshow_cpu=true\norigin=manual\nlatitude=-5.5\nlongitude=123.25\nexcluded=C:\\a.exe\nexcluded=C:\\b.exe\n";
         assert_eq!(decode(&(encode(&value) + removed)).unwrap(), value);
         assert!(decode(&encode(&value).replace("theme=dark", "theme=invalid")).is_err());
         assert!(decode(&encode(&value).replace("desktop=true", "desktop=1")).is_err());
@@ -226,19 +202,25 @@ mod tests {
             bright_seconds: 15,
             ..previous.clone()
         };
-        save(&directory, &previous, &previous).unwrap();
+        let save = |desired: &Preferences| {
+            change(&directory, |saved| {
+                saved.clone_from(desired);
+                Ok(())
+            })
+        };
+        save(&previous).unwrap();
         let blocker = OpenOptions::new()
             .read(true)
             .share_mode(1)
             .open(directory.join(FILE_NAME))
             .unwrap();
-        assert!(save(&directory, &previous, &desired).is_err());
+        assert!(save(&desired).is_err());
         assert_eq!(load(&directory).unwrap(), previous);
         drop(blocker);
         // Even a new canonical file cannot win before rollback removal.
         fs::write(directory.join(FILE_NAME), encode(&desired)).unwrap();
         assert_eq!(load(&directory).unwrap(), previous);
-        save(&directory, &previous, &desired).unwrap();
+        assert_eq!(save(&desired).unwrap(), desired);
         assert_eq!(load(&directory).unwrap(), desired);
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
         let lock = OpenOptions::new()
@@ -246,11 +228,18 @@ mod tests {
             .share_mode(0)
             .open(directory.join(LOCK))
             .unwrap();
-        assert!(save(&directory, &desired, &previous).is_err());
+        assert!(save(&previous).is_err());
         assert!(load(&directory).is_err());
         assert!(!directory.join(ROLLBACK).exists());
         drop(lock);
         assert_eq!(load(&directory).unwrap(), desired);
+        // Only damaged contents give way to the defaults.
+        fs::write(directory.join(FILE_NAME), "damaged").unwrap();
+        change(&directory, |saved| {
+            assert_eq!(*saved, Preferences::default());
+            Ok(())
+        })
+        .unwrap();
         fs::remove_file(directory.join(FILE_NAME)).unwrap();
         fs::remove_file(directory.join(LOCK)).unwrap();
         fs::remove_dir(directory).unwrap();

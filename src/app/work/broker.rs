@@ -119,11 +119,11 @@ mod tests {
             assert_eq!(retained.bright, previous.bright);
             assert_eq!(retained.fade, previous.fade);
         }
-        let desired = crate::app::settings::Preferences {
-            bright_seconds: 20,
-            ..Default::default()
-        };
-        storage::save(&directory, &Default::default(), &desired).unwrap();
+        storage::change(&directory, |saved| {
+            saved.bright_seconds = 20;
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(
             refresh_highlight(&directory, previous).bright,
             Duration::from_secs(20)

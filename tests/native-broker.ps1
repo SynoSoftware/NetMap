@@ -200,7 +200,7 @@ Copy-Item -LiteralPath $sourceExecutable -Destination $Executable
 $saverPath = Join-Path $private 'netmap.scr'
 Copy-Item -LiteralPath $sourceExecutable -Destination $saverPath
 Copy-Item -LiteralPath (Join-Path (Split-Path -Parent $sourceExecutable) 'assets') -Destination (Join-Path $private 'assets') -Recurse
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/manual-preferences.txt') -Destination (Join-Path $profile 'NetMap/preferences.txt')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/preferences.txt') -Destination (Join-Path $profile 'NetMap/preferences.txt')
 $prefix = 'Local\NetMap-Broker-' + [guid]::NewGuid().ToString('D')
 $events = @{}
 foreach ($name in 'pause', 'resume', 'finish') {

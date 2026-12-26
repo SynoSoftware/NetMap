@@ -86,8 +86,6 @@ struct Host {
     displays: RefCell<Vec<desktop::Monitor>>,
     /// Whether NetMap may still ask once for the right to measure speeds.
     may_measure: Cell<bool>,
-    /// The failed command that the person has been told about.
-    reported: RefCell<Option<crate::app::Problem>>,
     /// The maps behind the icons, with the main display's first.
     desktops: RefCell<Vec<desktop::Attached>>,
     tray: OnceCell<tray::Tray>,
@@ -122,7 +120,6 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
         saved_view: Cell::new(None),
         displays: RefCell::default(),
         may_measure: Cell::new(false),
-        reported: RefCell::default(),
         desktops: RefCell::default(),
         tray: OnceCell::new(),
     });
@@ -496,7 +493,7 @@ impl Host {
                 }
             }
         }
-        self.report_problem();
+        self.report_problems();
     }
 
     /// What the map's windows have in common.

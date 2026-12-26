@@ -59,7 +59,7 @@ try {
         $data = Join-Path $profileRoot 'NetMap'
         if ($test.Mode -ne 'restart') {
             New-Item -ItemType Directory -Path $data | Out-Null
-            Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/manual-preferences.txt') -Destination (Join-Path $data 'preferences.txt')
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/preferences.txt') -Destination (Join-Path $data 'preferences.txt')
             if ($test.Seed) { Copy-Item -LiteralPath $CityDatabase -Destination (Join-Path $data 'city.mmdb') }
         }
         $env:LOCALAPPDATA = $profileRoot

@@ -1,5 +1,8 @@
 use super::*;
-use crate::map::Input;
+use crate::{
+    app::settings::{Change, Preferences},
+    map::Input,
+};
 use windows::Win32::{
     Foundation::POINT,
     UI::Shell::{NIN_SELECT, NINF_KEY},
@@ -15,10 +18,7 @@ impl Host {
     }
 
     pub(super) fn preferences_loaded(&self) -> bool {
-        !matches!(
-            self.app.preferences().phase,
-            crate::app::settings::Phase::Loading
-        )
+        self.app.preferences().is_loaded()
     }
 
     /// Closes the window. A map on the desktop stays there.
@@ -88,16 +88,6 @@ impl Host {
             .collect()
     }
 
-    /// Which of `displays` show the map, by the saved choice.
-    fn shown<'a>(&self, displays: &'a [desktop::Monitor]) -> Vec<&'a desktop::Monitor> {
-        let preferences = self.app.preferences().committed;
-        if preferences.desktop {
-            desktop::chosen(displays, &preferences.monitors)
-        } else {
-            Vec::new()
-        }
-    }
-
     /// Whether the map is on the desktop now or on its way there. The saved
     /// choice can differ, because Explorer can refuse the map.
     fn behind_icons(&self) -> bool {
@@ -120,17 +110,16 @@ impl Host {
                 let Some(display) = displays.get(index) else {
                     return true;
                 };
-                let mut desired = self.app.preferences().committed;
-                let next = desktop::toggled(&self.shown(&displays), &desired.monitors, display);
-                desired.desktop = next.is_some();
-                // Turned on again, the map returns to the displays it was on.
-                desired.monitors = next.unwrap_or(desired.monitors);
-                self.app.save_preferences(desired);
+                let chosen = self.app.preferences().chosen();
+                let next = desktop::toggled(&shown(&chosen, &displays), &chosen.monitors, display);
+                let desktop = Change::Desktop(next.is_some());
+                let displays = next.map(Change::Displays);
+                self.app
+                    .change_preferences([desktop].into_iter().chain(displays));
             }
             ids::IDM_DESKTOP => {
-                let mut desired = self.app.preferences().committed;
-                desired.desktop = !desired.desktop;
-                self.app.save_preferences(desired);
+                let desktop = !self.app.preferences().chosen().desktop;
+                self.app.change_preferences([Change::Desktop(desktop)]);
             }
             _ => return false,
         }
@@ -192,7 +181,7 @@ impl Host {
     ) -> Option<Error> {
         let mut earlier = self.desktops.take();
         let mut refused = None;
-        for monitor in self.shown(monitors) {
+        for monitor in shown(&self.app.preferences().committed, monitors) {
             let kept = earlier
                 .iter()
                 .position(|desktop| desktop.monitor == *monitor && desktop.valid());
@@ -447,16 +436,13 @@ impl Host {
         }
     }
 
-    /// Tells the person once about each command that failed.
-    pub(super) fn report_problem(&self) {
-        let problem = self.app.problem();
-        if *self.reported.borrow() == problem {
-            return;
+    /// Tells the person once about each thing that went wrong.
+    pub(super) fn report_problems(&self) {
+        if let Some(tray) = self.tray.get() {
+            for problem in self.app.take_problems() {
+                let _ = tray.error(problem.title, &problem.text);
+            }
         }
-        if let (Some(problem), Some(tray)) = (&problem, self.tray.get()) {
-            let _ = tray.error(problem.title, &problem.text);
-        }
-        self.reported.replace(problem);
     }
 
     pub(super) fn hosting_error(&self, title: &str, message: &str) {
@@ -466,6 +452,17 @@ impl Host {
     }
 }
 
+/// Which of `displays` show the map.
+fn shown<'a>(
+    preferences: &Preferences,
+    displays: &'a [desktop::Monitor],
+) -> Vec<&'a desktop::Monitor> {
+    if preferences.desktop {
+        desktop::chosen(displays, &preferences.monitors)
+    } else {
+        Vec::new()
+    }
+}
 /// The screen point that a mouse or menu message packs into one value.
 pub(super) fn point(packed: isize) -> POINT {
     POINT {

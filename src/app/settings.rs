@@ -1,5 +1,4 @@
 use super::Problem;
-use crate::geography::Point;
 
 mod shortcut;
 pub(super) mod storage;
@@ -20,19 +19,12 @@ pub enum Theme {
     Dark,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Origin {
-    Automatic,
-    Manual(Point),
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preferences {
     pub detail: Detail,
     pub theme: Theme,
     pub bright_seconds: u64,
     pub fade_seconds: u64,
-    pub origin: Origin,
     pub desktop: bool,
     // The displays that show the map. Empty follows the current primary one.
     pub monitors: Vec<String>,
@@ -46,7 +38,6 @@ impl Default for Preferences {
             theme: Theme::System,
             bright_seconds: 10,
             fade_seconds: 20,
-            origin: Origin::Automatic,
             desktop: false,
             monitors: Vec::new(),
             move_key: Shortcut::default(),
@@ -54,81 +45,79 @@ impl Default for Preferences {
     }
 }
 
-#[derive(Clone, Debug)]
-pub enum Phase {
-    Loading,
-    Ready,
-    Saving { id: u64, preferences: Preferences },
+/// One choice that a person made in the menu.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change {
+    Desktop(bool),
+    Displays(Vec<String>),
+    MoveKey(Shortcut),
 }
 
-#[derive(Clone)]
-pub struct Settings {
-    pub committed: Preferences,
-    pub phase: Phase,
-    pub error: Option<Problem>,
-    generation: u64,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            committed: Preferences::default(),
-            phase: Phase::Loading,
-            error: None,
-            generation: 0,
+impl Preferences {
+    pub fn apply(&mut self, changes: &[Change]) {
+        for change in changes.iter().cloned() {
+            match change {
+                Change::Desktop(desktop) => self.desktop = desktop,
+                Change::Displays(monitors) => self.monitors = monitors,
+                Change::MoveKey(key) => self.move_key = key,
+            }
         }
     }
+}
+
+/// The saved choices, and the changes on their way to them. One save runs at a
+/// time; changes made meanwhile go together into the next one.
+#[derive(Clone, Default)]
+pub struct Settings {
+    pub committed: Preferences,
+    loaded: bool,
+    saving: Vec<Change>,
+    waiting: Vec<Change>,
 }
 
 impl Settings {
-    pub fn loaded(&mut self, result: std::io::Result<Preferences>) {
-        if !matches!(self.phase, Phase::Loading) {
-            return;
-        }
-        match result {
-            Ok(preferences) => self.committed = preferences,
-            Err(error) => {
-                self.error = Some(Problem {
-                    title: "Your settings couldn't be read",
-                    text: error.to_string(),
-                })
-            }
-        }
-        self.phase = Phase::Ready;
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
     }
 
-    pub fn begin_save(&mut self, preferences: Preferences) -> Option<u64> {
-        if !matches!(self.phase, Phase::Ready) {
+    /// The choices with every change that is still on its way.
+    pub fn chosen(&self) -> Preferences {
+        let mut chosen = self.committed.clone();
+        chosen.apply(&self.saving);
+        chosen.apply(&self.waiting);
+        chosen
+    }
+
+    pub fn loaded(&mut self, result: std::io::Result<Preferences>) -> Result<(), Problem> {
+        self.loaded = true;
+        self.committed = result.map_err(|error| Problem {
+            title: "Your settings couldn't be read",
+            text: error.to_string(),
+        })?;
+        Ok(())
+    }
+
+    pub fn change(&mut self, changes: impl IntoIterator<Item = Change>) {
+        self.waiting.extend(changes);
+    }
+
+    /// The changes to save now, if there are any and no save runs.
+    pub fn begin_save(&mut self) -> Option<Vec<Change>> {
+        if !self.loaded || !self.saving.is_empty() || self.waiting.is_empty() {
             return None;
         }
-        self.generation += 1;
-        let id = self.generation;
-        self.phase = Phase::Saving { id, preferences };
-        self.error = None;
-        Some(id)
+        self.saving = std::mem::take(&mut self.waiting);
+        Some(self.saving.clone())
     }
 
-    pub fn saved(&mut self, id: u64, result: std::io::Result<()>) -> bool {
-        if !matches!(self.phase, Phase::Saving { id: current, .. } if current == id) {
-            return false;
-        }
-        let Phase::Saving { preferences, .. } = std::mem::replace(&mut self.phase, Phase::Ready)
-        else {
-            unreachable!()
-        };
-        match result {
-            Ok(()) => {
-                self.committed = preferences;
-                self.error = None;
-            }
-            Err(error) => {
-                self.error = Some(Problem {
-                    title: "Your settings couldn't be saved",
-                    text: error.to_string(),
-                })
-            }
-        }
-        true
+    /// Ends the save. `result` holds the choices as the file has them now.
+    pub fn saved(&mut self, result: std::io::Result<Preferences>) -> Result<(), Problem> {
+        self.saving.clear();
+        self.committed = result.map_err(|error| Problem {
+            title: "Your settings couldn't be saved",
+            text: error.to_string(),
+        })?;
+        Ok(())
     }
 }
 
@@ -137,20 +126,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_or_stale_save_cannot_publish_a_snapshot() {
+    fn a_change_made_during_a_save_goes_into_the_next_one() {
         let mut settings = Settings::default();
-        settings.loaded(Ok(Preferences::default()));
-        let desired = Preferences {
-            bright_seconds: 30,
-            ..Preferences::default()
-        };
-        let id = settings.begin_save(desired.clone()).unwrap();
-        assert!(settings.begin_save(desired.clone()).is_none());
-        assert!(!settings.saved(id + 1, Ok(())));
-        settings.saved(id, Err(std::io::Error::other("write failed")));
-        assert_eq!(settings.committed, Preferences::default());
-        let id = settings.begin_save(desired.clone()).unwrap();
-        settings.saved(id, Ok(()));
-        assert_eq!(settings.committed, desired);
+        settings.change([Change::Desktop(true)]);
+        assert_eq!(settings.begin_save(), None);
+        settings.loaded(Ok(Preferences::default())).unwrap();
+        let first = settings.begin_save().unwrap();
+        assert_eq!(first, [Change::Desktop(true)]);
+        let displays = vec!["Second".to_owned()];
+        settings.change([Change::Displays(displays.clone())]);
+        assert_eq!(settings.begin_save(), None);
+        assert!(!settings.committed.desktop);
+        let chosen = settings.chosen();
+        assert!(chosen.desktop && chosen.monitors == displays);
+
+        let mut file = Preferences::default();
+        file.apply(&first);
+        settings.saved(Ok(file)).unwrap();
+        assert!(settings.committed.desktop);
+        assert_eq!(
+            settings.begin_save(),
+            Some(vec![Change::Displays(displays)])
+        );
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_saved_choices() {
+        let mut settings = Settings::default();
+        settings.loaded(Ok(Preferences::default())).unwrap();
+        settings.change([Change::Desktop(true)]);
+        settings.begin_save().unwrap();
+        assert!(
+            settings
+                .saved(Err(std::io::Error::other("write failed")))
+                .is_err()
+        );
+        assert_eq!(settings.chosen(), Preferences::default());
+        assert_eq!(settings.begin_save(), None);
     }
 }

@@ -182,7 +182,7 @@ selection identities and conservation of connection/rate totals. Add focused
 Rust tests for these observable behaviors, including the source distribution
 cases and high connection counts. Use the existing algorithm and asset rather
 than introducing a second geography/projection path.
-For origin transitions, cover unknown/known/manual/stale origins while fitted
+For origin transitions, cover unknown/known/stale origins while fitted
 and at high zoom: a nonfitted geographic centre stays fixed, a fitted overview
 follows its stated meridian policy, and ending a drag cannot restore coordinates
 from the old meridian after rebasing.
@@ -246,7 +246,7 @@ uses its newest contributing establishment without resetting older identities;
 retired observations never replay bytes. Verify fade frames reuse geometry
 and blur caches, and measure their added CPU/GPU cost under resource acceptance.
 Also close/cancel during origin discovery and city
-download/install, change manual origin during an older request, and check stale
+download/install, change the route during an older request, and check stale
 replies, dataset integrity and callback/reader lifetime under the [shutdown policy](architecture.md#background-work-and-shutdown).
 
 ### 1.5 Measure parity and accept the first deliverable

@@ -67,6 +67,8 @@ pub struct Application {
     outdated_cities: RefCell<Option<Box<str>>>,
     cities_checked: Cell<Option<Instant>>,
     settings: RefCell<settings::Settings>,
+    /// What went wrong and the person has not heard of yet.
+    problems: RefCell<Vec<Problem>>,
     origin: RefCell<origin::Origin>,
     origin_timer: Cell<Option<Instant>>,
     connections: RefCell<Option<Publication>>,
@@ -92,13 +94,13 @@ struct SceneKey {
 enum City {
     Idle,
     Running(Phase),
-    Failed(String),
+    Failed,
 }
 
 impl City {
     /// Lets a download that failed start again.
     fn retry(&mut self) {
-        if matches!(self, Self::Failed(_)) {
+        if matches!(self, Self::Failed) {
             *self = Self::Idle;
         }
     }
@@ -108,11 +110,10 @@ enum CaptureRequest {
     Idle,
     Requesting,
     Connecting,
-    Failed(String),
 }
 
 /// What went wrong, and below it why and what the person can do.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Problem {
     pub title: &'static str,
     pub text: String,
@@ -164,13 +165,9 @@ pub fn run() -> Result<()> {
         launch::Mode::SaveDesktop(desktop) => {
             return data_directory()
                 .and_then(|data| {
-                    let previous = settings::storage::load(&data).unwrap_or_default();
-                    let desired = settings::Preferences {
-                        desktop,
-                        ..previous.clone()
-                    };
-                    work::save_preferences(&data, &previous, &desired)
+                    work::change_preferences(&data, &[settings::Change::Desktop(desktop)])
                 })
+                .map(|_| ())
                 .map_err(|error| {
                     windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
                 });
@@ -286,6 +283,7 @@ impl Application {
             outdated_cities: RefCell::new(None),
             cities_checked: Cell::new(None),
             settings: RefCell::new(settings::Settings::default()),
+            problems: RefCell::default(),
             origin: RefCell::new(origin::Origin::default()),
             origin_timer: Cell::new(None),
             connections: RefCell::new(None),
@@ -305,7 +303,9 @@ impl Application {
             .unwrap_or(std::env::current_exe()?.parent().unwrap().join("assets"));
         self.work
             .borrow_mut()
-            .load_world(directory, data_directory()?, self.wake.get())
+            .load_world(directory, data_directory()?, self.wake.get())?;
+        self.origin.borrow_mut().discover(Instant::now());
+        Ok(())
     }
 
     fn receive_work(&self) {
@@ -339,7 +339,10 @@ impl Application {
                 self.capture.replace(match result {
                     _ if connected => CaptureRequest::Idle,
                     Ok(()) => CaptureRequest::Connecting,
-                    Err(error) => CaptureRequest::Failed(error),
+                    Err(error) => {
+                        self.capture_failed(&error);
+                        CaptureRequest::Idle
+                    }
                 });
             }
             work::Reply::CaptureUnavailable => {
@@ -427,29 +430,13 @@ impl Application {
             }
             work::Reply::Preferences(result) => {
                 self.scene.set(None);
-                let loading = matches!(self.settings.borrow().phase, settings::Phase::Loading);
-                let success = result.is_ok();
-                self.settings.borrow_mut().loaded(result);
-                if loading {
-                    if success {
-                        let choice = self.settings.borrow().committed.origin;
-                        self.origin.borrow_mut().configure(choice, now);
-                    } else {
-                        self.origin.borrow_mut().preferences_failed();
-                    }
+                let loaded = self.settings.borrow_mut().loaded(result);
+                if let Err(problem) = loaded {
+                    self.report(problem);
                 }
+                self.save_changes();
             }
-            work::Reply::PreferencesSaved { id, result } => {
-                let before = self.settings.borrow().committed.origin;
-                let accepted = self.settings.borrow_mut().saved(id, result);
-                let settings = self.settings.borrow();
-                let choice = settings.committed.origin;
-                let success = accepted && settings.error.is_none();
-                drop(settings);
-                if success && (choice != before || self.origin.borrow().needs_preferences()) {
-                    self.origin.borrow_mut().configure(choice, now);
-                }
-            }
+            work::Reply::PreferencesSaved(result) => self.preferences_saved(result),
             work::Reply::OriginAddress { id, result } => {
                 self.origin.borrow_mut().discovered(id, result, now)
             }
@@ -464,7 +451,11 @@ impl Application {
                 redraw = true;
             }
             work::Reply::World(Err(error)) => {
-                *self.status.borrow_mut() = format!("The map couldn't be loaded: {error}");
+                *self.status.borrow_mut() = "The map couldn't be loaded.".into();
+                self.report(Problem {
+                    title: "The map couldn't be loaded",
+                    text: format!("{error}\nTo repair NetMap, install it again."),
+                });
             }
             work::Reply::Locations(report) => {
                 if self
@@ -486,7 +477,10 @@ impl Application {
             work::Reply::CityFinished(result) => {
                 self.city.replace(match result {
                     Ok(()) | Err(DatasetError::Cancelled) => City::Idle,
-                    Err(error) => City::Failed(error.to_string()),
+                    Err(error) => {
+                        self.city_failed(&error.to_string());
+                        City::Failed
+                    }
                 });
             }
         }
@@ -621,11 +615,7 @@ impl Application {
         match &*self.capture.borrow() {
             CaptureRequest::Requesting => status.push_str(" Waiting for administrator permission…"),
             CaptureRequest::Connecting => status.push_str(" Starting to measure speeds…"),
-            CaptureRequest::Failed(error) => status.push_str(&format!(" {error}")),
             CaptureRequest::Idle => {}
-        }
-        if let Some(Problem { title, text }) = &self.settings.borrow().error {
-            status.push_str(&format!(" {title}: {text}"));
         }
         if self.connections.borrow().is_some() {
             if let Some((located, unlocated)) = self.location_counts() {
@@ -707,27 +697,28 @@ impl Application {
             .is_some_and(|publication| publication.snapshot.coverage == Coverage::Restricted)
     }
 
-    /// What went wrong with the person's last command.
-    pub fn problem(&self) -> Option<Problem> {
-        if let CaptureRequest::Failed(error) = &*self.capture.borrow() {
-            return Some(Problem {
-                title: "The traffic of each connection isn't shown",
-                text: format!(
-                    "{error}\nTo try again, open the menu and select {MEASURE_CONNECTIONS}."
-                ),
-            });
-        }
-        if let City::Failed(error) = &*self.city.borrow() {
-            let mut text = error.clone();
-            if self.can_update_city() {
-                text += &format!("\nTo try again, open the menu and select {UPDATE_CITIES}.");
-            }
-            return Some(Problem {
-                title: "City data couldn't be downloaded",
-                text,
-            });
-        }
-        self.settings.borrow().error.clone()
+    /// What went wrong since the last call, oldest first.
+    pub fn take_problems(&self) -> Vec<Problem> {
+        self.problems.take()
+    }
+
+    fn report(&self, problem: Problem) {
+        self.problems.borrow_mut().push(problem);
+        self.refresh_presentation(false);
+    }
+
+    fn capture_failed(&self, error: &str) {
+        self.report(Problem {
+            title: "The traffic of each connection isn't shown",
+            text: format!("{error}\nTo try again, open the menu and select {MEASURE_CONNECTIONS}."),
+        });
+    }
+
+    fn city_failed(&self, error: &str) {
+        self.report(Problem {
+            title: "City data couldn't be downloaded",
+            text: format!("{error}\nTo try again, open the menu and select {UPDATE_CITIES}."),
+        });
     }
 
     pub fn pointed_description(&self) -> Option<String> {
@@ -830,8 +821,8 @@ impl Application {
                 self.capture.replace(CaptureRequest::Requesting);
             }
             Err(error) => {
-                self.capture
-                    .replace(CaptureRequest::Failed(error.to_string()));
+                self.capture.replace(CaptureRequest::Idle);
+                self.capture_failed(&error.to_string());
             }
         }
         self.refresh_presentation(false);
@@ -851,7 +842,7 @@ impl Application {
                 Some("Getting city data".into())
             }
             City::Running(_) => Some("Preparing city data".into()),
-            City::Idle | City::Failed(_) => None,
+            City::Idle | City::Failed => None,
         }
     }
 
@@ -928,7 +919,10 @@ impl Application {
                 bytes: 0,
                 total: None,
             }),
-            Err(error) => City::Failed(error.to_string()),
+            Err(error) => {
+                self.city_failed(&error.to_string());
+                City::Failed
+            }
         });
         let redraw = self.map.set_note(&self.city_status().unwrap_or_default());
         self.refresh_presentation(redraw);
@@ -1033,25 +1027,33 @@ impl Application {
         }
     }
 
-    /// Returns whether the choices are on their way to the disk.
-    pub fn save_preferences(&self, desired: settings::Preferences) -> bool {
-        let previous = self.settings.borrow().committed.clone();
-        let Some(id) = self.settings.borrow_mut().begin_save(desired.clone()) else {
-            return false;
+    /// Saves the changes, after a save that already runs.
+    pub fn change_preferences(&self, changes: impl IntoIterator<Item = settings::Change>) {
+        self.settings.borrow_mut().change(changes);
+        self.save_changes();
+    }
+
+    fn save_changes(&self) {
+        let changes = self.settings.borrow_mut().begin_save();
+        let Some(changes) = changes else {
+            return;
         };
         let result = data_directory().and_then(|directory| {
-            self.work.borrow_mut().save_preferences(
-                id,
-                directory,
-                previous,
-                desired,
-                self.wake.get(),
-            )
+            self.work
+                .borrow_mut()
+                .change_preferences(directory, changes, self.wake.get())
         });
         if let Err(error) = result {
-            self.settings.borrow_mut().saved(id, Err(error));
+            self.preferences_saved(Err(error));
         }
-        true
+    }
+
+    fn preferences_saved(&self, result: std::io::Result<settings::Preferences>) {
+        let saved = self.settings.borrow_mut().saved(result);
+        if let Err(problem) = saved {
+            self.report(problem);
+        }
+        self.save_changes();
     }
 }
 
@@ -1114,13 +1116,10 @@ mod tests {
         for longitude in [20.0, -40.0] {
             app.pointed
                 .replace(Some(model.destinations[0].landing.key.clone()));
-            app.origin.borrow_mut().configure(
-                settings::Origin::Manual(Point {
-                    latitude: 50.0,
-                    longitude,
-                }),
-                Instant::now(),
-            );
+            app.origin.borrow_mut().fixed = Some(Point {
+                latitude: 50.0,
+                longitude,
+            });
             assert!(app.reconcile_origin(Instant::now()));
             assert!(app.pointed.borrow().is_none());
         }
@@ -1142,13 +1141,26 @@ mod tests {
         }));
         assert!(!app.can_update_city());
         assert_eq!(app.city_status().unwrap(), "Getting city data · 45%");
-        app.city.replace(City::Failed("Disk is full".into()));
+        app.accept_reply(
+            work::Reply::CityFinished(Err(DatasetError::File(std::io::Error::other(
+                "Disk is full",
+            )))),
+            Instant::now(),
+        );
         assert!(app.can_update_city());
         assert_eq!(app.city_status(), None);
+        // The person hears of each problem once, also when another follows it.
+        app.accept_reply(
+            work::Reply::World(Err(std::io::Error::other("It is damaged."))),
+            Instant::now(),
+        );
+        let problems = app.take_problems();
         assert_eq!(
-            app.problem().unwrap().text,
+            problems[0].text,
             "Disk is full\nTo try again, open the menu and select Update city data."
         );
+        assert_eq!(problems[1].title, "The map couldn't be loaded");
+        assert!(app.take_problems().is_empty());
 
         // An update that fails leaves the old data in use.
         report(Availability::Ready {

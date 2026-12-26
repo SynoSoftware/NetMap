@@ -13,7 +13,7 @@ New-Item -ItemType Directory -Path $ProfileDirectory | Out-Null
 $ProfileDirectory = (Resolve-Path -LiteralPath $ProfileDirectory).Path
 $data = Join-Path $ProfileDirectory 'NetMap'
 New-Item -ItemType Directory -Path $data | Out-Null
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/manual-preferences.txt') -Destination (Join-Path $data 'preferences.txt')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/preferences.txt') -Destination (Join-Path $data 'preferences.txt')
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;

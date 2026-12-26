@@ -73,6 +73,10 @@ pub(crate) fn origin_point(app: &Application) -> Option<Point> {
     app.origin.borrow().point(app.map.world().as_deref())
 }
 
+pub(crate) fn city_failed(app: &Application) -> bool {
+    matches!(*app.city.borrow(), City::Failed)
+}
+
 /// Supply a controlled discovery answer without submitting public HTTP. Lookup,
 /// origin reconciliation and scene preparation then use the ordinary owners.
 pub(crate) fn seed_local_origin(
@@ -80,14 +84,11 @@ pub(crate) fn seed_local_origin(
     address: std::net::IpAddr,
 ) -> Result<origin::Request> {
     let now = Instant::now();
-    {
-        let mut settings = app.settings.borrow_mut();
-        settings.committed.origin = settings::Origin::Automatic;
-        settings.committed.detail = settings::Detail::Cities;
-    }
+    app.settings.borrow_mut().committed.detail = settings::Detail::Cities;
     let request = {
         let mut origin = app.origin.borrow_mut();
-        origin.configure(settings::Origin::Automatic, now);
+        origin.fixed = None;
+        origin.discover(now);
         let Some(origin::Request::Discover { id }) = origin.request() else {
             return Err(Error::new(
                 E_FAIL,
@@ -118,16 +119,8 @@ pub(crate) fn sample_anchor(app: &Application) -> Option<(Duration, Instant)> {
 }
 
 pub(crate) fn set_origin(app: &Application, point: Option<Point>) -> bool {
-    let now = Instant::now();
-    match point {
-        Some(point) => {
-            let choice = settings::Origin::Manual(point);
-            app.settings.borrow_mut().committed.origin = choice;
-            app.origin.borrow_mut().configure(choice, now);
-        }
-        None => app.origin.borrow_mut().preferences_failed(),
-    }
-    app.reconcile_origin(now)
+    app.origin.borrow_mut().fixed = point;
+    app.reconcile_origin(Instant::now())
 }
 
 pub(crate) fn set_highlight(app: &Application, bright: Duration, fade: Duration) {
@@ -145,15 +138,14 @@ pub(crate) fn run() -> Result<()> {
     // Native journeys opt into showing their own window when required. Feed
     // refreshes must not show a deliberately hidden fixture through restoration.
     app.placement.replace(placement::Restore::Applied);
-    let origin = settings::Origin::Manual(Point {
+    app.settings
+        .borrow_mut()
+        .loaded(Ok(settings::Preferences::default()))
+        .map_err(|problem| Error::new(E_FAIL, problem.text))?;
+    app.origin.borrow_mut().fixed = Some(Point {
         latitude: 0.0,
         longitude: 0.0,
     });
-    app.settings.borrow_mut().loaded(Ok(settings::Preferences {
-        origin,
-        ..Default::default()
-    }));
-    app.origin.borrow_mut().configure(origin, Instant::now());
     // Setup precedes Host/endpoint creation. No file I/O runs in a UI callback,
     // and no extra asset is embedded in the resource-measurement executable.
     {

@@ -29,7 +29,7 @@ use super::{
     Application, installation,
     origin::{self, Request},
     placement::{self, Placement},
-    settings::{Preferences, storage},
+    settings::{Change, Preferences, storage},
 };
 use crate::{
     connections::{Highlight, Publication, etw},
@@ -101,10 +101,7 @@ pub enum Reply {
     NetworkWatch(std::result::Result<(), String>),
     Preferences(io::Result<Preferences>),
     Placement(io::Result<Option<Placement>>),
-    PreferencesSaved {
-        id: u64,
-        result: io::Result<()>,
-    },
+    PreferencesSaved(io::Result<Preferences>),
     World(io::Result<Arc<World>>),
     Locations(Report),
     /// The server has newer city data than that of this month.
@@ -578,20 +575,18 @@ impl Work {
         })
     }
 
-    pub fn save_preferences(
+    pub fn change_preferences(
         &mut self,
-        id: u64,
         directory: PathBuf,
-        previous: Preferences,
-        desired: Preferences,
+        changes: Vec<Change>,
         endpoint: HWND,
     ) -> io::Result<()> {
         let reporter = self.reporter(endpoint);
         self.spawn("NetMap preferences", move || {
             // Accepted writes finish independently of presentation cancellation. Process finalization gives this registered worker
             // the same bounded cleanup allowance as other native operations.
-            let result = save_preferences(&directory, &previous, &desired);
-            reporter.send(Reply::PreferencesSaved { id, result });
+            let result = change_preferences(&directory, &changes);
+            reporter.send(Reply::PreferencesSaved(result));
         })
     }
 
@@ -885,16 +880,18 @@ impl Work {
     }
 }
 
-/// Saves the choices, and lets NetMap start with Windows as they say. Only
-/// workers and Setup's own short process call it, because it writes files.
-pub fn save_preferences(
+/// Changes the saved choices, and lets NetMap start with Windows as they say.
+/// Returns them as they are now. Only workers and Setup's own short process call
+/// it, because it writes files.
+pub fn change_preferences(
     directory: &std::path::Path,
-    previous: &Preferences,
-    desired: &Preferences,
-) -> io::Result<()> {
-    // First, so a refusal leaves the saved choices as they are.
-    installation::start_with_windows(desired.desktop)?;
-    storage::save(directory, previous, desired)
+    changes: &[Change],
+) -> io::Result<Preferences> {
+    storage::change(directory, |preferences| {
+        preferences.apply(changes);
+        // Before the file, so a refusal leaves the saved choices as they are.
+        installation::start_with_windows(preferences.desktop)
+    })
 }
 
 // Worker-only: shell extensions may wait or dispatch COM. Callers choose the
@@ -1125,46 +1122,9 @@ mod tests {
     }
 
     #[test]
-    fn saved_manual_or_unreadable_preferences_never_start_public_discovery() {
-        let manual = Application::new();
-        let point = crate::geography::Point {
-            latitude: 5.8,
-            longitude: -55.1,
-        };
-        manual
-            .work
-            .borrow()
-            .sender
-            .try_send(Reply::Preferences(Ok(Preferences {
-                origin: super::super::settings::Origin::Manual(point),
-                ..Preferences::default()
-            })))
-            .unwrap();
-        manual.receive_work();
-        assert!(manual.work.borrow().origin.is_none());
-        assert_eq!(manual.origin.borrow().point(None), Some(point));
-        assert_eq!(manual.map.viewport().meridian, point.longitude as f32);
-        let unreadable = Application::new();
-        unreadable
-            .work
-            .borrow()
-            .sender
-            .try_send(Reply::Preferences(Err(io::Error::other(
-                "Preferences are unreadable",
-            ))))
-            .unwrap();
-        unreadable.receive_work();
-        assert!(unreadable.work.borrow().origin.is_none());
-        assert!(unreadable.origin.borrow().request().is_none());
-        assert_eq!(unreadable.origin.borrow().point(None), None);
-    }
-
-    #[test]
     fn queued_network_hint_cannot_rearm_origin_after_cancellation() {
         let app = Application::new();
-        app.origin
-            .borrow_mut()
-            .configure(super::super::settings::Origin::Automatic, Instant::now());
+        app.origin.borrow_mut().discover(Instant::now());
         app.work
             .borrow()
             .network_changed

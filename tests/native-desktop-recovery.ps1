@@ -15,7 +15,7 @@ $EvidenceDirectory = (Resolve-Path -LiteralPath $EvidenceDirectory).Path
 $fixtureProfile = Join-Path $EvidenceDirectory 'NetMap'
 New-Item -ItemType Directory -Path $fixtureProfile | Out-Null
 $preferences = Join-Path $fixtureProfile 'preferences.txt'
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/manual-preferences.txt') -Destination $preferences
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/preferences.txt') -Destination $preferences
 $stdout = Join-Path $EvidenceDirectory 'stdout.txt'
 $stderr = Join-Path $EvidenceDirectory 'stderr.txt'
 $test = 'host::native_desktop::native_desktop_disable_and_recovery_preserve_current_intent'
@@ -82,8 +82,8 @@ try {
         throw 'Desktop result did not establish current monitors, high zoom and message-pump progress.'
     }
     $lines = @(Get-Content -LiteralPath $preferences)
-    if ($lines -notcontains 'desktop=false' -or $lines -notcontains 'origin=manual') {
-        throw 'Actual final saved isolated preferences did not disable Desktop and retain manual origin.'
+    if ($lines -notcontains 'desktop=false' -or $lines -notcontains 'detail=countries') {
+        throw 'Actual final saved isolated preferences did not disable Desktop and retain the other choices.'
     }
     $result.FinalPreferencesSHA256 = (Get-FileHash -LiteralPath $preferences -Algorithm SHA256).Hash
     $result.SavedDesktop = $false

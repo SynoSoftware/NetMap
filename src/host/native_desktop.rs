@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::{
-    app::{native_checks as facts, settings, work::native_desktop as discovery},
+    app::{native_checks as facts, work::native_desktop as discovery},
     map::{Command, Direction, viewport::Viewport},
 };
 use std::time::{Duration, Instant};
@@ -272,9 +272,7 @@ fn ready(host: &Host, gate: &discovery::Gate) -> Result<discovery::Ready> {
 
 fn saved(host: &Host, desktop: bool) -> bool {
     let preferences = host.app.preferences();
-    matches!(preferences.phase, settings::Phase::Ready)
-        && preferences.error.is_none()
-        && preferences.committed.desktop == desktop
+    preferences.committed.desktop == desktop && preferences.chosen() == preferences.committed
 }
 
 fn normal(host: &Host, map: HWND, viewport: Viewport) -> Result<()> {

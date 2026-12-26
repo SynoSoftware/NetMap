@@ -148,7 +148,7 @@ fn rollback(host: &Host, initial: work::Readback) -> Result<()> {
     gate.release();
     finish_city(host)?;
     require(
-        host.app.problem().is_some(),
+        facts::city_failed(&host.app),
         "Missing target did not produce the actual installer reopen error",
     )?;
     let restored = read(host, work::Read::Current)?;
@@ -163,7 +163,7 @@ fn rollback(host: &Host, initial: work::Readback) -> Result<()> {
     let retried = read(host, work::Read::Current)?;
     usable(&retried)?;
     require(
-        host.app.problem().is_none()
+        !facts::city_failed(&host.app)
             && retried.report.version == initial.report.version + 1
             && retried.location == initial.location,
         "Real retry failed to install/reopen and advance the dataset version",

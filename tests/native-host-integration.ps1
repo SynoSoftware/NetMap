@@ -42,7 +42,7 @@ try {
 } finally { $identity.Dispose() }
 $fixtureProfile = Join-Path $EvidenceDirectory 'NetMap'
 New-Item -ItemType Directory -Path $fixtureProfile | Out-Null
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/manual-preferences.txt') -Destination (Join-Path $fixtureProfile 'preferences.txt')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/preferences.txt') -Destination (Join-Path $fixtureProfile 'preferences.txt')
 $EvidenceDirectory = (Resolve-Path -LiteralPath $EvidenceDirectory).Path
 
 function Close-OwnedSavers([string] $Stderr) {

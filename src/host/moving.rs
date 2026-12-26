@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::{
-    app::settings::Shortcut,
+    app::settings::{Change, Shortcut},
     map::{Input, SpeedCorner},
 };
 use windows::Win32::{Foundation::POINT, UI::Input::KeyboardAndMouse::*};
@@ -219,11 +219,7 @@ impl Host {
             ));
         }
         Hotkey::unregister(window);
-        let mut desired = self.app.preferences().committed;
-        desired.move_key = shortcut;
-        if !self.app.save_preferences(desired) {
-            return self.show_hint("The shortcut couldn't be saved. Press it again");
-        }
+        self.app.change_preferences([Change::MoveKey(shortcut)]);
         self.choosing.set(false);
         self.show_hint(&format!("{shortcut} now moves the map  ·  {HINT}"));
         self.refresh_key();
