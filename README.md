@@ -111,26 +111,8 @@ Direct Cargo builds do not copy assets. Run with `--assets <directory>` to use
 the repository's `assets` directory. Pure geography and viewport tests live
 beside their owners; passing them is not map or collection acceptance.
 
-Five of the hand-run scripts below `tests/` still press controls that NetMap no
-longer has, so they fail until someone adapts them: `native-navigation`,
-`native-city-data`, `native-stage2`, `native-user-bugs` and
-`native-product-resources`.
-
-The interactive navigation check launches and closes only its own instance:
-
-```powershell
-pwsh -File .\tests\native-navigation.ps1 -Executable <built-netmap.exe> -EvidenceDirectory <output-directory>
-```
-
-It briefly gives that window focus to exercise native input and captures only
-its map. Leave mouse and keyboard idle during the check.
-
-The window-placement check uses an isolated profile to verify normal/maximized
-restart, minimized close and recovery from off-screen saved coordinates:
-
-```powershell
-pwsh -File .\tests\native-placement.ps1 -Executable <built-netmap.exe> -EvidenceDirectory <new-output-directory>
-```
+The hand-run script `native-city-data` below `tests/` still presses controls that
+NetMap no longer has, so it fails until someone adapts it.
 
 The city-data check uses a new temporary profile, downloads roughly 60 MiB from
 DB-IP, checks cancellation/installation/restart and retains the resulting data
@@ -140,16 +122,8 @@ as evidence:
 pwsh -File .\tests\native-city-data.ps1 -Executable <built-netmap.exe> -ProfileDirectory <new-temporary-directory>
 ```
 
-The Stage 2 journey checks owned window commands, split capture/rollback,
-configuration and preview teardown. Optional desktop and full-screen checks are
-visible but do not install/select a saver, request UAC or inject global input:
-
-```powershell
-pwsh -File .\tests\native-stage2.ps1 -Executable <built-netmap.exe> -EvidenceDirectory <new-output-directory> -Desktop -FullScreen
-```
-
-See [Stage 2 evidence](docs/verification/stage2.md) for what these checks establish
-and the remaining attended, elevated and resource acceptance work.
+See [Stage 2 evidence](docs/verification/stage2.md) for the remaining attended,
+elevated and resource acceptance work.
 
 The native integration fixture uses controlled accepted observations through the
 real Host/map owners. It also launches an owned full-screen saver briefly

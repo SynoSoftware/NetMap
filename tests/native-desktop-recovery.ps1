@@ -37,7 +37,7 @@ $result = [ordered]@{
     TestExecutable = $TestExecutable
     TestExecutableSHA256 = (Get-FileHash -LiteralPath $TestExecutable -Algorithm SHA256).Hash
     IsAdministrator = $isAdministrator
-    Scope = 'Real registered Explorer discovery and connected-monitor reads, held before ordinary reply delivery; actual owned menu/preference-save and the desktop's own map window. Covers disable-before-reply, repeated recovery coalescing at 128x zoom, and closing, opening and moving the map while the desktop keeps it. Numeric display messages exercise the owned handler; no Explorer restart, monitor/topology mutation, physical input, public HTTP, UAC, installation or user-profile settings mutation.'
+    Scope = 'Real registered Explorer discovery and connected-monitor reads, held before ordinary reply delivery; actual owned menu/preference-save and the map window of the desktop itself. Covers disable-before-reply, repeated recovery coalescing at 128x zoom, and closing, opening and moving the map while the desktop keeps it. Numeric display messages exercise the owned handler; no Explorer restart, monitor/topology mutation, physical input, public HTTP, UAC, installation or user-profile settings mutation.'
     InitialPreferencesSHA256 = (Get-FileHash -LiteralPath $preferences -Algorithm SHA256).Hash
     TimedOut = $false
     Phases = @()
@@ -74,7 +74,7 @@ try {
     if ($disabled.map -eq 0 -or $disabled.parent -eq 0 -or $attached.parent -eq 0 -or
         $coalesced.map -ne $disabled.map -or $attached.map -eq $disabled.map -or $restored.map -ne $disabled.map -or
         $coalesced.parent -ne $disabled.parent -or $restored.parent -ne $disabled.parent -or $attached.parent -eq $disabled.parent) {
-        throw 'Desktop record of the window's map and the desktop's own map is invalid.'
+        throw 'The record of the map in the window and the map on the desktop is invalid.'
     }
     if ($disabled.monitors -lt 1 -or $coalesced.monitors -lt 1 -or $attached.monitors -lt 1 -or
         @($phases | Where-Object { $_.zoom -ne 128 -or $_.ticks -lt 1 }).Count -ne 0 -or
