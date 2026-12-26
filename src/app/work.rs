@@ -38,6 +38,7 @@ use crate::{
         Geolocation, Report,
         dataset::{self, Phase},
     },
+    http,
     map::{Traffic, Usage},
 };
 
@@ -46,7 +47,6 @@ pub(crate) use appearance::Palettes;
 mod broker;
 mod connections;
 pub(crate) use connections::Source;
-pub(crate) mod http;
 #[cfg(test)]
 pub(crate) mod native_checks;
 #[cfg(test)]

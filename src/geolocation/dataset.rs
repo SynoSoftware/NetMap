@@ -3,7 +3,7 @@
 // If a copy was not distributed with this file, obtain one at https://mozilla.org/MPL/2.0/.
 
 use super::*;
-use crate::app::work::http;
+use crate::http;
 use flate2::read::GzDecoder;
 use std::{
     fmt,
@@ -79,6 +79,12 @@ impl Month {
             month: time.wMonth,
         }
     }
+    /// The months whose data can be the newest, the newer one first. DB-IP
+    /// publishes some hours into a month, so until then it is the month before.
+    fn candidates() -> [Self; 2] {
+        let current = Self::current();
+        [current, current.previous()]
+    }
     fn previous(self) -> Self {
         if self.month == 1 {
             Self {
@@ -106,11 +112,9 @@ pub fn may_be_newer(month: &str) -> bool {
     Month::current().name().as_str() > month
 }
 
-/// Whether the server has newer data than that of `month`. DB-IP publishes some
-/// hours into a month, so until then the month before can be the newest.
+/// Whether the server has newer data than that of `month`.
 pub fn is_newer(month: &str, cancelled: &AtomicBool) -> Result<bool, Error> {
-    let current = Month::current();
-    for candidate in [current, current.previous()] {
+    for candidate in Month::candidates() {
         if candidate.name().as_str() > month && http::exists(SERVER, &candidate.path(), cancelled)?
         {
             return Ok(true);
@@ -164,32 +168,27 @@ pub fn build(
     check_cancel(cancelled)?;
     std::fs::create_dir_all(directory)?;
     let (archive, mut output) = Candidate::create(directory.join("city.gz.part"))?;
-    let month = Month::current();
+    let [current, previous] = Month::candidates();
     progress(Phase::Downloading {
         bytes: 0,
         total: None,
     });
-    let transfer = http::download(
-        SERVER,
-        &month.path(),
-        &mut output,
-        ARCHIVE_LIMIT,
-        cancelled,
-        |bytes, total| progress(Phase::Downloading { bytes, total }),
-    );
-    match transfer {
+    let mut download = |month: Month, output: &mut File| {
+        http::download(
+            SERVER,
+            &month.path(),
+            output,
+            ARCHIVE_LIMIT,
+            cancelled,
+            |bytes, total| progress(Phase::Downloading { bytes, total }),
+        )
+    };
+    match download(current, &mut output) {
         Err(http::Error::Status(404)) => {
             // A month's file may not yet exist during publication. Other server
             // or transport failures retain their actual error and do not retry.
             output.set_len(0)?;
-            http::download(
-                SERVER,
-                &month.previous().path(),
-                &mut output,
-                ARCHIVE_LIMIT,
-                cancelled,
-                |bytes, total| progress(Phase::Downloading { bytes, total }),
-            )?;
+            download(previous, &mut output)?;
         }
         other => other?,
     }
@@ -221,7 +220,6 @@ pub fn build(
     check_cancel(cancelled)?;
     output.sync_all()?;
     drop(output);
-    check_cancel(cancelled)?;
     progress(Phase::Validating);
     check_cancel(cancelled)?;
     validate(&candidate)?;

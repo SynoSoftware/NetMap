@@ -8,6 +8,7 @@ mod connections;
 mod geography;
 mod geolocation;
 mod host;
+mod http;
 mod map;
 mod units;
 
