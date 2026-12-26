@@ -724,6 +724,9 @@ unsafe extern "system" fn main_proc(
             WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_SETTINGCHANGE => {
                 host.refresh_appearance();
                 host.describe_map();
+                if let Some(card) = host.card.get() {
+                    card.drop_picture();
+                }
                 host.refresh_card();
             }
             WM_POWERBROADCAST | WM_WTSSESSION_CHANGE => {

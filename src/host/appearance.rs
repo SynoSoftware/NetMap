@@ -19,15 +19,13 @@ impl Host {
 
     pub(super) fn refresh_native_appearance(&self) {
         let mut appearance = self.app.map.appearance();
-        let colors = appearance.colors();
         let moving = self.moving();
         let transparency = self.app.transparency();
         appearance.translucent = appearance.contrast.is_none() && !moving && transparency;
         // This runs for every snapshot, and DWM redraws the frame at each set.
         let frame = Some((appearance, moving, transparency));
         if self.frame.replace(frame) != frame {
-            let dark = appearance.contrast.is_none() && colors.dark();
-            acrylic::shape(self.window.get(), dark, !moving);
+            acrylic::shape(self.window.get(), appearance.dark(), !moving);
             // Without the blur, the map must cover the desktop itself.
             appearance.translucent &= acrylic::blur(self.window.get(), appearance.translucent);
             if let Some(card) = self.card.get() {

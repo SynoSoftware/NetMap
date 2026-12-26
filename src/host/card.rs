@@ -121,7 +121,7 @@ struct State {
 
 struct Picture {
     facts: Facts,
-    fonts: Rc<Fonts>,
+    fonts: Fonts,
     size: SIZE,
     runs: Vec<Run>,
 }
@@ -186,6 +186,11 @@ impl Card {
         self.redraw();
     }
 
+    /// Makes the next `show` read Windows' message font again.
+    pub fn drop_picture(&self) {
+        self.state.picture.take();
+    }
+
     /// Shows `facts` beside the screen point `at`.
     pub fn show(&self, facts: Facts, at: POINT) -> Result<()> {
         // SAFETY: Reads the scale of the monitor that the card's owner is on.
@@ -194,19 +199,21 @@ impl Card {
             GetDpiForWindow(owner)
         }
         .max(96);
-        let shown = self.state.picture.borrow().as_ref().map(|picture| {
-            (
-                picture.facts == facts,
-                Rc::clone(&picture.fonts),
-                picture.size,
-            )
-        });
-        let size = match shown {
-            Some((true, fonts, size)) if fonts.dpi == dpi => size,
-            shown => {
-                let fonts = match shown {
-                    Some((_, fonts, _)) if fonts.dpi == dpi => fonts,
-                    _ => Rc::new(Fonts::new(dpi)?),
+        // This runs at every move of the pointer, mostly over the same place.
+        let kept = self
+            .state
+            .picture
+            .borrow()
+            .as_ref()
+            .filter(|picture| picture.facts == facts && picture.fonts.dpi == dpi)
+            .map(|picture| picture.size);
+        let size = match kept {
+            Some(size) => size,
+            None => {
+                // A place with traffic has new facts at each sample.
+                let fonts = match self.state.picture.take() {
+                    Some(earlier) if earlier.fonts.dpi == dpi => earlier.fonts,
+                    _ => Fonts::new(dpi)?,
                 };
                 let (size, runs) = arrange(&facts, &fonts);
                 self.state.picture.replace(Some(Picture {

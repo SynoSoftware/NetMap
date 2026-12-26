@@ -129,16 +129,17 @@ pub(super) fn shape(window: HWND, dark: bool, round: bool) {
     }
 }
 
-/// Where a window of `size` opens beside `anchor`, on the anchor's monitor. It
-/// opens below and to the right, or on the other side when the screen leaves no
-/// room. A submenu opens level with the anchor instead of below it.
+/// Where a window of `size` opens beside `anchor`, on the monitor that has the
+/// anchor's middle. It opens below and to the right, or on the other side when
+/// the screen leaves no room. A submenu opens level with the anchor instead of
+/// below it.
 pub(super) fn beside(anchor: RECT, size: SIZE, submenu: bool) -> POINT {
-    let corner = POINT {
-        x: anchor.left,
-        y: anchor.top,
+    let middle = POINT {
+        x: (anchor.left + anchor.right) / 2,
+        y: (anchor.top + anchor.bottom) / 2,
     };
     // SAFETY: Only looks up the monitor at a point.
-    let monitor = unsafe { MonitorFromPoint(corner, MONITOR_DEFAULTTONEAREST) };
+    let monitor = unsafe { MonitorFromPoint(middle, MONITOR_DEFAULTTONEAREST) };
     let work = super::desktop::work_area(monitor).unwrap_or_default();
     place(anchor, size, submenu, work)
 }
@@ -282,6 +283,8 @@ pub(super) struct Surface {
     pub up: COLORREF,
     /// The text of the row under the pointer or the keyboard focus.
     pub chosen: COLORREF,
+    /// The softer text of that row.
+    pub chosen_soft: COLORREF,
     /// The fill of that row, and its opacity out of 255.
     pub hover: (COLORREF, u8),
     pub line: (COLORREF, u8),
@@ -295,24 +298,25 @@ impl Surface {
     pub fn new(appearance: Appearance) -> Self {
         // SAFETY: Reads process-independent system colours.
         let system = |index| COLORREF(unsafe { GetSysColor(SYS_COLOR_INDEX(index)) });
-        let colors = appearance.colors();
-        let dark = colors.dark();
+        let dark = appearance.dark();
         if appearance.contrast.is_some() {
             use windows::Win32::Graphics::Gdi::{
                 COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_WINDOW,
                 COLOR_WINDOWTEXT,
             };
             let ink = system(COLOR_WINDOWTEXT.0);
+            let chosen = system(COLOR_HIGHLIGHTTEXT.0);
             return Self {
                 ink,
                 soft: ink,
                 off: system(COLOR_GRAYTEXT.0),
                 down: ink,
                 up: ink,
-                chosen: system(COLOR_HIGHLIGHTTEXT.0),
+                chosen,
+                chosen_soft: chosen,
                 hover: (system(COLOR_HIGHLIGHT.0), 255),
                 line: (ink, 255),
-                dark: false,
+                dark,
                 tint: system(COLOR_WINDOW.0),
                 cover: 255,
             };
@@ -323,13 +327,16 @@ impl Surface {
             (gray(249), 224, gray(0))
         };
         let ink = if dark { base } else { mix(base, tint, 227) };
+        let soft = mix(base, tint, if dark { 201 } else { 163 });
+        let colors = appearance.colors();
         Self {
             ink,
-            soft: mix(base, tint, if dark { 201 } else { 163 }),
+            soft,
             off: mix(base, tint, 93),
             down: COLORREF(super::appearance::colorref(colors.download)),
             up: COLORREF(super::appearance::colorref(colors.upload)),
             chosen: ink,
+            chosen_soft: soft,
             hover: (base, if dark { 26 } else { 18 }),
             line: (base, 26),
             dark,

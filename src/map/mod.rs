@@ -309,6 +309,11 @@ impl Appearance {
             None => self.palette,
         }
     }
+    /// Whether NetMap's windows take the dark theme. High Contrast has its own
+    /// colours, so it never does.
+    pub fn dark(self) -> bool {
+        self.contrast.is_none() && self.colors().dark()
+    }
     pub fn static_marks(self) -> bool {
         self.contrast.is_some() || !self.animations
     }

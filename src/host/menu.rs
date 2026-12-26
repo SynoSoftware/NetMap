@@ -22,9 +22,9 @@ use windows::{
         UI::{
             HiDpi::GetDpiForMonitor,
             Input::KeyboardAndMouse::{
-                EnableWindow, GetActiveWindow, GetFocus, SetActiveWindow, SetFocus, VIRTUAL_KEY,
-                VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT, VK_SPACE,
-                VK_TAB, VK_UP,
+                EnableWindow, GetActiveWindow, GetFocus, GetKeyState, SetActiveWindow, SetFocus,
+                VIRTUAL_KEY, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_RETURN, VK_RIGHT,
+                VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
             },
             WindowsAndMessaging::*,
         },
@@ -57,6 +57,7 @@ pub(super) enum Tick {
     Bullet(bool),
 }
 
+#[derive(PartialEq)]
 pub(super) enum Item {
     Command {
         /// Posted to the owner as WM_COMMAND.
@@ -314,9 +315,10 @@ impl Menu {
     /// Shows the menu as it is now. `items` has the rows that it opened with.
     pub(super) fn refresh(&self, surface: Surface, items: Vec<Item>) {
         if self.style.surface.replace(surface) != surface {
-            surface.apply(self.window.get());
-            if let Some((_, submenu)) = self.submenu.get() {
-                surface.apply(submenu);
+            let submenu = self.submenu.get().map(|(_, submenu)| submenu);
+            for window in [Some(self.window.get()), submenu].into_iter().flatten() {
+                surface.apply(window);
+                redraw(window);
             }
         }
         self.update(items.into());
@@ -361,7 +363,9 @@ impl Menu {
         {
             submenu.update(Rc::clone(items));
         }
-        self.redraw();
+        if items != earlier {
+            self.redraw();
+        }
     }
 
     fn row(&self, index: usize) -> Option<HWND> {
@@ -470,6 +474,7 @@ impl Menu {
                 };
                 let window = submenu.window.get();
                 self.submenu.set(Some((index, window)));
+                self.redraw();
                 // SAFETY: Shows our new window; the pointer or the keyboard
                 // decides below whether it takes the focus.
                 unsafe {
@@ -484,7 +489,6 @@ impl Menu {
                 submenu.step(true);
             }
         }
-        self.redraw();
     }
 
     /// Hides the submenu at once. It is destroyed by a later message, because
@@ -511,8 +515,13 @@ impl Menu {
 
     fn key(&self, key: u16) -> bool {
         match VIRTUAL_KEY(key) {
-            VK_DOWN | VK_TAB => self.step(true),
+            VK_DOWN => self.step(true),
             VK_UP => self.step(false),
+            VK_TAB => {
+                // SAFETY: Reads this thread's keyboard state.
+                let shift = unsafe { GetKeyState(i32::from(VK_SHIFT.0)) } < 0;
+                self.step(!shift);
+            }
             VK_HOME | VK_END => {
                 let items = self.items();
                 let rows = 0..items.len();
@@ -572,10 +581,16 @@ impl Menu {
         true
     }
 
-    fn point(&self, index: usize) {
+    /// Whether the pointer is at another place than at the last mouse message.
+    fn pointer_moved(&self) -> bool {
         let mut at = POINT::default();
         // SAFETY: Reads the pointer into a local.
-        if unsafe { GetCursorPos(&mut at) }.is_err() || self.pointer.replace(at) == at {
+        let read = unsafe { GetCursorPos(&mut at) };
+        read.is_ok() && self.pointer.replace(at) != at
+    }
+
+    fn point(&self, index: usize) {
+        if !self.pointer_moved() {
             return;
         }
         if self.current() != Some(index) {
@@ -587,9 +602,7 @@ impl Menu {
     /// Follows the pointer onto a disabled row, which then has no highlight.
     /// Windows gives this menu the messages of such a row.
     fn point_off(&self, y: i32) {
-        let mut at = POINT::default();
-        // SAFETY: Reads the pointer into a local.
-        if unsafe { GetCursorPos(&mut at) }.is_err() || self.pointer.replace(at) == at {
+        if !self.pointer_moved() {
             return;
         }
         let items = self.items();
@@ -608,10 +621,7 @@ impl Menu {
     }
 
     fn redraw(&self) {
-        // SAFETY: Marks this thread's own window.
-        unsafe {
-            let _ = InvalidateRect(Some(self.window.get()), None, false);
-        }
+        redraw(self.window.get());
     }
 
     fn paint(&self) {
@@ -640,12 +650,7 @@ impl Menu {
                 canvas.fill(*row, surface.hover, px(RADIUS));
             }
             let (ink, soft) = if chosen {
-                let soft = if surface.chosen == surface.ink {
-                    surface.soft
-                } else {
-                    surface.chosen
-                };
-                (surface.chosen, soft)
+                (surface.chosen, surface.chosen_soft)
             } else if item.enabled() {
                 (surface.ink, surface.soft)
             } else {
@@ -682,6 +687,13 @@ impl Menu {
                 _ => {}
             }
         }
+    }
+}
+
+fn redraw(menu: HWND) {
+    // SAFETY: Marks a window of this thread.
+    unsafe {
+        let _ = InvalidateRect(Some(menu), None, false);
     }
 }
 
@@ -793,6 +805,21 @@ unsafe extern "system" fn menu_proc(
                     if submenu == Some(GetActiveWindow()) {
                         let _ = SetActiveWindow(window);
                     }
+                }
+            }
+            WM_DESTROY => {
+                // Alt+F4 closes a submenu without its parent. The parent can also
+                // have a newer submenu, because `close_submenu` posts the close.
+                // SAFETY: The parent menu outlives the submenu it owns.
+                let parent = unsafe { menu.parent.and_then(|parent| state(parent).as_ref()) };
+                if let Some(parent) = parent
+                    && parent
+                        .submenu
+                        .get()
+                        .is_some_and(|(_, submenu)| submenu == window)
+                {
+                    parent.submenu.set(None);
+                    parent.redraw();
                 }
             }
             WM_NCDESTROY => {
