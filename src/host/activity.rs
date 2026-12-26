@@ -27,7 +27,6 @@ thread_local! {
 /// thread. This observes foreground changes; it never intercepts input.
 pub(super) struct Foreground {
     hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
-    window: HWND,
     _ui_thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
@@ -56,7 +55,6 @@ impl Foreground {
         }
         Some(Self {
             hook,
-            window,
             _ui_thread: std::marker::PhantomData,
         })
     }
@@ -68,11 +66,7 @@ impl Drop for Foreground {
         unsafe {
             let _ = windows::Win32::UI::Accessibility::UnhookWinEvent(self.hook);
         }
-        FOREGROUND_TARGET.with(|target| {
-            if target.get() == self.window {
-                target.set(HWND::default());
-            }
-        });
+        FOREGROUND_TARGET.with(|target| target.set(HWND::default()));
     }
 }
 

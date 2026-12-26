@@ -196,7 +196,7 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
                 1,
                 1,
                 Some(window),
-                Some(HMENU(ids::IDC_MAP as usize as *mut _)),
+                None,
                 Some(instance),
                 Some(pointer),
             )?;

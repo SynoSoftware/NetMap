@@ -147,9 +147,6 @@ fn placeless(address: IpAddr) -> bool {
                 || first == 100 && (64..128).contains(&second)
         }
         IpAddr::V6(ip) => {
-            if let Some(ip) = ip.to_ipv4_mapped() {
-                return placeless(IpAddr::V4(ip));
-            }
             ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_unicast_link_local()
@@ -179,7 +176,6 @@ mod tests {
             "fe80::1",
             "ff02::1",
             "::",
-            "::ffff:127.0.0.1",
         ] {
             assert!(placeless(address.parse().unwrap()), "{address}");
         }

@@ -456,7 +456,7 @@ unsafe extern "system" fn window_proc(
                 }
                 return LRESULT(0);
             }
-            WM_DPICHANGED | WM_DPICHANGED_AFTERPARENT => {
+            WM_DPICHANGED_AFTERPARENT => {
                 if let Err(error) = saver.resize(window) {
                     saver.fail(error);
                 }

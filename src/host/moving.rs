@@ -134,7 +134,7 @@ impl Host {
         // SAFETY: Reads and changes only our own window, with no borrow held.
         unsafe {
             GetWindowPlacement(window, &mut placement)?;
-            let minimized = self.window_open() && IsIconic(window).as_bool();
+            let minimized = IsIconic(window).as_bool();
             if !self.window_open() {
                 placement.showCmd = SW_HIDE.0 as u32;
             } else if !minimized && placement.showCmd == SW_SHOWNORMAL.0 as u32 {
@@ -166,7 +166,7 @@ impl Host {
                 GWL_EXSTYLE,
                 extended & !((WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE | WS_EX_DLGMODALFRAME).0 as i32),
             );
-            if let Err(error) = SetWindowPos(
+            let covered = SetWindowPos(
                 window,
                 None,
                 screen.left,
@@ -174,12 +174,13 @@ impl Host {
                 screen.right - screen.left,
                 screen.bottom - screen.top,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            ) {
+            )
+            .and_then(|_| self.layout_window());
+            if covered.is_err() {
                 let _ = self.uncover();
-                return Err(error);
             }
+            covered
         }
-        self.layout_window()
     }
 
     /// Gives the window its earlier styles and place back.

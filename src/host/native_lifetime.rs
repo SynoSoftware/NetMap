@@ -487,7 +487,7 @@ fn replace_map(host: &Host) -> Result<HWND> {
             1,
             1,
             Some(host.window.get()),
-            Some(HMENU(ids::IDC_MAP as usize as *mut _)),
+            None,
             Some(instance),
             Some((host as *const Host).cast()),
         )?

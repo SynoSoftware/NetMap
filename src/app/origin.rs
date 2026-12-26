@@ -183,7 +183,7 @@ impl Origin {
         if current != id {
             return;
         }
-        if version != expected || self.dataset != Some(version) {
+        if version != expected {
             // Installation won the worker lock. Wait for its versioned report
             // instead of spinning requests against a dataset already replaced.
             self.state = State::WaitingForData(address);
