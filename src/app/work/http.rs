@@ -33,11 +33,16 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Cancelled => f.write_str("Download cancelled"),
-            Self::Status(status) => write!(f, "Server returned HTTP {status}"),
-            Self::TooLarge => f.write_str("Download exceeds the supported file size"),
+            Self::Cancelled => f.write_str("The download was canceled."),
+            Self::Status(status) => write!(f, "The server isn't available (error {status})."),
+            Self::TooLarge => f.write_str("The download is larger than expected."),
             Self::Io(error) => error.fmt(f),
-            Self::Native(error) => error.fmt(f),
+            // Windows has no text of its own for these codes.
+            Self::Native(error) => write!(
+                f,
+                "The server can't be reached (error {}).",
+                error.code().0 & 0xffff
+            ),
         }
     }
 }
@@ -253,17 +258,16 @@ unsafe extern "system" fn callback(
     }
 }
 
-/// HTTPS streaming for registered workers. Neither callbacks nor the UI perform
-/// disk I/O or issue subsequent HTTP operations. Cancellation closes this async
-/// request on the worker and retains its inputs until callbacks finish.
-pub fn download(
-    host: &str,
-    path: &str,
-    output: &mut impl Write,
-    maximum: u64,
-    cancelled: &AtomicBool,
-    mut progress: impl FnMut(u64, Option<u64>),
-) -> Result<(), Error> {
+/// An answer whose body is still to come. The fields close in this order.
+struct Response {
+    request: Request,
+    status: u32,
+    _connection: Handle,
+    _session: Handle,
+}
+
+/// Sends an HTTPS request and waits for the headers of its answer.
+fn open(method: PCWSTR, host: &str, path: &str, cancelled: &AtomicBool) -> Result<Response, Error> {
     if cancelled.load(Ordering::Acquire) {
         return Err(Error::Cancelled);
     }
@@ -281,7 +285,7 @@ pub fn download(
         let connection = Handle::new(WinHttpConnect(session.0, &HSTRING::from(host), 443, 0))?;
         let handle = Handle::new(WinHttpOpenRequest(
             connection.0,
-            w!("GET"),
+            method,
             &HSTRING::from(path),
             PCWSTR::null(),
             PCWSTR::null(),
@@ -294,7 +298,6 @@ pub fn download(
             Some(&WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP.to_ne_bytes()),
         )?;
         let request = Request::new(handle)?;
-        let buffer = request.buffer.as_ref().unwrap();
         // In async WinHTTP, TRUE accepts the operation; completion still arrives
         // through its callback. FALSE is an immediate failure, not IO_PENDING.
         WinHttpSendRequest(
@@ -315,15 +318,51 @@ pub fn download(
         let status = request
             .number_header(WINHTTP_QUERY_STATUS_CODE)?
             .unwrap_or(0);
-        if status != 200 {
-            return Err(Error::Status(status));
-        }
-        let total = request
-            .number_header(WINHTTP_QUERY_CONTENT_LENGTH)?
-            .map(u64::from);
-        if total.is_some_and(|size| size > maximum) {
-            return Err(Error::TooLarge);
-        }
+        Ok(Response {
+            request,
+            status,
+            _connection: connection,
+            _session: session,
+        })
+    }
+}
+
+/// Whether the server has a file, without downloading it.
+pub fn exists(host: &str, path: &str, cancelled: &AtomicBool) -> Result<bool, Error> {
+    match open(w!("HEAD"), host, path, cancelled)?.status {
+        200 => Ok(true),
+        404 => Ok(false),
+        status => Err(Error::Status(status)),
+    }
+}
+
+/// HTTPS streaming for registered workers. Neither callbacks nor the UI perform
+/// disk I/O or issue subsequent HTTP operations. Cancellation closes this async
+/// request on the worker and retains its inputs until callbacks finish.
+pub fn download(
+    host: &str,
+    path: &str,
+    output: &mut impl Write,
+    maximum: u64,
+    cancelled: &AtomicBool,
+    mut progress: impl FnMut(u64, Option<u64>),
+) -> Result<(), Error> {
+    let response = open(w!("GET"), host, path, cancelled)?;
+    if response.status != 200 {
+        return Err(Error::Status(response.status));
+    }
+    let request = &response.request;
+    let buffer = request.buffer.as_ref().unwrap();
+    let total = request
+        .number_header(WINHTTP_QUERY_CONTENT_LENGTH)?
+        .map(u64::from);
+    if total.is_some_and(|size| size > maximum) {
+        return Err(Error::TooLarge);
+    }
+    progress(0, total);
+    // SAFETY: One read is outstanding at a time, and the request keeps its handle
+    // and buffer until native I/O has finished.
+    unsafe {
         let mut received = 0u64;
         loop {
             if cancelled.load(Ordering::Acquire) {
@@ -352,7 +391,11 @@ pub fn download(
             progress(received, total);
         }
         if total.is_some_and(|size| size != received) {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "Incomplete download").into());
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "The download stopped early.",
+            )
+            .into());
         }
     }
     Ok(())
@@ -404,17 +447,21 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Starts a DB-IP HTTPS transfer and cancels after the first chunk"]
+    #[ignore = "Starts an HTTPS transfer from GitHub and cancels after the first chunk"]
     fn cancellation_between_chunks_retains_inputs_until_handle_closing() {
         let cancelled = AtomicBool::new(false);
         let mut output = Vec::new();
         let result = download(
-            "download.db-ip.com",
-            "/free/dbip-country-lite-2026-10.mmdb.gz",
+            "raw.githubusercontent.com",
+            "/SynoSoftware/NetMap/main/assets/world.bin",
             &mut output,
             16 * 1024 * 1024,
             &cancelled,
-            |_, _| cancelled.store(true, Ordering::Release),
+            |bytes, _| {
+                if bytes > 0 {
+                    cancelled.store(true, Ordering::Release);
+                }
+            },
         );
         assert!(matches!(result, Err(Error::Cancelled)));
         assert!(!output.is_empty() && output.len() <= BUFFER_SIZE);

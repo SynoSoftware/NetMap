@@ -31,12 +31,17 @@ pub(super) fn collect(
         bright: Duration::from_secs(defaults.bright_seconds),
         fade: Duration::from_secs(defaults.fade_seconds),
     };
+    let mut next_accumulate = Instant::now();
     while !retired.load(Ordering::Acquire) {
         collector.poll();
+        if Instant::now() >= next_accumulate {
+            collector.accumulate().map_err(|error| error.to_string())?;
+            next_accumulate = Instant::now() + Collector::ACCUMULATE_INTERVAL;
+        }
         if Instant::now() >= next {
             // All clients use this user's canonical committed preferences. The
             // pipe stays read-only; no viewer can mutate collection policy.
-            highlight = refresh_highlight(&data, highlight)?;
+            highlight = refresh_highlight(&data, highlight);
             let publication = collector
                 .sample(highlight)
                 .map_err(|error| error.to_string())?;
@@ -47,28 +52,17 @@ pub(super) fn collect(
             drop(previous);
             next = Instant::now() + Duration::from_secs(2);
         }
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Collector::POLL_INTERVAL);
     }
     Ok(())
 }
 
-fn refresh_highlight(data: &std::path::Path, previous: Highlight) -> Result<Highlight, String> {
-    match storage::load(data) {
-        Ok(preferences) => Ok(Highlight {
-            bright: Duration::from_secs(preferences.bright_seconds),
-            fade: Duration::from_secs(preferences.fade_seconds),
-        }),
-        // Settings holds the same transaction lock while flushing/replacing its
-        // accepted save. Keep the last accepted policy for this interval; the
-        // next sample reads the completed commit instead of stopping capture.
-        Err(error)
-            if error.raw_os_error()
-                == Some(windows::Win32::Foundation::ERROR_SHARING_VIOLATION.0 as i32) =>
-        {
-            Ok(previous)
-        }
-        Err(error) => Err(format!("Collector preferences unavailable: {error}")),
-    }
+/// Keeps the last choice while the file is missing, damaged or being replaced.
+fn refresh_highlight(data: &std::path::Path, previous: Highlight) -> Highlight {
+    storage::peek(data).map_or(previous, |preferences| Highlight {
+        bright: Duration::from_secs(preferences.bright_seconds),
+        fade: Duration::from_secs(preferences.fade_seconds),
+    })
 }
 
 pub(super) fn serve(latest: Latest, retired: Arc<AtomicBool>) -> Result<(), String> {
@@ -121,18 +115,23 @@ mod tests {
         };
         {
             let _transaction = crate::app::storage::File::open(&directory, "preferences").unwrap();
-            let retained = refresh_highlight(&directory, previous).unwrap();
+            let retained = refresh_highlight(&directory, previous);
             assert_eq!(retained.bright, previous.bright);
             assert_eq!(retained.fade, previous.fade);
         }
-        let desired = crate::app::settings::Preferences {
-            bright_seconds: 20,
-            ..Default::default()
-        };
-        storage::save(&directory, &Default::default(), &desired).unwrap();
+        storage::change(&directory, |saved| {
+            saved.bright_seconds = 20;
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(
-            refresh_highlight(&directory, previous).unwrap().bright,
+            refresh_highlight(&directory, previous).bright,
             Duration::from_secs(20)
+        );
+        std::fs::write(directory.join("preferences.txt"), "damaged").unwrap();
+        assert_eq!(
+            refresh_highlight(&directory, previous).bright,
+            previous.bright
         );
         std::fs::remove_dir_all(directory).unwrap();
     }

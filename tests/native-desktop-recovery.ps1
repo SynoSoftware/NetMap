@@ -15,7 +15,7 @@ $EvidenceDirectory = (Resolve-Path -LiteralPath $EvidenceDirectory).Path
 $fixtureProfile = Join-Path $EvidenceDirectory 'NetMap'
 New-Item -ItemType Directory -Path $fixtureProfile | Out-Null
 $preferences = Join-Path $fixtureProfile 'preferences.txt'
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/manual-preferences.txt') -Destination $preferences
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/preferences.txt') -Destination $preferences
 $stdout = Join-Path $EvidenceDirectory 'stdout.txt'
 $stderr = Join-Path $EvidenceDirectory 'stderr.txt'
 $test = 'host::native_desktop::native_desktop_disable_and_recovery_preserve_current_intent'
@@ -37,7 +37,7 @@ $result = [ordered]@{
     TestExecutable = $TestExecutable
     TestExecutableSHA256 = (Get-FileHash -LiteralPath $TestExecutable -Algorithm SHA256).Hash
     IsAdministrator = $isAdministrator
-    Scope = 'Real registered Explorer discovery and connected-monitor reads, held before ordinary reply delivery; actual owned menu/preference-save and native map-parent routing. Covers disable-before-reply and repeated recovery coalescing at 128x zoom, returning only the owned map to Window. Numeric display messages exercise the owned handler; no Explorer restart, monitor/topology mutation, physical input, public HTTP, UAC, installation or user-profile settings mutation.'
+    Scope = 'Real registered Explorer discovery and connected-monitor reads, held before ordinary reply delivery; actual owned menu/preference-save and the map window of the desktop itself. Covers disable-before-reply, repeated recovery coalescing at 128x zoom, and closing, opening and moving the map while the desktop keeps it. Numeric display messages exercise the owned handler; no Explorer restart, monitor/topology mutation, physical input, public HTTP, UAC, installation or user-profile settings mutation.'
     InitialPreferencesSHA256 = (Get-FileHash -LiteralPath $preferences -Algorithm SHA256).Hash
     TimedOut = $false
     Phases = @()
@@ -72,9 +72,9 @@ try {
         throw 'Desktop result did not establish distinct obsolete/current requests and final disablement.'
     }
     if ($disabled.map -eq 0 -or $disabled.parent -eq 0 -or $attached.parent -eq 0 -or
-        $coalesced.map -ne $disabled.map -or $attached.map -ne $disabled.map -or $restored.map -ne $disabled.map -or
+        $coalesced.map -ne $disabled.map -or $attached.map -eq $disabled.map -or $restored.map -ne $disabled.map -or
         $coalesced.parent -ne $disabled.parent -or $restored.parent -ne $disabled.parent -or $attached.parent -eq $disabled.parent) {
-        throw 'Desktop native parent/owned-map continuity record is invalid.'
+        throw 'The record of the map in the window and the map on the desktop is invalid.'
     }
     if ($disabled.monitors -lt 1 -or $coalesced.monitors -lt 1 -or $attached.monitors -lt 1 -or
         @($phases | Where-Object { $_.zoom -ne 128 -or $_.ticks -lt 1 }).Count -ne 0 -or
@@ -82,8 +82,8 @@ try {
         throw 'Desktop result did not establish current monitors, high zoom and message-pump progress.'
     }
     $lines = @(Get-Content -LiteralPath $preferences)
-    if ($lines -notcontains 'desktop=false' -or $lines -notcontains 'origin=manual') {
-        throw 'Actual final saved isolated preferences did not disable Desktop and retain manual origin.'
+    if ($lines -notcontains 'desktop=false' -or $lines -notcontains 'detail=countries') {
+        throw 'Actual final saved isolated preferences did not disable Desktop and retain the other choices.'
     }
     $result.FinalPreferencesSHA256 = (Get-FileHash -LiteralPath $preferences -Algorithm SHA256).Hash
     $result.SavedDesktop = $false

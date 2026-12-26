@@ -1,5 +1,179 @@
 # Matched map measurements
 
+## Revised memory acceptance
+
+On 2026-10-24 the user replaces strict lower-than-reference memory acceptance
+with efficient, bounded use. The [software specification](../plans/rust-map.md#resource-acceptance)
+owns that contract. All values and failed/passing checks below remain evidence.
+Older conclusions that a higher native increment alone blocks acceptance apply
+to the former criterion; they are historical, not a request for a waiver.
+Unexplained growth, unnecessary retention and unverified resource lifetimes
+remain engineering/verification work under the revised criterion. This policy
+change does not turn any unperformed check into a pass.
+
+## Bounded cache-budget experiment
+
+`V:/temp/netmap-cache64-offscreen-20261024-a/` uses optimized test FFF5154D with
+an exploratory cfg(test)-only 67,108,864-byte D2D texture-cache budget applied
+once at device creation; native readback confirms that value. The existing
+active100/4K cold treatment completes three checkpoints in 53.70 seconds, with
+verified off-screen parent bounds and no GPU allocation query gaps. Mean private
+bytes / working set are 158.379 / 87.428 MiB; dedicated/shared GPU allocations
+are 128.141 / 19.525 MiB. Prior uncapped diagnostic means are 160.342 / 88.423
+and 128.141 / 19.746 MiB respectively. These are different fresh-process test
+builds, not a repeated matched-pair result. The small private difference and
+unchanged dedicated allocation do not justify a production cap or establish
+the required reduction. No GPU/visual sweep is run for this rejected candidate.
+The temporary hook is removed; no production cache budget is introduced.
+
+## Native 200-observation resource coverage
+
+`V:/temp/netmap-native-200-offscreen-20261024-a/` completes the existing
+resource journey on preserved optimized test A026FE47 in 460.03 seconds, exit
+zero. It uses the unmodified peers, palettes and exact destination manifests
+from reference capture `eefc98c8-9b76-468f-a3e5-89f20b6b1205`, with 200 idle,
+200 active and 200 mixed observations at 1920×1080 and 3840×2160. Every scene
+passes the existing source destination/group/count/rate checks. No Rust rebuild,
+UAC, physical input or visible desktop target is needed.
+
+The wrapper's explicit `-NativeOnly` mode retains the failed reference review
+and produces `native-resources.json`, not `comparison.json`. It reuses the same
+native lifetime, timing and image passes; it does not accept the reference's
+incomplete performance matrix. Default matched mode still rejects that source
+failure before launching. A separate dry check rejects the incomplete
+1,000-observation destination manifests before creating an evidence directory.
+Those guards and script parsing pass. The preserved wrapper SHA-256 is
+`BF6CB84F628EB8B6A666370B88F283C71027FE099D68488709C79C50CD4D0BEA`.
+
+All 36 primary memory and GPU allocation checkpoints complete without counter
+errors. All eighteen detached-renderer checkpoints have zero dedicated/shared
+GPU allocation. Three attached lifetime cycles per scene/extent produce:
+
+| Native case | Mean private MiB | Mean working-set MiB | Cycle 0→2 private change MiB |
+| --- | ---: | ---: | ---: |
+| 1080p idle-200 | 112.184 | 82.490 | +2.242 |
+| 1080p active-200 | 131.371 | 86.025 | +0.965 |
+| 1080p mixed-200 | 139.401 | 100.702 | +1.609 |
+| 4K idle-200 | 145.870 | 113.003 | +0.113 |
+| 4K active-200 | 176.943 | 123.383 | +4.285 |
+| 4K mixed-200 | 189.294 | 138.738 | −5.117 |
+
+GDI counts stay seven; attached USER counts are 20–21 and handles 491–494.
+These single-process measurements include allocator/driver retention and warmup;
+they do not establish leak freedom, causal savings versus older different runs,
+or the complete product/collector cost. Model preparation elapsed times are
+0.114–0.545 ms; FILETIME thread-CPU samples round to zero and are not zero-cost
+proof. All 54 GPU timing batches are retained; one 4K mixed drag batch has two
+pending samples. GPU execution timing is not the same as allocation validity.
+
+Six BMPs are produced. Root inspects 4K active/mixed and 1080p idle images, with
+world, guides, destination marks and overlay present and no observed clipping.
+This is partial native image inspection, not a full matched visual acceptance.
+All owned native processes are gone after the run. Full reference performance,
+1,000-observation native coverage, physical presentation and concurrent live
+product totals remain open; no source timeout is retried or reclassified.
+
+## Idle driver trimming and resumed rendering
+
+Optimized test A026FE47 includes the retained display/session/power idle-edge
+trim and excludes the experimental cache hook. Formatting/Release all-targets
+Clippy pass; the build completes in 196 seconds and all 107 ordinary tests pass
+(27 native opt-ins ignored). The existing availability regression now asserts
+that duplicate idle notices and a partial resume do not emit another trim edge.
+
+`V:/temp/netmap-idle-trim-visual-20261024-a/` completes all twelve existing
+off-screen visual counterparts in 28.60 seconds. Each settled renderer is
+trimmed, paints its resumed frame, and retains identical observed map-cache
+identities and target count. All twelve resulting BMPs are byte-identical to the
+previous uncapped images in `V:/temp/netmap-offscreen-visual-20261024-a/`, which
+were already inspected. This establishes resumed rendering for those supplied
+cases without reopening a desktop window or repeating visual inspection of
+identical files. It does not quantify idle memory savings, simulate a physical
+power/lock cycle or close the active-memory target. The focused retained-code
+review is clean at `V:/temp/netmap-integrated-review/idle-trim-delta.md`.
+
+The actual packaged D38B1074 Host also completes the existing product-resource
+script's focused `-IdleTrimOnly` mode at
+`V:/temp/netmap-product-idle-20261024-a/`. Its fresh country profile stays hidden
+through ordered startup, then is positioned and checked wholly outside the
+virtual desktop before a nonactivating show. Four samples cover the initial
+state, owned synchronous session-unavailable message, duplicate message and
+resume. The map HWND, 1264×713 client geometry and fitted view remain unchanged;
+resumed connection/location status is current and truthful about restricted
+capture, preferences are unchanged and the process exits zero without forced
+cleanup. No actual session lock, power change, physical input, saver or UAC occurs.
+
+Private means are 63.75 / 63.81 / 63.99 / 100.68 MiB; corresponding working sets
+are 46.08 / 46.20 / 46.40 / 78.56 MiB. All GPU allocation queries succeed.
+The resumed growth and CPU work are confounded by initial off-screen rendering
+warmup and changing live facts; the first baseline does not establish a settled
+map. This single process is neither a memory-saving comparison nor a leak-bound
+proof. The product exposes no trim-call counter or Activity-state telemetry, so
+this result records controlled Host messages and retained geometry/view; the
+separate renderer cases above establish actual trim/resume pixel/cache behavior.
+
+## Quiet native rendering
+
+`tests/native-map-resources.ps1 -Offscreen` keeps the existing non-activating
+STATIC host outside the virtual desktop. Child targets, production Renderer,
+Direct2D calls and readbacks are unchanged. The fixture checks actual parent
+bounds and the wrapper retains them in `offscreen-placement.json`; provenance
+records offscreen=true. This is an opt-in fixture change, not a product renderer
+or hosting mode. Off-screen results do not establish on-screen allocation,
+compositor, physical presentation, input or host-mode equivalence.
+
+Preserved optimized test 70876E40 is under
+`V:/temp/netmap-offscreen-20261024/`, with 107 ordinary tests passing. Its image
+journey at `V:/temp/netmap-offscreen-visual-20261024-a/` completes all twelve
+existing source counterparts in 23.96 seconds. All twelve actual parents have
+right=-1921, outside virtual-desktop left=-1920. Root inspects all twelve native
+images, including light/dark country/city fits, origins, cuts, full-turn static
+views and high-zoom selection/hover. No observed geometry/guide clipping or
+missing rendering is found. Existing source-policy/text differences remain;
+these are supplied scenes, not physical input journeys. Source captures are
+reused unchanged and no source timeout case is retried.
+
+The same preserved executable completes the existing fifty-second control,
+blank-device and full-map arms under
+`V:/temp/netmap-offscreen-allocation-20261024-a-{control,presentation,treatment}/`,
+with three primary checkpoints each. Mean Private Bytes / working set in MiB:
+control 2.082 / 13.219; blank device 57.025 / 36.439; full map 160.342 / 88.423.
+The full-minus-control estimate is 158.260 MiB; blank-minus-control is 54.943 MiB.
+The remaining full-minus-blank cost is combined world/model/renderer/text,
+not isolated allocation ownership. Blank/full GPU queries succeed, averaging
+74.215 / 0.852 and 128.141 / 19.746 MiB dedicated/shared respectively. The
+control's absent counter instances are unavailable, not zero allocations.
+All parent positions are verified outside the current virtual desktop. These
+off-screen diagnostics do not waive the prior on-screen/reference shortfall or
+establish repeated matched-pair acceptance.
+
+The full existing native cycle journey also completes off-screen in
+`V:/temp/netmap-offscreen-cycles-20261024-a/` on 70876E40: 36 memory checkpoints,
+three attach/navigation/detach cycles for each 100-observation idle/active/mixed
+scene at 1080p and 4K. The exact test exits 0 in 298.53 seconds. All 36 GPU
+allocation queries succeed; all 18 detach checkpoints return dedicated/shared
+allocation to zero. One GPU timestamp batch retains explicit gaps. Root inspects
+the active and mixed 4K images; drawing remains present without observed clipping.
+
+| Off-screen native case | Mean private MiB | Mean working-set MiB | Attached cycle 0→2 private change MiB |
+| --- | ---: | ---: | ---: |
+| 1080p idle | 133.538 | 97.020 | +3.441 |
+| 1080p active | 153.367 | 107.044 | −0.203 |
+| 1080p mixed | 145.530 | 104.785 | +1.996 |
+| 4K idle | 183.392 | 142.421 | +1.469 |
+| 4K active | 223.674 | 151.935 | +3.934 |
+| 4K mixed | 229.792 | 158.346 | +2.309 |
+
+GDI remains seven; attached USER counts are 20–21 and handles 418–421. These
+single-process cycles include warmup/navigation/driver retention. Private
+increments are not zero and do not establish leak freedom or repeatable savings.
+The run's original comparison file pairs these off-screen native samples with
+recorded on-screen source samples; its provenance identifies that difference.
+The wrapper now carries offscreen explicitly into each derived output and labels
+its completion accordingly. Original evidence is preserved without relabeling
+or repeating the run. The larger source failures remain terminal; no complete
+matched 200/1000 baseline or physical acceptance is claimed.
+
 ## Resumed native allocation attribution (2026-10-24)
 
 User-authorized UAC capture keeps the target ordinary. Preserved optimized test
@@ -370,7 +544,7 @@ are preserved as gaps. Filtering/projecting scalar rows inside the bounded job
 fixes subsequent collection without changing C# or rebuilding the UI. Do not
 infer reference pair 1 GPU values from pair 2, or sum overlapping memory categories.
 
-**The private-memory reduction objective remains unmet.** Native whole-process
+**The former strict private-memory reduction objective was not met.** Native whole-process
 totals are lower in this fixture, but its measured private increment exceeds
 both completed reference increments. The allocation-path investigation at
 `V:/temp/netmap-integrated-review/cold-allocation-paths.md` finds no demonstrated

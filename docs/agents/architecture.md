@@ -22,11 +22,11 @@ renderer for later hosting modes.
 
 | Owner | Responsibility | Adaptation from TinyTorrent2 |
 | --- | --- | --- |
-| Application | Own the latest observations, selected place, map state and commands; publish accepted changes on the UI thread. | Takes the map-related role of Inspector without torrent or Library concerns. |
+| Application | Own the latest observations, pointed place, map state and commands; publish accepted changes on the UI thread. | Takes the map-related role of Inspector without torrent or Library concerns. |
 | Connections | Own native event collection, endpoint reconciliation, process instances, byte intervals and observation lifetime; publish snapshots independently of drawing. | Replaces the libtorrent observation source. ETW and table reads contribute facts to this one owner. |
-| Geolocation | Own local country/city MMDB readers, dataset versions and lookup results. | Port lookup policy; use a Rust MMDB reader. |
+| Geolocation | Own the local MMDB readers, dataset versions and lookup results. | Port lookup policy; use a Rust MMDB reader. |
 | Geography | Decode the bundled world and expose its country geometry and places. | Port the existing asset contract. |
-| Map model | Group observations, arrange destinations at fitted scale, describe precision and derive selection marks. | Port MapModel; replace peer facts with PC connection facts. |
+| Map model | Group observations, arrange destinations at fitted scale and describe precision. | Port MapModel; replace peer facts with PC connection facts. |
 | Viewport | Own the single geographic-to-screen transform used by drawing, hit testing and navigation. | Port MapViewport calculations and limits. |
 | Map interaction | Own drag, hover, inspection, keyboard commands and focus. | Port PeerMap and Navigation behavior without XAML. |
 | Renderer | Own Direct2D resources, retained geometry, route paints, effects, animation and rebuild scheduling. | Translate MapRenderer's Win2D calls to their native Direct2D equivalents. |
@@ -49,7 +49,7 @@ Keep `unsafe` local to native calls and FFI decoding, with explicit safety and
 resource ownership obligations. Use the `windows` crate's COM ownership and
 Rust lifetimes rather than an application-wide COM
 wrapper. GPU device loss releases device resources and rebuilds them from plain
-map state; it does not reset the view, selection or connection collection.
+map state; it does not reset the view, the pointed place or connection collection.
 
 ## Project tree
 
@@ -65,67 +65,81 @@ NetMap/
 |-- .gitignore                    # Generated outputs and local data
 |-- .gitattributes                # Repository text normalization
 |-- .cargo/
-|   `-- config.toml               # Native x64 CRT linking; no runtime redistributable
+|   `-- config.toml               # Default x64 target; native CRT linking, no runtime redistributable
 |-- Cargo.toml
 |-- Cargo.lock
 |-- rust-toolchain.toml
 |-- build.rs                      # Embed resources; generate Rust IDs from ids.h
 |-- resources/
 |   |-- netmap.manifest            # DPI awareness and native control activation
-|   |-- netmap.rc                  # Settings shell, child pages and native resources
+|   |-- netmap.rc                  # Icon, manifest and version
+|   |-- netmap.svg                 # The logo; netmap.ico holds it at each icon size
+|   |-- netmap.ico
 |   `-- ids.h                     # Resource/control ID authority for RC and Rust
 |-- assets/
 |   |-- world.bin                 # Unchanged source geography
-|   |-- country.json              # Bundled country month, URL, length and checksum
-|   |-- country.mmdb              # Bundled country dataset
+|   |-- country.mmdb              # Countries until city data is downloaded
 |   `-- Attribution.md            # Asset provenance and required notices
 |-- src/
 |   |-- main.rs                   # Process startup and finalization
 |   |-- app.rs                    # Composition, accepted facts and commands
 |   |-- app/
-|   |   |-- placement.rs          # Application-owned normal-window placement
+|   |   |-- installation.rs       # The installed copy and its start with Windows
+|   |   |-- placement.rs          # Normal-window placement and map view
 |   |   |-- storage.rs            # Worker-only locked, recoverable small-file commits
 |   |   |-- work.rs               # Worker execution, cancellation and replies
 |   |   |-- work/
-|   |   |   `-- appearance.rs     # Native Windows color reads on the startup worker
-|   |   |-- settings.rs           # Preferences, defaults, draft rules and save coordination
+|   |   |   |-- appearance.rs     # Native Windows color reads on the startup worker
+|   |   |   |-- task.rs           # The elevated collector as Setup's scheduled task
+|   |   |   `-- usage.rs          # Processor use of the PC and of NetMap
+|   |   |-- settings.rs           # Preferences, defaults and save coordination
 |   |   |-- settings/
-|   |   |   |-- dialog.rs         # Native shell, lazy pages, search and control events
-|   |   |   |-- dialog/
-|   |   |   |   `-- layout.rs     # Page reflow, measured wrapping and native scroll bounds
+|   |   |   |-- shortcut.rs       # The key that moves the map
 |   |   |   `-- storage.rs        # Worker-only preference encoding and recoverable commit
-|   |   `-- origin.rs             # Manual/default origin and request lifetime
+|   |   `-- origin.rs             # Origin and request lifetime
 |   |-- connections.rs            # Collector lifecycle and snapshot publication
 |   |-- connections/
+|   |   |-- adapters.rs           # Total speeds without administrator rights
 |   |   |-- collector.rs           # Source coordination and publication cadence
 |   |   |-- model.rs              # Identity, reconciliation, bytes and retention
 |   |   |-- etw.rs                # Trace session, schemas and event decoding
 |   |   |-- processes.rs          # One registry for census/lifecycle process identity
 |   |   `-- tables.rs             # Native endpoint and process metadata reads
-|   |-- geolocation.rs            # MMDB readers, lookup cache and dataset version
+|   |-- geolocation.rs            # MMDB reader, lookup cache and dataset version
 |   |-- geolocation/
 |   |   `-- dataset.rs            # Download, validation and atomic installation
 |   |-- geography.rs              # World decoding and geographic records
 |   |-- host.rs                   # HWND lifetime, message routing and layout
 |   |-- host/
-|   |   |-- controls.rs           # Native commands, menus and control operations
-|   |   |-- navigation.rs         # Map input, compact controls and native tooltip
+|   |   |-- acrylic.rs            # The blurred, borderless frame of NetMap's windows
+|   |   |-- card.rs               # The facts beside the pointed place
+|   |   |-- covering.rs           # How much of the desktop map is in sight
+|   |   |-- instance.rs           # One NetMap in each sign-in session
+|   |   |-- hosting.rs            # Desktop, window and tray commands and their menu
+|   |   |-- menu.rs               # The menu window
+|   |   |-- moving.rs             # Moving the map on the desktop, and its key
+|   |   |-- navigation.rs         # Map input and pointing
 |   |   |-- appearance.rs         # System contrast/motion queries and change notifications
 |   |   |-- activity.rs           # Session/display registrations and presentation availability
-|   |   |-- dialog.rs             # Modal/child templates, fonts and dialog-unit operations
 |   |   |-- ids.rs                # Include the resource IDs generated by build.rs
 |   |   `-- accessibility.rs      # Map automation and accessible interaction
 |   `-- map/
 |       |-- mod.rs                # Map composition and preparation boundary
-|       |-- model.rs              # Grouping, placement, descriptions and marks
+|       |-- model.rs              # Grouping, placement and descriptions
 |       |-- viewport.rs           # Projection and view transform
 |       |-- navigation.rs         # Drag state and viewport input transitions
 |       |-- palette.rs            # Source palette roles and native color values
 |       |-- renderer.rs           # Drawing order, frame/rebuild budget and hits
 |       `-- renderer/
 |           |-- device.rs         # Device, swap-chain and GPU target lifetime
+|           |-- picture.rs        # One window's kept land and arcs
+|           |-- activity.rs       # Shown arcs and countries and their strengths
 |           |-- outlines.rs       # Country paths, fills and border realizations
-|           |-- routes.rs         # Route geometry, paints and shared glow
+|           |-- guides.rs         # Great-circle paths shared by every window
+|           |-- routes.rs         # Arc paints, shared glow, lights and hits
+|           |-- marks.rs          # Light and dot images and their sprite batch
+|           |-- dots.rs           # Where the moving dots are at a time
+|           |-- extent.rs         # Boxes in map coordinates
 |           `-- speeds.rs         # Retained DirectWrite speed readout
 |-- tests/
 |   `-- fixtures/                 # Deterministic map and collection inputs
@@ -135,33 +149,33 @@ NetMap/
 |   `-- notices/                  # Notices shipped with the executable/assets
 |-- scripts/
 |   |-- common.ps1                # Scripted target and Cargo invocation/metadata
-|   |-- prepare-assets.ps1        # Acquire and verify the pinned country database
 |   |-- build.ps1                 # Locked Debug/Release compilation
 |   |-- check.ps1                 # Formatting, Clippy and tests
+|   |-- github.ps1                # The same and a Release build, on GitHub
 |   |-- package.ps1               # Assemble the executable/assets and ZIP
 |   `-- installer.ps1             # Package and compile Inno Setup
 `-- docs/
     |-- agents/
     |   |-- architecture.md       # Mandatory structure, ownership and native lifetimes
     |   |-- porting.md            # Reference source and required porting mechanisms
-    |   `-- development.md        # Code rules, implementation order and verification
+    |   |-- development.md        # Code rules, implementation order and verification
+    |   `-- whats-new.md          # How to write the release notes
+    |-- WHATS-NEW.md              # Release notes, one entry for each version
     `-- plans/
         |-- rust-map.md           # Map and product specification
-        `-- settings.md           # Settings UX, content tree and Goz porting specification
+        |-- settings.md           # The removed Settings window
+        `-- connection-filters.md # The removed table and filters
 ```
 
-Add required map glyph/font files and their licences under `assets/` when porting
-the controls. `country.mmdb` is the proposed distribution filename; record its
-actual dataset provenance in the attribution. Optional city data, saved settings
-and download temporaries follow the
+City data, saved settings and download temporaries follow the
 [distribution contract](../plans/rust-map.md#distribution-and-saved-data)
 and are not source-tree assets. Cargo's `target/` and an `artifacts/` directory
 for generated captures, measurements and packages are ignored build outputs.
 The [build instructions](../../README.md) describe the implemented scaffold and
 commands. [Installer sources](../../installer/README.md) live in this repository;
 generated setup files live under artifacts, not beside their sources. Cargo is
-the version authority for executable resources, packages and setup. The initial
-installer targets the current user on Windows 11 x64; collector privilege and
+the version authority for executable resources, packages and setup. The
+installer targets all users of a Windows 11 x64 PC; collector privilege and
 stage 2 screen saver installation remain separate product decisions.
 
 **Interfaces and state.** `main.rs` wires process startup and finalization;
@@ -169,10 +183,10 @@ stage 2 screen saver installation remain separate product decisions.
 `map/mod.rs` composes Model, Viewport, interaction and Renderer behind the map's
 small interface; it does not duplicate their state or perform collection.
 Connections publishes immutable snapshots; Application retains the accepted one
-and supplies it to map preparation and, later, exploration. The map's grouping is
+and supplies it to map preparation. The map's grouping is
 a derived view of that snapshot, not another observation authority. The committed
-selected place stays in Application; navigation requests changes rather than
-maintaining another selection.
+pointed place stays in Application; navigation requests changes rather than
+maintaining another one.
 
 `connections/model.rs`, `geography.rs`, `map/model.rs`, `map/viewport.rs` and the
 navigation transitions use plain Rust values without Win32/COM or I/O. Native
@@ -183,9 +197,9 @@ owner rather than accumulating feature rules in the window procedure.
 **Resources.** Host owns native windows and presentation attachment. Renderer's
 private `device.rs` owns the device, swap chain and GPU target resources attached
 to that window; Host requests resize/reattachment through the existing renderer.
-`renderer.rs` owns draw order, the shared rebuild allowance, marker batching and
-hit testing. Outlines and routes own only their corresponding retained resources;
-they consume the same viewport and rebuild allowance. These files are parts of
+`renderer.rs` owns draw order, the shared rebuild allowance, establishment
+visibility and the choice to keep or draw a window's picture. Outlines and routes
+own only their corresponding retained resources; they consume the same viewport and rebuild allowance. These files are parts of
 one renderer, not interchangeable drawing backends or independently scheduled
 renderers. Geolocation similarly owns its reader/cache lifetime while its private
 dataset module performs validated acquisition and installation through Work.
@@ -197,9 +211,7 @@ their callers need. Avoid global `models`, `services`, `helpers` or `utils`
 directories, which separate rules from their owner.
 
 In stage 2, add `host/desktop.rs`, `host/screensaver.rs` and `host/tray.rs` for the
-actual hosting behaviors, and an `app/exploration.rs` module for connection-list
-commands and native composition. They consume the established snapshots, map
-selection and renderer. Add a collector-process entry only if the measured
+actual hosting behaviors. They consume the established snapshots and renderer. Add a collector-process entry only if the measured
 privilege requirement demands it; it reuses Connections. Do not create stage 2
 files, host traits, alternate collectors or dormant controls during stage 1.
 
@@ -208,12 +220,12 @@ Stage 2 implementation is now authorized while Stage 1 acceptance remains open.
 desktop/tray modules to application-lived work and committed preferences;
 `app/desktop.rs` owns discovery request freshness: one running request coalesces
 new topology requests, and only the latest completion can publish a target.
-`host/exploration.rs` owns ordinary-window composition and fitted split decisions.
-`app/exploration.rs` prepares immutable row text/membership on registered workers
-and owns the native virtual ListView. Source facts reach the list before MMDB
-completion; current scene results enrich them through the same accepted snapshot
-and grouping. Pending location rows retain membership only for surviving exact
-IDs from the last accepted groups. They never infer a new incarnation's place.
+`app/work/traffic.rs` counts the visible connections and countries for the map's
+readout, without summing duplicate country/coordinate representations.
+Unknown-owner endpoint traffic stays in the Connections model with an explicit
+absent owner.
+Native collection accumulation runs independently of the publication clock;
+partial passes retain pending bytes and worst interval coverage until publication.
 Screen saver targets share Map state, observations and geography, with per-target
 swapchains, paint caches and view extents under one Renderer/Device. Compatible
 country shapes and guide paths are shared; size/DPI-dependent resources remain
@@ -275,12 +287,11 @@ are independent facts, not overlapping active/bright/fading flags. During groupi
 retain the newest introduction timestamp and measured directional rates needed
 by each destination so frames do not rescan the observation collection.
 
-Renderer evaluates those ages and traffic pulses using one monotonic frame clock.
-Reuse retained route geometry and adjust sharp guide/marker opacity or brush
-position for the temporal effect; keep the moving pulse out of the cached blur
-input so it does not force a new glow/effect surface each frame. Use the existing
-frame timer only during visible fades, measured pulses, activity interpolation or
-pending rebuilds. A static bright hold needs only a wake at its next transition;
+Renderer evaluates those ages using one monotonic frame clock. Every change
+redraws the kept picture, so the highlights fade in the same step in which a new
+sample changes the arcs. Use the existing frame timer only for a fade that no
+sample moves, for pending rebuilds, and for moving dots with the one-second fade
+between samples that goes with them;
 there are no per-connection timers, animation objects or worker tasks. Closing a
 socket does not discard the resources still needed to finish its highlight.
 
@@ -328,7 +339,7 @@ path rather than starting threads or waiting for workers.
 
 Replies are typed and carry their work owner, purpose and current request/lifetime
 identity.
-A changed route or manual-origin choice supersedes an earlier origin lookup;
+A changed route supersedes an earlier origin lookup;
 a dataset replacement supersedes earlier location results. Application-owned
 connection, origin, geolocation and dataset replies are checked against the
 application/request/dataset lifetime, never the HWND that happened to be visible
@@ -347,7 +358,8 @@ a host transition instead. Screensaver dismissal retires that presentation and
 its subscriptions; it does not stop a collector still owned by another live
 presentation. Actual process shutdown gives off-UI cleanup the
 [specified deadline](../plans/rust-map.md#responsiveness-and-exit); it never
-joins from close/destroy handlers. The deadline check must remain runnable when
+joins from close/destroy handlers. `WM_ENDSESSION` is the exception: Windows can
+end the process as soon as that handler returns, so it finishes there. The deadline check must remain runnable when
 a cleanup call stalls. After cooperative cleanup, exit
 normally; if own workers remain uncooperative at the deadline, initiate
 `TerminateProcess` for the current process rather than returning from `main`
@@ -383,7 +395,8 @@ Use one Connections owner with complementary native sources: real-time ETW
 provides traffic events and byte measurements; endpoint-table reads seed and
 reconcile current socket facts. These feed one authority, not alternative
 monitoring implementations. No raw packet capture, driver, network proxy or
-separate EStats rate path is planned.
+separate EStats rate path is planned. Without the rights for a trace, the counters
+of the network adapters give the total rates, and only those.
 
 - Start a named application-owned real-time ETW session for the Windows system
   network events; do not take over or stop another tool's kernel logger. Consume
@@ -446,60 +459,48 @@ standard controls. Compose native Win32/common controls around the map. A new
 custom control needs a concrete behavior native composition cannot provide and
 explicit approval before implementation.
 
-Keep the surrounding UI minimal: normal window chrome, native menus and the
-[specified Settings shell](../plans/settings.md). Adapt Goz's native dialog
-templates and mechanisms using that specification's source map. The map remains
-the only custom surface.
+The window holds only the map. `host/menu.rs` and `host/card.rs` draw the menu and
+the card on the same acrylic frame, which the owner approved with the map-only
+design. Both use native windows, input and accessibility names.
 
 Map owns one palette for the source's background, ink, land, edge and directional
 colors. The existing startup worker reads native Windows UISettings colors and
 then waits on a bounded change channel; shutdown disconnects that wait. Host's
 contrast/motion queries preserve that palette and request color refresh through
 Work. This uses Windows color APIs, without loading XAML or another UI framework.
-Renderer retains speed text layouts until rates or available width change, uses
-the authoritative whole-PC snapshot rates, and applies the committed corner.
-Host supplies a navigation exclusion only while its native controls are visible;
-the renderer avoids their actual bounds rather than repeating visibility rules.
-The native labelled Fit button preserves the command, focus and shortcut without
-shipping a separate icon font. Map HelpText includes the viewport's own geographic
+Renderer draws the numbers and the help once each and keeps the pictures until
+what they say, the appearance or the DPI changes. It uses the authoritative
+whole-PC snapshot rates and applies the committed corner. Host decides which help
+shows and for how long.
+Map HelpText includes the viewport's own geographic
 centre and zoom, so native accessibility reflects navigation independently of
 changing connection descriptions.
 
 Host owns its session and display-power registrations and retires them before
 the presentation HWND. Independent display, session and system-suspend facts
-gate painting and the one-shot frame wake; worker collection continues. Failed
-optional registrations keep the map usable and show their monitoring limitation
-in the status. Resume draws current observations at their current monotonic ages,
+gate painting and the one-shot frame wake; worker collection continues.
+An available-to-unavailable transition retires frame wakes before requesting
+DXGI driver-buffer trimming through Map/Renderer. The shared device keeps its
+targets and application-owned caches; repeated idle notices and ordinary static
+frames do not retrim. Resume uses the existing current-facts paint path.
+Failed optional registrations keep the map usable; it then only draws while it
+could rest. Resume draws current observations at their current monotonic ages,
 without a recurring visibility poll. The retained flip-model swap chain does not
 return `DXGI_STATUS_OCCLUDED`; display/session notifications own this gate rather
 than a status-test branch that cannot run on that presentation path. See
 [session display notifications](https://learn.microsoft.com/en-us/windows/win32/power/power-setting-guids)
 and [DXGI status applicability](https://learn.microsoft.com/en-us/windows/win32/direct3ddxgi/dxgi-status).
 
-`app/settings.rs` owns typed preferences, canonical defaults, draft validation,
-the page/caption catalogue and serialized save coordination. Keep its rules in
-plain Rust without HWND or control reads. Its private `settings/dialog.rs` owns
-the native shell, lazy child pages, draft-to-control refresh and notification
-translation. Its private `dialog/layout.rs` coordinates page reflow, measured
-wrapping and scroll bounds. The shell repositions its existing category list
-above the page when a work-area cap leaves insufficient width for side-by-side
-panes; footer commands remain reachable. This is a feature
-owner with native composition, not a second application model or settings engine.
+`app/settings.rs` owns typed preferences, their defaults and serialized save
+coordination, in plain Rust without HWND reads. `settings/storage.rs` holds the one
+check of what a preferences file may contain, for loading and for saving, and still
+reads the lines of removed settings. `resources/ids.h` is the single numeric ID
+source, generated into Rust by `build.rs` and included at `host/ids.rs`.
 
-`host/dialog.rs` provides only the native template/loop/font/DPI operations the
-feature needs; `host/controls.rs` owns common-control operations. `resources/ids.h`
-is the single numeric ID source, generated into Rust by `build.rs` and included
-at `host/ids.rs`. Templates in `resources/netmap.rc` contain control composition;
-the page catalogue owns user-visible captions/search vocabulary and Host applies
-them to resource IDs. Native IDs stay out of the plain preference model.
-
-Settings commands share the application settings, origin, dataset and later
-hosting owners with their menu counterparts. Disk/network work uses `app/work.rs`;
-accepted saves and explicit operations outlive a closed Settings dialog. Deliver
-results through the application endpoint, then refresh only a still-attached
-matching dialog instance. Hold neither a mutable application borrow nor a worker
-lock across the modal loop. Destruction releases page HWNDs and UI resources,
-without destroying application work state or introducing another worker launcher.
+The menu's commands share the application settings, origin, dataset and hosting
+owners. Disk/network work uses `app/work.rs`. Results arrive through the
+application endpoint, which survives host changes. Hold neither a mutable
+application borrow nor a worker lock across a modal message.
 
 Application owns saved normal-window placement separately from editable Settings
 preferences. The startup worker reads it before the first show; Host consumes the
@@ -509,6 +510,7 @@ Close captures placement before retiring the presentation and submits its final
 write through Work. Preferences and placement use separate files/locks through
 one application storage implementation, preserving existing preference recovery
 names and semantics. No file operation or worker wait runs on the UI thread.
+The read accepts the earlier formats and skips the process pane that they hold.
 
 Before changing UI, define the task, command priority, applicable data states,
 narrow/normal/wide behavior and keyboard paths. Keep required commands reachable;
@@ -527,7 +529,7 @@ aggregation independent of visible frames. Use DXGI occlusion feedback where
 available. In stage 2, do not infer wallpaper occlusion solely from Explorer's
 parent-window visibility.
 
-### Stage 2 hosts and exploration
+### Stage 2 hosts
 
 Live background hosting uses Explorer's desktop window arrangement, commonly
 involving Progman/WorkerW. That arrangement is not a documented live-wallpaper
@@ -535,16 +537,17 @@ contract. `SetParent(NULL)` alone does not establish the required position behin
 icons. Verify attachment, styles, z-order and DPI on the actual Windows 11 build
 at the start of stage 2 background work; this is not a stage 1 feasibility gate.
 
-Prefer retaining the same native map window when reparenting is reliable. If
-Windows requires a new HWND or swap chain, replace only that presentation target;
-Application, Model, Viewport and Renderer remain the same owners. Preserve
+Each chosen display has its own native desktop window, which hosting creates and
+destroys with its attachment, so the normal window keeps its map. All are
+presentation targets of the same Map: Application, Model, Viewport and Renderer
+remain the same owners, and the open window, or otherwise the first desktop, sets
+the viewport's size. The first desktop sets the scale that groups the places, and
+the window only while there is no desktop. Windows paints a window only when none in front of it waits,
+so the open window's paint also draws the desktops; otherwise they stand still
+during a drag. Preserve
 device caches where valid. Test cross-process DPI behavior rather than assuming
 a per-monitor-aware manifest makes reparenting safe.
 
 Screensaver launches use the same compiled map modules and collection policy.
 Within a saver instance, displays share observations and geography; native
 targets do not create another collector or independent feature authority.
-
-Exploration reuses map hit testing and destination keys to select contributing
-observations from the accepted snapshot. It does not run a second geolocation
-or grouping calculation to populate the details.

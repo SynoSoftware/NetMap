@@ -38,7 +38,7 @@ try {
         $directory = Join-Path $EvidenceDirectory $case
         $profile = Join-Path $directory 'NetMap'
         New-Item -ItemType Directory -Path $profile | Out-Null
-        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/manual-preferences.txt') -Destination (Join-Path $profile 'preferences.txt')
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/preferences.txt') -Destination (Join-Path $profile 'preferences.txt')
         $test = if ($case -eq 'Navigation') {
             'host::native_dynamics::native_map_navigation_updates_and_rebases_during_capture'
         } else {

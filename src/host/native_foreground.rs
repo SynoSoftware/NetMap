@@ -14,7 +14,7 @@ use windows::{
     Win32::{
         Foundation::{FILETIME, HANDLE},
         Graphics::Gdi::UpdateWindow,
-        System::Threading::{GetCurrentProcessId, GetCurrentThreadId, GetProcessTimes},
+        System::Threading::GetProcessTimes,
     },
     core::BOOL,
 };
@@ -31,7 +31,7 @@ pub(super) fn requested() -> bool {
 }
 
 #[test]
-#[ignore = "Creates owned Host/Settings and real /s child; requires an interactive desktop and process watchdog"]
+#[ignore = "Creates owned Host and real /s child; requires an interactive desktop and process watchdog"]
 fn native_host_pauses_presentations_for_actual_saver() -> Result<()> {
     struct Scope;
     impl Drop for Scope {
@@ -59,7 +59,6 @@ enum Phase {
 }
 
 struct Driver {
-    modal: bool,
     deadline: Instant,
     phase: Phase,
     app_path: OsString,
@@ -72,7 +71,7 @@ struct Driver {
 
 pub(super) fn exercise(host: &Host) -> Result<()> {
     let result = journey(host);
-    // SAFETY: All timer callbacks and the modal dialog have returned. Destroy
+    // SAFETY: All timer callbacks have returned. Destroy
     // only this fixture's normal presentation; ordinary Host cleanup follows.
     let cleanup = unsafe { DestroyWindow(host.window.get()) };
     result.and(cleanup)
@@ -93,53 +92,41 @@ fn journey(host: &Host) -> Result<()> {
         let _ = ShowWindow(host.window.get(), SW_SHOWNORMAL);
         let _ = ShowWindow(host.window.get(), SW_SHOWNORMAL);
     }
-    for modal in [false, true] {
-        let at = if modal { 300 } else { 100 };
-        accept_scene(host, at, false);
-        DRIVER.with(|state| {
-            *state.borrow_mut() = Some(Driver {
-                modal,
-                deadline: Instant::now() + Duration::from_secs(15),
-                phase: Phase::Baseline,
-                app_path: app_path.clone(),
-                observations: Rc::clone(&observations),
-                child: None,
-                expected_model: None,
-                before_revision: 0,
-                failure: None,
-            });
+    accept_scene(host, 100, false);
+    DRIVER.with(|state| {
+        *state.borrow_mut() = Some(Driver {
+            deadline: Instant::now() + Duration::from_secs(15),
+            phase: Phase::Baseline,
+            app_path,
+            observations,
+            child: None,
+            expected_model: None,
+            before_revision: 0,
+            failure: None,
         });
-        // SAFETY: This test timer is scoped to the live Host UI thread and is
-        // retired before its Driver or owner can be released.
-        if unsafe { SetTimer(Some(host.window.get()), TIMER, 20, Some(tick)) } == 0 {
-            DRIVER.with(|state| state.borrow_mut().take());
-            return Err(Error::from_thread());
-        }
-        let result = if modal {
-            crate::app::settings::show(
-                &host.app,
-                host.window.get(),
-                crate::app::settings::Page::Map,
-            )
-        } else {
-            pump(host)
-        };
-        // SAFETY: No callback can run concurrently on this same UI thread.
-        unsafe {
-            let _ = KillTimer(Some(host.window.get()), TIMER);
-        }
-        let mut driver = DRIVER
-            .with(|state| state.borrow_mut().take())
-            .ok_or_else(|| incomplete("Native foreground driver was retired unexpectedly"))?;
-        result?;
-        if let Some(error) = driver.failure.take() {
-            return Err(error);
-        }
-        require(
-            matches!(driver.phase, Phase::Done),
-            "Foreground journey ended before its assertions",
-        )?;
+    });
+    // SAFETY: This test timer is scoped to the live Host UI thread and is
+    // retired before its Driver or owner can be released.
+    if unsafe { SetTimer(Some(host.window.get()), TIMER, 20, Some(tick)) } == 0 {
+        DRIVER.with(|state| state.borrow_mut().take());
+        return Err(Error::from_thread());
     }
+    let result = pump(host);
+    // SAFETY: No callback can run concurrently on this same UI thread.
+    unsafe {
+        let _ = KillTimer(Some(host.window.get()), TIMER);
+    }
+    let mut driver = DRIVER
+        .with(|state| state.borrow_mut().take())
+        .ok_or_else(|| incomplete("Native foreground driver was retired unexpectedly"))?;
+    result?;
+    if let Some(error) = driver.failure.take() {
+        return Err(error);
+    }
+    require(
+        matches!(driver.phase, Phase::Done),
+        "Foreground journey ended before its assertions",
+    )?;
     Ok(())
 }
 
@@ -154,8 +141,7 @@ fn accept_scene(host: &Host, at: u64, newer: bool) -> std::sync::Arc<crate::map:
     if at >= 200 {
         observations.retain(|observation| observation.id.0 != 10);
     }
-    let previous = host.app.exploration_rows();
-    let snapshot = facts::facts(&host.app, observations, at, 1, previous.as_deref());
+    let snapshot = facts::facts(&host.app, observations, at, 1);
     facts::scene(&host.app, &snapshot, false)
 }
 
@@ -192,7 +178,7 @@ fn pump(host: &Host) -> Result<()> {
 
 unsafe extern "system" fn tick(window: HWND, _: u32, _: usize, _: u32) {
     // Taking the owned state releases its RefCell borrow before native calls.
-    // Nested modal/capture delivery sees no active driver and cannot reenter it.
+    // Nested capture delivery sees no active driver and cannot reenter it.
     let Some(mut driver) = DRIVER.with(|state| state.borrow_mut().take()) else {
         return;
     };
@@ -211,15 +197,6 @@ unsafe extern "system" fn tick(window: HWND, _: u32, _: usize, _: u32) {
             driver.failure = Some(error);
             driver.phase = Phase::Done;
         }
-        if matches!(driver.phase, Phase::Done) && driver.modal {
-            // Queue Cancel only after assertions return, outside dialog borrows.
-            if let Ok(Some(dialog)) = settings_window(window) {
-                // SAFETY: Cancel targets only the still-owned Settings dialog.
-                unsafe {
-                    let _ = PostMessageW(Some(dialog), WM_COMMAND, WPARAM(2), LPARAM(0));
-                }
-            }
-        }
     }
     DRIVER.with(|state| *state.borrow_mut() = Some(driver));
 }
@@ -230,16 +207,11 @@ impl Driver {
             Instant::now() < self.deadline,
             "Real foreground/Present verification timed out; acceptance is incomplete",
         )?;
-        let resume = if self.modal {
-            settings_window(host.window.get())?
-                .ok_or_else(|| incomplete("Settings modal HWND is unavailable"))?
-        } else {
-            host.window.get()
-        };
+        let resume = host.window.get();
         match self.phase {
             Phase::Baseline => {
-                // SAFETY: Explicit activation concerns only our normal/Settings
-                // HWND. Denied foreground permission is never bypassed.
+                // SAFETY: Explicit activation concerns only our own HWND. Denied
+                // foreground permission is never bypassed.
                 unsafe {
                     let _ = SetForegroundWindow(resume);
                 }
@@ -290,8 +262,7 @@ impl Driver {
                     "Real saver foreground did not close Host's drawing gate",
                 )?;
                 let attempts = self.observations.attempts.get();
-                self.expected_model =
-                    Some(accept_scene(host, if self.modal { 400 } else { 200 }, true));
+                self.expected_model = Some(accept_scene(host, 200, true));
                 repaint(host.map_window.get())?;
                 require(
                     self.observations.attempts.get() == attempts,
@@ -323,7 +294,7 @@ impl Driver {
                     child.close()?;
                     self.phase = Phase::Resume {
                         attempts,
-                        minimum_age: Duration::from_secs(if self.modal { 400 } else { 200 }) + HOLD,
+                        minimum_age: Duration::from_secs(200) + HOLD,
                     };
                 }
             }
@@ -335,7 +306,7 @@ impl Driver {
                 if !child.finished()? {
                     return Ok(());
                 }
-                // SAFETY: Resume activation addresses only our normal/Settings HWND.
+                // SAFETY: Resume activation addresses only our own HWND.
                 unsafe {
                     let _ = SetForegroundWindow(resume);
                 }
@@ -366,8 +337,7 @@ impl Driver {
                     "Resumed frame did not use the latest accepted model and current observation age",
                 )?;
                 println!(
-                    "NETMAP_FOREGROUND_CASE {{\"modal\":{},\"covered_attempts\":{},\"resumed_attempts\":{},\"revision\":{},\"age_ms\":{}}}",
-                    self.modal,
+                    "NETMAP_FOREGROUND_CASE {{\"covered_attempts\":{},\"resumed_attempts\":{},\"revision\":{},\"age_ms\":{}}}",
                     attempts,
                     self.observations.attempts.get(),
                     frame.revision,
@@ -392,7 +362,6 @@ fn repaint(window: HWND) -> Result<()> {
 
 struct WindowSearch {
     process: u32,
-    owner: Option<HWND>,
     windows: Vec<HWND>,
 }
 
@@ -406,41 +375,17 @@ unsafe extern "system" fn find_window(window: HWND, parameter: LPARAM) -> BOOL {
         if process != search.process {
             return BOOL(1);
         }
-        let matches = if let Some(owner) = search.owner {
-            GetWindow(window, GW_OWNER).is_ok_and(|actual| actual == owner)
-                && GetDlgItem(Some(window), ids::IDC_PAGES as i32).is_ok()
-        } else {
-            let mut class = [0u16; 64];
-            let length = GetClassNameW(window, &mut class).max(0) as usize;
-            class[..length]
-                .iter()
-                .copied()
-                .eq("NetMap.ScreenSaver".encode_utf16())
-        };
-        if matches {
+        let mut class = [0u16; 64];
+        let length = GetClassNameW(window, &mut class).max(0) as usize;
+        if class[..length]
+            .iter()
+            .copied()
+            .eq("NetMap.ScreenSaver".encode_utf16())
+        {
             search.windows.push(window);
         }
     }
     BOOL(1)
-}
-
-fn settings_window(owner: HWND) -> Result<Option<HWND>> {
-    let mut search = WindowSearch {
-        // SAFETY: Query only this fixture's process identity.
-        process: unsafe { GetCurrentProcessId() },
-        owner: Some(owner),
-        windows: Vec::new(),
-    };
-    // SAFETY: Enumerate only this UI thread's owned top-level windows.
-    unsafe {
-        EnumThreadWindows(
-            GetCurrentThreadId(),
-            Some(find_window),
-            LPARAM((&mut search as *mut WindowSearch) as isize),
-        )
-        .ok()?;
-    }
-    Ok(search.windows.first().copied())
 }
 
 struct SaverChild {
@@ -495,7 +440,6 @@ impl SaverChild {
     fn windows(&self) -> Result<Vec<HWND>> {
         let mut search = WindowSearch {
             process: self.process.id(),
-            owner: None,
             windows: Vec::new(),
         };
         // SAFETY: The callback reads metadata only after matching the owned PID.

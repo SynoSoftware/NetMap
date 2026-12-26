@@ -180,6 +180,7 @@ fn settle(host: &Host) -> Result<()> {
 
 fn start(host: &Host) -> Result<()> {
     // SAFETY: Size/show only the fixture's main window. Host performs layout.
+    // The second show overrides Hidden STARTUPINFO on the first native show.
     unsafe {
         SetWindowPos(
             host.window.get(),
@@ -190,6 +191,7 @@ fn start(host: &Host) -> Result<()> {
             800,
             SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
         )?;
+        let _ = ShowWindow(host.window.get(), SW_SHOWNORMAL);
         let _ = ShowWindow(host.window.get(), SW_SHOWNORMAL);
     }
     pump(host)?;
@@ -340,8 +342,7 @@ fn accept(
     at: u64,
     locations: &HashMap<ObservationId, Location>,
 ) -> (Arc<Snapshot>, Arc<Model>) {
-    let previous = host.app.exploration_rows();
-    let snapshot = facts::facts(&host.app, observations, at, 1, previous.as_deref());
+    let snapshot = facts::facts(&host.app, observations, at, 1);
     let model = facts::located_scene(&host.app, &snapshot, true, locations);
     (snapshot, model)
 }
@@ -442,30 +443,19 @@ impl Evidence {
         };
         let origin = facts::origin_point(&host.app);
         let geographic = view.geographic_center();
-        let pulses = observations.pulses.borrow();
         // SAFETY: Read the actual DPI of this UI thread's live owned map HWND.
         let dpi = unsafe { GetDpiForWindow(host.map_window.get()) };
-        writeln!(self.phases, "{{\"schema\":1,\"phase\":\"{phase}\",\"elapsed_s\":{:.6},\"present_at_s\":{:.6},\"presents\":{},\"model\":{},\"revision\":{},\"width_dip\":{},\"height_dip\":{},\"dpi\":{},\"zoom\":{},\"ratio\":{},\"longitude\":{},\"latitude\":{},\"meridian\":{},\"origin_available\":{},\"panning\":{},\"selected\":{},\"wake\":\"{wake}\",\"delay_s\":{delay},\"guides\":{},\"fills\":{},\"strokes\":{},\"sending_pulses\":{},\"receiving_pulses\":{},\"static_marks\":{},\"image\":{image}}}",
+        writeln!(self.phases, "{{\"schema\":1,\"phase\":\"{phase}\",\"elapsed_s\":{:.6},\"present_at_s\":{:.6},\"presents\":{},\"model\":{},\"revision\":{},\"width_dip\":{},\"height_dip\":{},\"dpi\":{},\"zoom\":{},\"ratio\":{},\"longitude\":{},\"latitude\":{},\"meridian\":{},\"origin_available\":{},\"panning\":{},\"wake\":\"{wake}\",\"delay_s\":{delay},\"guides\":{},\"fills\":{},\"strokes\":{},\"static_marks\":{},\"image\":{image}}}",
             self.started.elapsed().as_secs_f64(), frame.at.as_secs_f64(), observations.attempts.get(),
             frame.model, frame.revision, view.size.X, view.size.Y,
             dpi, view.zoom, view.ratio,
             geographic.longitude, geographic.latitude, view.meridian, origin.is_some(), host.app.map.panning(),
-            host.app.selected_place().is_some(), cache.guides.len(), cache.fills.len(), cache.strokes.len(),
-            pulses.iter().filter(|p| p.sending).count(), pulses.iter().filter(|p| !p.sending).count(),
+            cache.guides.len(), cache.fills.len(), cache.strokes.len(),
             host.app.map.appearance().static_marks()).map_err(|e| failure(&e.to_string()))?;
         self.phases.flush().map_err(|e| failure(&e.to_string()))?;
         fs::write(
             self.directory.join(format!("{phase}-resources.txt")),
-            format!(
-                "{cache:#?}\nPulses (actual FillEllipse submissions):\n{}",
-                pulses
-                    .iter()
-                    .map(|pulse| format!(
-                        "{:?}\tsending={}\tx={}\ty={}\n",
-                        pulse.key, pulse.sending, pulse.position.X, pulse.position.Y
-                    ))
-                    .collect::<String>()
-            ),
+            format!("{cache:#?}\n"),
         )
         .map_err(|e| failure(&e.to_string()))?;
         Ok(cache)
@@ -495,7 +485,7 @@ fn navigation(host: &Host) -> Result<()> {
             model
                 .groups
                 .iter()
-                .filter(|group| group.place.cities == cities)
+                .filter(|group| group.city == cities)
                 .map(|group| group.observations.len())
                 .sum::<usize>()
                 == 128,
@@ -707,21 +697,9 @@ fn navigation(host: &Host) -> Result<()> {
         }),
     )?;
     settle(host)?;
-    let current = host.app.exploration_rows();
-    require(current.is_some(), "Accepted dense rows missing")?;
-    // Select the actual retained supplied place through Application, then let
-    // normal Host resize/layout/Map preparation establish its new viewport.
-    let (_, selected_model) = accept(host, observations, 103, &locations);
-    let selected = selected_model
-        .groups
-        .iter()
-        .find(|g| g.place.code.as_ref() == "CA")
-        .ok_or_else(|| failure("Dense Canada place missing"))?
-        .place
-        .clone();
-    host.app.select_place(Some(selected.clone()));
+    accept(host, observations, 103, &locations);
     settle(host)?;
-    let selected_cache = evidence.phase(host, &presents, "dense-selected", true)?;
+    let dense = evidence.phase(host, &presents, "dense", true)?;
     // SAFETY: Resize only the fixture's live main HWND on its creating thread.
     unsafe {
         SetWindowPos(
@@ -735,13 +713,9 @@ fn navigation(host: &Host) -> Result<()> {
         )?;
     }
     settle(host)?;
+    let resized = evidence.phase(host, &presents, "dense-resize", true)?;
     require(
-        host.app.selected_place().as_ref() == Some(&selected),
-        "Actual Host resize lost selected place",
-    )?;
-    let resized = evidence.phase(host, &presents, "dense-selected-resize", true)?;
-    require(
-        selected_cache.guides == resized.guides,
+        dense.guides == resized.guides,
         "Actual Host resize replaced geographic route guides",
     )?;
     evidence.complete()
@@ -799,8 +773,8 @@ fn temporal(host: &Host) -> Result<()> {
         "Default bright boundary did not wake actual presentation",
     )?;
     require(
-        matches!(WAKE.get(), Some(Wake::After(delay)) if delay <= Duration::from_millis(40)),
-        "Actual fading map did not request animation frames",
+        matches!(WAKE.get(), Some(Wake::After(delay)) if delay <= Duration::from_millis(625)),
+        "Actual fading map did not request its next step",
     )?;
     evidence.phase(host, &presents, "default-fade-start", true)?;
     let hidden_at = presents.latest.get().unwrap().at;
@@ -868,7 +842,7 @@ fn temporal(host: &Host) -> Result<()> {
         }),
         Some(Rates {
             received: 32768.0,
-            sent: 24576.0,
+            sent: 32768.0,
         }),
         Some(Rates {
             received: 0.0,
@@ -877,52 +851,25 @@ fn temporal(host: &Host) -> Result<()> {
         None,
     ]) {
         observation.rates = rates;
+        observation.bytes = rates.map_or(crate::connections::Bytes::default(), |rates| {
+            crate::connections::Bytes {
+                received: rates.received as u64,
+                sent: rates.sent as u64,
+            }
+        });
     }
-    let (snapshot, model) = accept(host, observations.clone(), 200, &locations);
+    let (snapshot, _) = accept(host, observations.clone(), 200, &locations);
     evidence.scene("activity", &snapshot, &locations)?;
     settle(host)?;
-    let first = presents.pulses.borrow().clone();
-    require(
-        !first.is_empty(),
-        "Active measured directions did not submit pulses",
-    )?;
-    for destination in &model.destinations {
-        let rates = model.groups[destination.group].rates;
-        for sending in [false, true] {
-            let expected = rates.is_some_and(|r| {
-                if sending {
-                    r.sent > 0.0
-                } else {
-                    r.received > 0.0
-                }
-            });
-            require(
-                first
-                    .iter()
-                    .any(|p| p.key == destination.key && p.sending == sending)
-                    == expected,
-                "Submitted pulse directions disagree with measured/unavailable activity",
-            )?;
-        }
-    }
     let steady = evidence.phase(host, &presents, "activity-first", true)?;
     until(host, Instant::now() + Duration::from_millis(300))?;
-    let second = presents.pulses.borrow().clone();
-    require(
-        first.iter().any(|a| {
-            second
-                .iter()
-                .any(|b| a.key == b.key && a.sending == b.sending && a.position != b.position)
-        }),
-        "Production pulse positions did not advance",
-    )?;
     let advanced = evidence.phase(host, &presents, "activity-advanced", true)?;
     require(
         steady.guides == advanced.guides
             && steady.glow != 0
             && steady.glow == advanced.glow
             && steady.route_strokes == advanced.route_strokes,
-        "Steady active animation rebuilt retained route resources",
+        "Steady traffic rebuilt retained route resources",
     )?;
 
     let normal = host.app.map.appearance();
@@ -930,10 +877,6 @@ fn temporal(host: &Host) -> Result<()> {
     policy.animations = false;
     host.app.map.set_appearance(policy);
     repaint(host)?;
-    require(
-        presents.pulses.borrow().is_empty(),
-        "Supplied reduced motion submitted animated pulses",
-    )?;
     evidence.phase(host, &presents, "supplied-reduced-motion", true)?;
     policy.animations = true;
     policy.contrast = Some((
@@ -952,10 +895,6 @@ fn temporal(host: &Host) -> Result<()> {
     ));
     host.app.map.set_appearance(policy);
     repaint(host)?;
-    require(
-        presents.pulses.borrow().is_empty(),
-        "Supplied contrast policy submitted animated pulses",
-    )?;
     let contrast = evidence.phase(host, &presents, "supplied-high-contrast", true)?;
     let pixels = fs::read(evidence.directory.join("supplied-high-contrast.bmp"))
         .map_err(|error| failure(&error.to_string()))?;
@@ -969,6 +908,7 @@ fn temporal(host: &Host) -> Result<()> {
     )?;
     host.app.map.set_appearance(normal);
     for observation in &mut observations {
+        observation.bytes = crate::connections::Bytes::default();
         observation.rates = Some(Rates {
             received: 0.0,
             sent: 0.0,

@@ -9,6 +9,7 @@ mod geography;
 mod geolocation;
 mod host;
 mod map;
+mod units;
 
 fn main() {
     if let Err(error) = app::run() {
@@ -22,6 +23,7 @@ fn main() {
                 || arg.starts_with("/p")
                 || arg.starts_with("-p")
                 || arg == "--collector"
+                || arg.ends_with("-desktop")
         });
         if !unattended {
             host::show_startup_error(&error);

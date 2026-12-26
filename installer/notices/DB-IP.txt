@@ -1,9 +1,8 @@
 IP Geolocation by DB-IP
 https://db-ip.com
 
-NetMap bundles DB-IP IP to Country Lite and can download DB-IP IP to City Lite.
-Both datasets are licensed under the Creative Commons Attribution 4.0
-International License:
+NetMap includes DB-IP IP to Country Lite and downloads DB-IP IP to City Lite. Both
+are licensed under the Creative Commons Attribution 4.0 International License:
 https://creativecommons.org/licenses/by/4.0/
 
 Dataset format and monthly downloads:

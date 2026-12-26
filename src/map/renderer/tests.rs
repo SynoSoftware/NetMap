@@ -1,12 +1,13 @@
 use super::*;
 use crate::{
     connections::{
-        Bytes, Endpoint, Life, Observation, ObservationId, ProcessId, Rates, TcpState, Tuple,
+        Bytes, Endpoint, Highlight, Life, Observation, ObservationId, ProcessId, Rates, TcpState,
+        Tuple,
     },
     geography::{Point, World},
     geolocation::Location,
     map::{
-        Appearance, Inspection,
+        Appearance,
         model::{Located, Model},
     },
 };
@@ -83,7 +84,7 @@ fn pixel(renderer: &Renderer, x: u32, y: u32) -> [u8; 3] {
                 &D2D1_BITMAP_PROPERTIES1 {
                     pixelFormat: D2D1_PIXEL_FORMAT {
                         format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
                     },
                     dpiX: 96.0,
                     dpiY: 96.0,
@@ -102,6 +103,15 @@ fn pixel(renderer: &Renderer, x: u32, y: u32) -> [u8; 3] {
         rgb
     }
 }
+
+/// Whether a High Contrast light shows at a point in DIPs. A light has smooth
+/// edges, so its middle pixel can miss full white.
+fn lit(renderer: &Renderer, point: Vector2, scale: f32) -> bool {
+    pixel(renderer, (point.X * scale) as u32, (point.Y * scale) as u32)
+        .iter()
+        .all(|&channel| channel > 200)
+}
+
 impl Drop for Window {
     fn drop(&mut self) {
         // SAFETY: This fixture alone owns the HWND on its creating test thread;
@@ -113,11 +123,25 @@ impl Drop for Window {
 }
 
 #[test]
+fn closing_the_last_window_releases_the_model() {
+    let model = Arc::new(crate::map::model::Model::default());
+    let mut renderer = Renderer::default();
+    renderer.activity.accept(&model);
+    assert_eq!(Arc::strong_count(&model), 2);
+    renderer.retain_targets(|_| false);
+    assert_eq!(Arc::strong_count(&model), 1);
+}
+
+#[test]
 #[ignore = "Creates an owned hidden D3D/D2D window; checks native sprite/effect/static rendering"]
 fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
     let window = Window::new(640, 360);
     let second = Window::new(960, 540);
     let mut renderer = Renderer::new(window.0).unwrap();
+    let presentations = std::rc::Rc::new(crate::map::Presentations::default());
+    renderer
+        .observe_presentations(presentations.clone())
+        .unwrap();
     let world = Arc::new(
         World::decode(
             &std::fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/world.bin")).unwrap(),
@@ -150,16 +174,25 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         .map(|(index, address)| Observation {
             id: ObservationId(index as u64 + 1),
             tuple: Tuple {
-                process: ProcessId {
+                process: Some(ProcessId {
                     pid: std::process::id(),
                     generation: 1,
-                },
+                }),
                 local: Endpoint::new("127.0.0.1:40000".parse().unwrap()),
                 remote: Endpoint::new(address.parse().unwrap()),
             },
             life: Life::Tcp(TcpState::Established),
             introduced: Duration::from_secs(10),
-            bytes: Bytes::default(),
+            bytes: if index == 0 {
+                Bytes {
+                    received: 1_000_000,
+                    sent: 400_000,
+                }
+            } else {
+                Bytes::default()
+            },
+            total_bytes: Bytes::default(),
+            process_bytes: Bytes::default(),
             rates: Some(Rates {
                 received: if index == 0 { 500_000.0 } else { 0.0 },
                 sent: if index == 0 { 200_000.0 } else { 0.0 },
@@ -168,7 +201,7 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         .collect();
     let mut viewport = Viewport::default();
     viewport.resize(640.0, 360.0);
-    let model = Arc::new(Model::arrange(
+    let mut model = Model::arrange(
         &world,
         observations
             .iter()
@@ -180,8 +213,15 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         true,
         0.0,
         viewport.scale,
-    ));
+    );
+    model.sampled = Duration::from_secs(10);
+    let model = Arc::new(model);
     let mut prepared = Prepared {
+        traffic: None,
+        note: Arc::from(""),
+        usage: None,
+        help: None,
+        hint: Arc::from(""),
         viewport,
         world: Some(world),
         model,
@@ -194,23 +234,24 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
             bright: Duration::from_secs(1),
             fade: Duration::from_secs(2),
         }),
-        inspection: Inspection::default(),
+        pointed: None,
         appearance: Appearance::default(),
         speeds: crate::map::Speeds::default(),
-        navigation_bounds: None,
+        rest: None,
+        dots: None,
         revision: 0,
     };
     let settled = |renderer: &mut Renderer, prepared: &Prepared| {
         settle(renderer, window.0, prepared, 640, 360, 96)
     };
     assert!(
-        matches!(settled(&mut renderer, &prepared), Frame::After(delay) if delay == Duration::from_millis(33)),
-        "Measured bidirectional traffic should animate"
+        matches!(settled(&mut renderer, &prepared), Frame::After(delay) if delay < Duration::from_secs(1)),
+        "A mark that will fade must schedule its next step"
     );
     prepared.appearance.animations = false;
     assert!(
         matches!(settled(&mut renderer, &prepared), Frame::After(delay) if delay == Duration::from_secs(3)),
-        "Reduced motion should use the removal deadline, without pulse/fade frames"
+        "Reduced motion should use the capture-clock removal deadline"
     );
     // Each flip buffer must contain the current appearance before readback.
     prepared.appearance.palette =
@@ -231,7 +272,7 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         "Source Light background"
     );
 
-    // Three observations at one place retain their distinct directional dots.
+    // One place shows one light in ink, whatever its connections transfer.
     let original = Arc::clone(&prepared.model);
     let original_palette = prepared.appearance.palette;
     let original_origin = prepared.origin.take();
@@ -272,21 +313,12 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
     settled(&mut renderer, &prepared);
     settled(&mut renderer, &prepared);
     let position = viewport.screen(locations[0].point.unwrap());
-    for (offset, expected) in [(-5.0, [0, 0, 255]), (0.0, [0, 255, 0]), (5.0, [255, 0, 0])] {
-        assert_eq!(
-            pixel(&renderer, (position.X + offset) as u32, position.Y as u32),
-            expected
-        );
-    }
+    let [blue, green, red] = pixel(&renderer, position.X as u32, position.Y as u32);
+    assert!(blue > 200 && green < 80 && red < 80);
     prepared.appearance.contrast = Some((color(0.0, 0.0, 0.0), color(1.0, 1.0, 1.0)));
     settled(&mut renderer, &prepared);
     settled(&mut renderer, &prepared);
-    for offset in [-5.0, 0.0, 5.0] {
-        assert_eq!(
-            pixel(&renderer, (position.X + offset) as u32, position.Y as u32),
-            [255, 255, 255]
-        );
-    }
+    assert!(lit(&renderer, position, 1.0));
     prepared.appearance.contrast = None;
     prepared.appearance.palette = original_palette;
     prepared.origin = original_origin;
@@ -344,17 +376,59 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         pixel(&renderer, interior.X as u32, interior.Y as u32),
         "An idle country highlight must disappear at its deadline"
     );
-    prepared.model = city_model;
+    prepared.model = Arc::clone(&city_model);
     prepared.origin = origin;
+    prepared.now = Duration::from_secs(10);
+
+    // While dots move, a place that leaves the map fades with its line.
+    prepared.appearance.animations = true;
+    prepared.dots = Some(crate::map::DotSpeed::Medium);
+    let place = viewport.screen(locations[0].point.unwrap());
+    let brightness_after = |renderer: &mut Renderer, prepared: &mut Prepared, frames| {
+        for _ in 0..frames {
+            prepared.now += Duration::from_millis(50);
+            settled(renderer, prepared);
+        }
+        let channels = pixel(renderer, place.X as u32, place.Y as u32);
+        channels.into_iter().map(i32::from).sum::<i32>()
+    };
+    let shown = brightness_after(&mut renderer, &mut prepared, 30);
+    prepared.model = Arc::new(Model::arrange(
+        prepared.world.as_ref().unwrap(),
+        [Located {
+            observation: &observations[1],
+            location: Some(&locations[1]),
+        }],
+        true,
+        0.0,
+        viewport.scale,
+    ));
+    let halfway = brightness_after(&mut renderer, &mut prepared, 10);
+    let gone = brightness_after(&mut renderer, &mut prepared, 20);
+    assert!(
+        shown + 50 < halfway && halfway + 50 < gone,
+        "A place must fade from {shown} to {gone}, not show {halfway}"
+    );
+    prepared.appearance.animations = false;
+    prepared.dots = None;
+    prepared.model = city_model;
     prepared.now = Duration::from_secs(10);
     prepared.speeds.rates = Some(Rates {
         received: 1024.0 * 1024.0,
         sent: 512.0 * 1024.0,
     });
+    prepared.traffic = Some(crate::map::Traffic {
+        connections: 48,
+        countries: 13,
+    });
+    prepared.usage = Some(crate::map::Usage {
+        pc: 0.12,
+        netmap: 0.034,
+    });
+    prepared.help = Some(crate::map::Help::Moving);
     for corner in [
-        crate::map::SpeedCorner::TopLeft,
-        crate::map::SpeedCorner::BottomLeft,
-        crate::map::SpeedCorner::BottomRight,
+        crate::map::SpeedCorner::Top,
+        crate::map::SpeedCorner::Bottom,
     ] {
         prepared.speeds.corner = corner;
         settled(&mut renderer, &prepared);
@@ -388,29 +462,21 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         .model
         .destinations
         .iter()
-        .find(|destination| prepared.model.groups[destination.group].place.code.as_ref() == "JP")
+        .find(|destination| {
+            let group = &prepared.model.groups[destination.landing.group];
+            group.location.code.as_ref() == "JP"
+        })
         .unwrap();
-    let position = prepared.viewport.screen(expired.point);
-    prepared.inspection = Inspection {
-        pointed: Some(expired.key.clone()),
-        selected: Some(prepared.model.groups[expired.group].place.clone()),
-    };
+    let position = prepared.viewport.screen(expired.landing.point);
+    prepared.pointed = Some(expired.landing.key.clone());
     prepared.now = Duration::from_secs(14);
     assert!(
         matches!(settled(&mut renderer, &prepared), Frame::Idle),
-        "A selected, expired idle mark cannot keep a static animation timer alive"
+        "A pointed, expired idle mark cannot keep a static animation timer alive"
     );
     assert!(
-        renderer
-            .hit(
-                &prepared.viewport,
-                position,
-                prepared.now,
-                prepared.highlight.unwrap(),
-                true
-            )
-            .is_none(),
-        "Expired marks must leave hit testing even while selected"
+        renderer.hit(&prepared.viewport, position).is_none(),
+        "Expired marks must leave hit testing even while pointed"
     );
 
     // A second target shares the device/context while retaining its own extent
@@ -425,10 +491,7 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
     assert_eq!(renderer.device.as_ref().unwrap().factory, factory);
     assert_eq!(pixel(&renderer, 0, 0), [0, 0, 0]);
     let active = prepared.viewport.screen(locations[0].point.unwrap());
-    assert_eq!(
-        pixel(&renderer, (active.X * 1.5) as u32, (active.Y * 1.5) as u32),
-        [255, 255, 255]
-    );
+    assert!(lit(&renderer, active, 1.5));
 
     // Resizing one target cannot replace the other's chain or render caches.
     prepared
@@ -437,17 +500,11 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
     settle(&mut renderer, second.0, &prepared, 1280, 720, 144);
     settle(&mut renderer, second.0, &prepared, 1280, 720, 144);
     let active = prepared.viewport.screen(locations[0].point.unwrap());
-    assert_eq!(
-        pixel(&renderer, (active.X * 1.5) as u32, (active.Y * 1.5) as u32),
-        [255, 255, 255]
-    );
+    assert!(lit(&renderer, active, 1.5));
     prepared.viewport.resize(640.0, 360.0);
     settled(&mut renderer, &prepared);
     let active = prepared.viewport.screen(locations[0].point.unwrap());
-    assert_eq!(
-        pixel(&renderer, active.X as u32, active.Y as u32),
-        [255, 255, 255]
-    );
+    assert!(lit(&renderer, active, 1.0));
     assert_eq!(renderer.device.as_ref().unwrap().context, context);
 
     // Retirement flushes the old flip chain before this same HWND reattaches.

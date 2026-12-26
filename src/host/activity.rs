@@ -96,14 +96,32 @@ unsafe extern "system" fn foreground_changed(
     });
 }
 
-pub(super) fn saver_foreground() -> bool {
+fn foreground_is(name: &str) -> bool {
     let mut class = [0u16; 64];
     // SAFETY: Non-messaging identity queries; no foreign process data or input.
     let length = unsafe { GetClassNameW(GetForegroundWindow(), &mut class) }.max(0) as usize;
-    class[..length]
-        .iter()
-        .copied()
-        .eq("NetMap.ScreenSaver".encode_utf16())
+    class[..length].iter().copied().eq(name.encode_utf16())
+}
+
+pub(super) fn saver_foreground() -> bool {
+    foreground_is("NetMap.ScreenSaver")
+}
+
+/// Whether the person is on the desktop. Explorer puts its icons in either of
+/// these windows.
+pub(super) fn desktop_foreground() -> bool {
+    foreground_is("Progman") || foreground_is("WorkerW")
+}
+
+/// Whether another program's window is in front.
+pub(super) fn foreign_foreground() -> bool {
+    let mut process = 0;
+    // SAFETY: Reads the owner of the front window into a local. Between two
+    // windows there is none, and the value stays 0.
+    unsafe {
+        GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process));
+    }
+    process != 0 && process != std::process::id()
 }
 
 /// Native registrations and independent reasons the presentation cannot draw.
@@ -115,7 +133,6 @@ pub(super) struct Activity {
     display_on: bool,
     session_available: bool,
     suspended: bool,
-    warning: Option<String>,
 }
 
 impl Activity {
@@ -127,45 +144,30 @@ impl Activity {
             display_on: true,
             session_available: true,
             suspended: false,
-            warning: None,
         };
+        // Without a registration, the map only keeps drawing while it could rest.
         // SAFETY: This UI-thread owner unregisters before its HWND retires.
         // Power registration delivers the session's current display state.
         unsafe {
-            match WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION) {
-                Ok(()) => activity.registered_session = true,
-                Err(error) => {
-                    activity.warning =
-                        Some(format!("Session change monitoring unavailable: {error}."))
-                }
-            }
-            match RegisterPowerSettingNotification(
+            activity.registered_session =
+                WTSRegisterSessionNotification(window, NOTIFY_FOR_THIS_SESSION).is_ok();
+            activity.power = RegisterPowerSettingNotification(
                 HANDLE(window.0),
                 &GUID_SESSION_DISPLAY_STATUS,
                 DEVICE_NOTIFY_WINDOW_HANDLE,
-            ) {
-                Ok(power) => activity.power = Some(power),
-                Err(error) => {
-                    let warning = activity.warning.get_or_insert_with(String::new);
-                    if !warning.is_empty() {
-                        warning.push(' ');
-                    }
-                    warning.push_str(&format!("Display change monitoring unavailable: {error}."));
-                }
-            }
+            )
+            .ok();
         }
         activity
-    }
-
-    pub fn warning(&self) -> Option<&str> {
-        self.warning.as_deref()
     }
 
     pub fn available(&self) -> bool {
         self.display_on && self.session_available && !self.suspended
     }
 
-    pub fn message(&mut self, message: u32, wparam: WPARAM, lparam: LPARAM) {
+    /// Returns true only when the presentation becomes unavailable.
+    pub fn message(&mut self, message: u32, wparam: WPARAM, lparam: LPARAM) -> bool {
+        let available = self.available();
         match message {
             WM_WTSSESSION_CHANGE => match wparam.0 as u32 {
                 WTS_SESSION_LOCK
@@ -202,6 +204,7 @@ impl Activity {
             },
             _ => {}
         }
+        available && !self.available()
     }
 }
 
@@ -224,10 +227,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_optional_registrations_keep_presentation_available_with_a_warning() {
+    fn failed_optional_registrations_keep_presentation_available() {
         let activity = Activity::new(HWND::default());
         assert!(activity.available());
-        assert!(activity.warning().is_some());
     }
 
     #[test]
@@ -239,42 +241,46 @@ mod tests {
             display_on: false,
             session_available: true,
             suspended: false,
-            warning: None,
         };
-        activity.message(
+        assert!(!activity.message(
             WM_WTSSESSION_CHANGE,
             WPARAM(WTS_SESSION_LOCK as usize),
             LPARAM(0),
-        );
-        activity.message(
+        ));
+        assert!(!activity.message(
             WM_WTSSESSION_CHANGE,
             WPARAM(WTS_SESSION_UNLOCK as usize),
             LPARAM(0),
-        );
+        ));
         assert!(!activity.available());
         activity.display_on = true;
-        activity.message(
+        assert!(activity.message(
             WM_POWERBROADCAST,
             WPARAM(PBT_APMSUSPEND as usize),
             LPARAM(0),
-        );
-        activity.message(
+        ));
+        assert!(!activity.message(
+            WM_POWERBROADCAST,
+            WPARAM(PBT_APMSUSPEND as usize),
+            LPARAM(0),
+        ));
+        assert!(!activity.message(
             WM_WTSSESSION_CHANGE,
             WPARAM(WTS_SESSION_UNLOCK as usize),
             LPARAM(0),
-        );
+        ));
         assert!(!activity.available());
-        activity.message(
+        assert!(!activity.message(
             WM_POWERBROADCAST,
             WPARAM(PBT_APMRESUMEAUTOMATIC as usize),
             LPARAM(0),
-        );
+        ));
         assert!(activity.available());
-        activity.message(
+        assert!(activity.message(
             WM_WTSSESSION_CHANGE,
             WPARAM(WTS_REMOTE_DISCONNECT as usize),
             LPARAM(0),
-        );
+        ));
         assert!(!activity.available());
     }
 }

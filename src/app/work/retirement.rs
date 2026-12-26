@@ -1,7 +1,6 @@
 use super::{ConnectionUpdate, Reply, scene};
 use crate::{
-    app::exploration::Rows,
-    connections::{ProcessId, Publication, Snapshot},
+    connections::{Process, ProcessId, Publication, Snapshot},
     geography::World,
     map::model::Model,
 };
@@ -18,33 +17,30 @@ type Latest = Arc<Mutex<Option<Result<ConnectionUpdate, String>>>>;
 /// thread. Retiring a last Arc can otherwise free hundreds of thousands of cells
 /// during reply dispatch, even though their construction happened on a worker.
 pub(super) enum Payload {
-    Rows(Arc<Rows>),
     Model(Arc<Model>),
     World(Arc<World>),
     Publication(Publication),
     Scene(scene::Request),
-    Reply(Reply),
+    Reply(Box<Reply>),
     Latest(Latest),
     Replies(mpsc::Receiver<Reply>),
 }
 
 enum Guard {
-    Rows(Arc<Rows>),
     Model(Arc<Model>),
     World(Arc<World>),
     Snapshot(Arc<Snapshot>),
-    Names(Arc<HashMap<ProcessId, Box<str>>>),
+    Processes(Arc<HashMap<ProcessId, Process>>),
     Latest(Latest),
 }
 
 impl Guard {
     fn identity(&self) -> (Discriminant<Self>, usize) {
         let pointer = match self {
-            Self::Rows(value) => Arc::as_ptr(value) as usize,
             Self::Model(value) => Arc::as_ptr(value) as usize,
             Self::World(value) => Arc::as_ptr(value) as usize,
             Self::Snapshot(value) => Arc::as_ptr(value) as usize,
-            Self::Names(value) => Arc::as_ptr(value) as usize,
+            Self::Processes(value) => Arc::as_ptr(value) as usize,
             Self::Latest(value) => Arc::as_ptr(value) as usize,
         };
         (discriminant(self), pointer)
@@ -52,11 +48,10 @@ impl Guard {
 
     fn unique(&self) -> bool {
         match self {
-            Self::Rows(value) => Arc::strong_count(value) == 1,
             Self::Model(value) => Arc::strong_count(value) == 1,
             Self::World(value) => Arc::strong_count(value) == 1,
             Self::Snapshot(value) => Arc::strong_count(value) == 1,
-            Self::Names(value) => Arc::strong_count(value) == 1,
+            Self::Processes(value) => Arc::strong_count(value) == 1,
             Self::Latest(value) => Arc::strong_count(value) == 1,
         }
     }
@@ -74,19 +69,13 @@ impl Pending {
 
     fn publication(&mut self, value: Publication) {
         self.hold(Guard::Snapshot(value.snapshot));
-        self.hold(Guard::Names(value.names));
+        self.hold(Guard::Processes(value.processes));
     }
 
     fn reply(&mut self, reply: Reply) {
         match reply {
-            Reply::Scene { model, rows, .. } => {
-                self.hold(Guard::Model(model));
-                self.hold(Guard::Rows(rows));
-            }
-            Reply::Connections(Ok(value)) => {
-                self.publication(value.publication);
-                self.hold(Guard::Rows(value.rows));
-            }
+            Reply::Scene { model, .. } => self.hold(Guard::Model(model)),
+            Reply::Connections(Ok(value)) => self.publication(value.publication),
             Reply::World(Ok(world)) => self.hold(Guard::World(world)),
             _ => {}
         }
@@ -94,16 +83,14 @@ impl Pending {
 
     fn accept(&mut self, payload: Payload) {
         match payload {
-            Payload::Rows(value) => self.hold(Guard::Rows(value)),
             Payload::Model(value) => self.hold(Guard::Model(value)),
             Payload::World(value) => self.hold(Guard::World(value)),
             Payload::Publication(value) => self.publication(value),
             Payload::Scene(value) => {
                 self.hold(Guard::World(value.world));
                 self.hold(Guard::Snapshot(value.snapshot));
-                self.hold(Guard::Names(value.names));
             }
-            Payload::Reply(value) => self.reply(value),
+            Payload::Reply(value) => self.reply(*value),
             Payload::Latest(value) => self.hold(Guard::Latest(value)),
             Payload::Replies(replies) => {
                 for reply in replies {
@@ -131,7 +118,6 @@ impl Pending {
                         slot.into_inner().unwrap_or_else(|error| error.into_inner())
                 {
                     self.publication(value.publication);
-                    self.hold(Guard::Rows(value.rows));
                 }
             }
         }

@@ -18,23 +18,29 @@ use crate::{
     geography::World,
     geolocation::{
         Availability, Report,
-        dataset::{Error as DatasetError, Phase},
+        dataset::{self, Error as DatasetError, Phase},
     },
     host,
-    map::{Inspection, Map, Update},
+    map::{Frame, Map, SpeedCorner, Update, model::DestinationKey},
 };
 
 mod desktop;
-pub(crate) mod exploration;
+mod installation;
 mod launch;
 #[cfg(test)]
 pub(crate) mod native_checks;
 mod origin;
 pub(crate) mod placement;
 pub(crate) mod settings;
+mod status;
 mod storage;
 pub(crate) mod work;
 pub const REFRESH_MESSAGE: u32 = WM_APP + 2;
+/// The command that gets the newest city data.
+pub const UPDATE_CITIES: &str = "Update city data";
+/// The command that starts the measurement with administrator rights. Setup's
+/// checkbox has the same words.
+pub const MEASURE_CONNECTIONS: &str = "Show traffic for each connection";
 
 type DesktopResult =
     std::result::Result<(host::desktop::Attachment, Vec<host::desktop::Monitor>), String>;
@@ -43,34 +49,35 @@ pub struct Application {
     pub map: Map,
     assets: RefCell<Option<PathBuf>>,
     collection_allowed: Cell<bool>,
-    exploration_rows: RefCell<Option<Arc<exploration::Rows>>>,
     desktop_discovery: RefCell<desktop::Discovery>,
     desktop_result: RefCell<Option<DesktopResult>>,
-    exploration_filter: RefCell<Option<crate::map::model::Place>>,
-    exploration_requested: Cell<bool>,
-    monitors: RefCell<Vec<(String, bool)>>,
-    saver_status: RefCell<String>,
-    saver_pending: Cell<bool>,
-    capture_pending: Cell<bool>,
+    capture: RefCell<CaptureRequest>,
+    palettes: Cell<work::Palettes>,
     connection_source: Cell<Option<work::Source>>,
-    source_reset: Cell<bool>,
+    connection_generation: Cell<u64>,
     work: RefCell<work::Work>,
     status: RefCell<String>,
     wake: Cell<HWND>,
     presentation: Cell<Option<HWND>>,
     locations: RefCell<Option<Report>>,
     city: RefCell<City>,
-    city_generation: Cell<u64>,
+    /// Whether NetMap gets missing city data by itself.
+    completes_cities: Cell<bool>,
+    /// The month of the city data that the server has newer data for.
+    outdated_cities: RefCell<Option<Box<str>>>,
+    cities_checked: Cell<Option<Instant>>,
+    usage: Cell<Option<crate::map::Usage>>,
     settings: RefCell<settings::Settings>,
-    settings_dialog: Cell<Option<(u64, HWND)>>,
-    dialog_generation: Cell<u64>,
+    /// What went wrong and the person has not heard of yet.
+    problems: RefCell<Vec<Problem>>,
     origin: RefCell<origin::Origin>,
     origin_timer: Cell<Option<Instant>>,
     connections: RefCell<Option<Publication>>,
     scene: Cell<Option<SceneKey>>,
     scene_generation: Cell<u64>,
     presented_scene: Cell<Option<u64>>,
-    inspection: RefCell<Inspection>,
+    /// The place that the pointer or the keys chose.
+    pointed: RefCell<Option<DestinationKey>>,
     placement: RefCell<placement::Restore>,
 }
 
@@ -82,12 +89,35 @@ struct SceneKey {
     cities: bool,
     meridian: f32,
     scale: f32,
+    shown: windows_numerics::Vector2,
 }
 
 enum City {
     Idle,
-    Running { id: u64, phase: Phase },
-    Failed(String),
+    Running(Phase),
+    Failed,
+}
+
+impl City {
+    /// Lets a download that failed start again.
+    fn retry(&mut self) {
+        if matches!(self, Self::Failed) {
+            *self = Self::Idle;
+        }
+    }
+}
+
+enum CaptureRequest {
+    Idle,
+    Requesting,
+    Connecting,
+}
+
+/// What went wrong, and below it why and what the person can do.
+#[derive(Debug, PartialEq)]
+pub struct Problem {
+    pub title: &'static str,
+    pub text: String,
 }
 
 pub fn run() -> Result<()> {
@@ -113,25 +143,59 @@ pub fn run() -> Result<()> {
     {
         launch.mode = launch::Mode::Configure(None);
     }
-    let app = Rc::new(Application::new());
-    if launch.mode == launch::Mode::Collector {
-        return data_directory()
-            .and_then(work::Work::run_collector)
-            .map_err(|error| {
-                windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
-            });
+    match launch.mode {
+        launch::Mode::Collector => {
+            return data_directory()
+                .and_then(work::Work::run_collector)
+                .map_err(|error| {
+                    windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
+                });
+        }
+        launch::Mode::Configure(owner) => {
+            host::screensaver::configure(owner);
+            return Ok(());
+        }
+        // Setup tells these codes from those of a program that failed.
+        launch::Mode::ReadDesktop => {
+            let desktop = data_directory()
+                .and_then(|data| settings::storage::load(&data))
+                .unwrap_or_default()
+                .desktop;
+            std::process::exit(if desktop { 10 } else { 11 });
+        }
+        launch::Mode::SaveDesktop(desktop) => {
+            return data_directory()
+                .and_then(|data| {
+                    work::change_preferences(&data, &[settings::Change::Desktop(desktop)])
+                })
+                .map(|_| ())
+                .map_err(|error| {
+                    windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
+                });
+        }
+        launch::Mode::Window
+        | launch::Mode::SignIn
+        | launch::Mode::ScreenSaver
+        | launch::Mode::Preview(_) => {}
     }
+    let opens = launch.mode == launch::Mode::Window;
+    let _instance = if opens || launch.mode == launch::Mode::SignIn {
+        let Some(instance) = host::instance::claim(opens)? else {
+            return Ok(());
+        };
+        Some(instance)
+    } else {
+        None
+    };
+    let app = Rc::new(Application::new());
     app.work.borrow_mut().start_retirement().map_err(|error| {
         windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
     })?;
     app.assets.replace(Some(launch.assets));
-    app.collection_allowed
-        .set(!matches!(launch.mode, launch::Mode::Configure(_)));
     let endpoint = work::Endpoint::new(&app)?;
     app.wake.set(endpoint.window());
     let result = match launch.mode {
-        launch::Mode::Collector => unreachable!(),
-        launch::Mode::Window => host::run(Rc::clone(&app)),
+        launch::Mode::Window | launch::Mode::SignIn => host::run(Rc::clone(&app), opens),
         launch::Mode::ScreenSaver => {
             host::screensaver::run(Rc::clone(&app), host::screensaver::Mode::FullScreen)
         }
@@ -139,23 +203,7 @@ pub fn run() -> Result<()> {
             Rc::clone(&app),
             host::screensaver::Mode::Preview(HWND(parent as *mut _)),
         ),
-        launch::Mode::Configure(owner) => (|| {
-            let _apartment = host::configuration_apartment()?;
-            app.load_world().map_err(|error| {
-                windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
-            })?;
-            // A supplied configuration owner is borrowed, never destroyed.
-            let owner = owner.map_or(HWND::default(), |value| HWND(value as *mut _));
-            // SAFETY: Validation is a native handle query; modal code owns no foreign HWND.
-            let owner = if unsafe {
-                windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(owner)).as_bool()
-            } {
-                owner
-            } else {
-                HWND::default()
-            };
-            settings::show(&app, owner, settings::Page::Map)
-        })(),
+        _ => unreachable!("The other modes ended above"),
     };
     app.finish();
     drop(endpoint);
@@ -185,7 +233,7 @@ impl Application {
     }
 
     #[cfg(test)]
-    pub(crate) fn native_broker_pause(&self) -> std::io::Result<()> {
+    pub(crate) fn native_broker_pause(&self) {
         // The native check calls this outside callbacks and retains the same
         // accepted facts, selection and Endpoint across source replacement.
         self.collection_allowed.set(false);
@@ -200,10 +248,7 @@ impl Application {
         self.work.borrow_mut().native_broker_traffic(body)
     }
 
-    fn finish(&self) {
-        if let Some(rows) = self.exploration_rows.take() {
-            self.retire_rows(rows);
-        }
+    pub fn finish(&self) {
         if let Some(publication) = self.connections.take() {
             self.work.borrow().retire_publication(publication);
         }
@@ -223,34 +268,31 @@ impl Application {
             map: Map::default(),
             assets: RefCell::new(None),
             collection_allowed: Cell::new(true),
-            exploration_rows: RefCell::new(None),
             desktop_discovery: RefCell::new(desktop::Discovery::default()),
             desktop_result: RefCell::new(None),
-            exploration_filter: RefCell::new(None),
-            exploration_requested: Cell::new(false),
-            monitors: RefCell::new(Vec::new()),
-            saver_status: RefCell::new("Checking screen saver availability…".into()),
-            saver_pending: Cell::new(false),
-            capture_pending: Cell::new(false),
+            capture: RefCell::new(CaptureRequest::Idle),
+            palettes: Cell::new(work::Palettes::default()),
             connection_source: Cell::new(None),
-            source_reset: Cell::new(false),
+            connection_generation: Cell::new(0),
             work: RefCell::new(work::Work::new()),
-            status: RefCell::new("Preparing the map and connection collection…".into()),
+            status: RefCell::new("Loading the map…".into()),
             wake: Cell::new(HWND::default()),
             presentation: Cell::new(None),
             locations: RefCell::new(None),
             city: RefCell::new(City::Idle),
-            city_generation: Cell::new(0),
+            completes_cities: Cell::new(false),
+            outdated_cities: RefCell::new(None),
+            cities_checked: Cell::new(None),
+            usage: Cell::new(None),
             settings: RefCell::new(settings::Settings::default()),
-            settings_dialog: Cell::new(None),
-            dialog_generation: Cell::new(0),
+            problems: RefCell::default(),
             origin: RefCell::new(origin::Origin::default()),
             origin_timer: Cell::new(None),
             connections: RefCell::new(None),
             scene: Cell::new(None),
             scene_generation: Cell::new(0),
             presented_scene: Cell::new(None),
-            inspection: RefCell::new(Inspection::default()),
+            pointed: RefCell::new(None),
             placement: RefCell::new(placement::Restore::Pending),
         }
     }
@@ -263,7 +305,9 @@ impl Application {
             .unwrap_or(std::env::current_exe()?.parent().unwrap().join("assets"));
         self.work
             .borrow_mut()
-            .load_world(directory, data_directory()?, self.wake.get())
+            .load_world(directory, data_directory()?, self.wake.get())?;
+        self.origin.borrow_mut().discover(Instant::now());
+        Ok(())
     }
 
     fn receive_work(&self) {
@@ -274,13 +318,14 @@ impl Application {
         let network_changed = self.work.borrow().network_changed();
         if network_changed {
             self.origin.borrow_mut().network_changed(now);
+            self.city.borrow_mut().retry();
+            self.complete_cities();
         }
         let reply = self.work.borrow_mut().reply();
         let Some(reply) = reply else {
             if network_changed {
                 let redraw = self.reconcile_origin(now);
                 self.refresh_presentation(redraw);
-                self.refresh_settings();
             }
             return;
         };
@@ -291,16 +336,19 @@ impl Application {
         let mut redraw = false;
         match reply {
             work::Reply::CaptureCommand(result) => {
-                self.capture_pending.set(false);
-                self.status.replace(match result { Ok(()) => "Whole-PC collection was requested. Waiting for the collector's verified snapshot…".into(), Err(error) => format!("Could not enable whole-PC collection: {error}") });
+                let connected =
+                    matches!(self.connection_source.get(), Some(work::Source::Broker(_)));
+                self.capture.replace(match result {
+                    _ if connected => CaptureRequest::Idle,
+                    Ok(()) => CaptureRequest::Connecting,
+                    Err(error) => {
+                        self.capture_failed(&error);
+                        CaptureRequest::Idle
+                    }
+                });
             }
-            work::Reply::HostingInfo { monitors, saver } => {
-                self.monitors.replace(monitors);
-                self.saver_status.replace(saver);
-            }
-            work::Reply::SaverAction(result) => {
-                self.saver_pending.set(false);
-                self.saver_status.replace(match result { Ok(()) => "Windows command launched. Screen saver selection and installation still require verification in Windows.".into(), Err(error) => error });
+            work::Reply::CaptureUnavailable => {
+                self.capture.replace(CaptureRequest::Idle);
             }
             work::Reply::Desktop { id, result } => self.receive_desktop(id, result),
             work::Reply::Placement(result) => {
@@ -308,143 +356,90 @@ impl Application {
                     Ok(value) => value,
                     Err(error) => {
                         self.status
-                            .replace(format!("Window placement unavailable: {error}"));
+                            .replace(format!("The window's place couldn't be read: {error}"));
                         None
                     }
                 };
                 *self.placement.borrow_mut() = placement::Restore::Ready(value);
             }
             work::Reply::Palette(palette) => {
-                let mut appearance = self.map.appearance();
-                appearance.palette = palette;
-                redraw |= self.map.set_appearance(appearance);
+                self.palettes.set(palette);
+                redraw |= self.apply_theme();
             }
             work::Reply::Connections(Ok(update)) => {
+                if matches!(update.source, work::Source::Broker(_))
+                    || update.publication.snapshot.coverage == Coverage::Complete
+                {
+                    self.capture.replace(CaptureRequest::Idle);
+                }
                 if self.connection_source.replace(Some(update.source)) != Some(update.source) {
+                    self.connection_generation
+                        .set(self.connection_generation.get() + 1);
                     self.scene.set(None);
                     self.presented_scene.set(None);
-                    self.exploration_filter.take();
-                    self.inspection.replace(Inspection::default());
-                    self.source_reset.set(true);
+                    self.pointed.take();
                     redraw |= self.present_model(
                         Arc::default(),
                         update.publication.snapshot.interval.end,
                         update.publication.sampled,
                     );
+                    redraw |= self.map.set_traffic(None);
                 }
-                if let Some(previous) = self.exploration_rows.replace(Some(update.rows)) {
-                    self.retire_rows(previous);
-                }
+                self.usage.set(update.usage.or(self.usage.get()));
                 let publication = update.publication;
                 let snapshot = &publication.snapshot;
-                let traffic = if let Some(rates) = snapshot.rates {
-                    format!(
-                        "↓ {:.0} B/s · ↑ {:.0} B/s. Observed {} bytes received, {} sent.",
-                        rates.received,
-                        rates.sent,
-                        snapshot.total_bytes.received,
-                        snapshot.total_bytes.sent
-                    )
-                } else if snapshot.bytes.active() {
-                    format!(
-                        "Captured {} bytes received, {} sent this interval; rates unavailable.",
-                        snapshot.bytes.received, snapshot.bytes.sent
-                    )
-                } else {
-                    "Traffic rates unavailable.".into()
+                let mut status = match snapshot.rates {
+                    Some(rates) => format!(
+                        "Receiving {}, sending {}.",
+                        crate::units::rate(rates.received),
+                        crate::units::rate(rates.sent)
+                    ),
+                    None => "Measuring speeds…".into(),
                 };
-                let coverage = match snapshot.coverage {
-                    Coverage::Complete => "Capture complete".into(),
-                    Coverage::WarmingUp => "Capture warming up".into(),
-                    Coverage::Restricted => "Capture restricted".into(),
-                    Coverage::Lost { events, buffers } => {
-                        format!("Capture lost {events} events / {buffers} buffers")
+                match snapshot.coverage {
+                    Coverage::Lost { .. } => status += " Some traffic isn't measured.",
+                    Coverage::Restricted => {
+                        status += " The traffic of each connection isn't measured."
                     }
-                };
-                let uncertain = if snapshot.ambiguous_events != 0 {
-                    format!(
-                        " {} ambiguous records; {} received / {} sent bytes unattributed.",
-                        snapshot.ambiguous_events,
-                        snapshot.unattributed.received,
-                        snapshot.unattributed.sent
-                    )
-                } else {
-                    String::new()
-                };
-                *self.status.borrow_mut() = format!(
-                    "{coverage} · {} observed connections ({} TCP, {} ended TCP, {} UDP, {} inactive UDP); {} transferring with measured traffic. {traffic}{uncertain}{}",
-                    snapshot.observations.len(),
-                    snapshot.counts.tcp,
-                    snapshot.counts.ended_tcp,
-                    snapshot.counts.udp,
-                    snapshot.counts.inactive_udp,
-                    snapshot.counts.transferring,
-                    publication
-                        .limitation
-                        .as_ref()
-                        .map_or(String::new(), |reason| format!(" {reason}"))
-                );
+                    Coverage::WarmingUp | Coverage::Complete => {}
+                }
+                status += &format!(" {} active.", snapshot.counts.transferring);
+                *self.status.borrow_mut() = status;
                 if let Some(previous) = self.connections.replace(Some(publication)) {
                     self.work.borrow().retire_publication(previous);
                 }
             }
             work::Reply::Connections(Err(error)) => {
-                *self.status.borrow_mut() = format!("Connection collection unavailable: {error}");
+                *self.status.borrow_mut() = format!("The connections couldn't be read: {error}");
             }
             work::Reply::Scene {
                 id,
                 model,
-                rows,
+                traffic,
                 at,
                 sampled,
             } => {
+                let current = id == self.scene_generation.get();
                 #[cfg(test)]
-                native_checks::observed_scene(
-                    id,
-                    id == self.scene_generation.get(),
-                    Arc::as_ptr(&model) as usize,
-                );
-                if id == self.scene_generation.get() {
-                    if let Some(source) = self.connection_source.get() {
-                        self.work
-                            .borrow_mut()
-                            .configure_rows(source, Arc::clone(&rows));
-                    }
-                    if let Some(previous) = self.exploration_rows.replace(Some(rows)) {
-                        self.retire_rows(previous);
-                    }
+                native_checks::observed_scene(id, current, Arc::as_ptr(&model) as usize);
+                if current {
                     redraw |= self.present_model(model, at, sampled);
+                    redraw |= self.map.set_traffic(Some(traffic));
                     self.presented_scene.set(Some(id));
-                    self.reconcile_inspection();
+                    self.reconcile_pointed();
                 } else {
-                    self.retire_rows(rows);
                     self.work.borrow().retire_model(model);
                 }
             }
             work::Reply::Preferences(result) => {
-                let loading = matches!(self.settings.borrow().phase, settings::Phase::Loading);
-                let success = result.is_ok();
-                self.settings.borrow_mut().loaded(result);
-                if loading {
-                    if success {
-                        let choice = self.settings.borrow().committed.origin;
-                        self.origin.borrow_mut().configure(choice, now);
-                    } else {
-                        self.origin.borrow_mut().preferences_failed();
-                    }
+                self.scene.set(None);
+                let loaded = self.settings.borrow_mut().loaded(result);
+                if let Err(problem) = loaded {
+                    self.report(problem);
                 }
+                self.save_changes();
             }
-            work::Reply::PreferencesSaved { id, result } => {
-                let before = self.settings.borrow().committed.origin;
-                let accepted = self.settings.borrow_mut().saved(id, result);
-                let settings = self.settings.borrow();
-                let choice = settings.committed.origin;
-                let success = accepted && settings.error.is_none();
-                drop(settings);
-                if success && (choice != before || self.origin.borrow().needs_preferences()) {
-                    self.origin.borrow_mut().configure(choice, now);
-                }
-            }
+            work::Reply::PreferencesSaved(result) => self.preferences_saved(result),
             work::Reply::OriginAddress { id, result } => {
                 self.origin.borrow_mut().discovered(id, result, now)
             }
@@ -459,7 +454,11 @@ impl Application {
                 redraw = true;
             }
             work::Reply::World(Err(error)) => {
-                *self.status.borrow_mut() = format!("Could not load assets/world.bin: {error}");
+                *self.status.borrow_mut() = "The map couldn't be loaded.".into();
+                self.report(Problem {
+                    title: "The map couldn't be loaded",
+                    text: format!("{error}\nTo repair NetMap, install it again."),
+                });
             }
             work::Reply::Locations(report) => {
                 if self
@@ -472,41 +471,48 @@ impl Application {
                     self.locations.replace(Some(report));
                 }
             }
-            work::Reply::CityProgress { id, phase } => {
-                if matches!(*self.city.borrow(), City::Running { id: current, .. } if current == id)
-                {
-                    self.city.replace(City::Running { id, phase });
-                }
+            work::Reply::CityOutdated(month) => {
+                self.outdated_cities.replace(Some(month));
             }
-            work::Reply::CityFinished { id, result } => {
-                if matches!(*self.city.borrow(), City::Running { id: current, .. } if current == id)
-                {
-                    self.city.replace(match result {
-                        Ok(()) | Err(DatasetError::Cancelled) => City::Idle,
-                        Err(error) => City::Failed(error.to_string()),
-                    });
-                }
+            work::Reply::CityProgress(phase) => {
+                self.city.replace(City::Running(phase));
+            }
+            work::Reply::CityFinished(result) => {
+                self.city.replace(match result {
+                    Ok(()) | Err(DatasetError::Cancelled) => City::Idle,
+                    Err(error) => {
+                        self.city_failed(&error.to_string());
+                        City::Failed
+                    }
+                });
             }
         }
         redraw |= self.reconcile_origin(now);
+        redraw |= self.apply_theme();
         {
             let settings = self.settings.borrow();
             let highlight = Highlight {
                 bright: Duration::from_secs(settings.committed.bright_seconds),
                 fade: Duration::from_secs(settings.committed.fade_seconds),
             };
+            let choices = &settings.committed;
+            redraw |= self.map.set_dots(choices.dots, choices.dot_speed);
+            let usage = self.usage.get().filter(|_| choices.stats);
+            redraw |= self.map.set_usage(usage);
             if self.map.set_highlight(highlight) {
                 self.work.borrow_mut().configure_connections(highlight);
                 redraw = true;
             }
-            redraw |= self.map.set_speeds(crate::map::Speeds {
-                corner: settings.committed.speeds,
-                rates: self
-                    .connections
-                    .borrow()
-                    .as_ref()
-                    .and_then(|publication| publication.snapshot.rates),
+            let rates = self.connections.borrow().as_ref().and_then(|publication| {
+                let snapshot = &publication.snapshot;
+                // A measurement that takes over has no speeds at first. The ones
+                // from before stay, so the numbers don't jump.
+                let starts = snapshot.coverage == Coverage::WarmingUp;
+                snapshot
+                    .rates
+                    .or_else(|| self.map.rates().filter(|_| starts))
             });
+            redraw |= self.map.set_rates(rates);
             if self.collection_allowed.get()
                 && !self.wake.get().is_invalid()
                 && let Err(error) = self
@@ -514,13 +520,14 @@ impl Application {
                     .borrow_mut()
                     .start_connections(highlight, self.wake.get())
             {
-                *self.status.borrow_mut() =
-                    format!("Could not start connection collection: {error}");
+                *self.status.borrow_mut() = format!("The connections couldn't be read: {error}");
             }
         }
+        self.complete_cities();
+        self.check_cities(now);
+        redraw |= self.map.set_note(&self.city_status().unwrap_or_default());
         self.prepare_scene();
         self.refresh_presentation(redraw);
-        self.refresh_settings();
     }
 
     fn refresh_presentation(&self, redraw: bool) {
@@ -543,24 +550,19 @@ impl Application {
     }
 
     fn accept_world(&self, world: Arc<World>) {
-        let countries = world.countries.len();
         self.map.set_world(world);
-        *self.status.borrow_mut() =
-            format!("{countries} countries loaded. Starting connection collection…");
+        *self.status.borrow_mut() = "Looking for connections…".into();
     }
 
     pub fn prepare_scene(&self) {
         let Some(world) = self.map.world() else {
             return;
         };
-        let Some((snapshot, sampled, names)) =
-            self.connections.borrow().as_ref().map(|publication| {
-                (
-                    Arc::clone(&publication.snapshot),
-                    publication.sampled,
-                    Arc::clone(&publication.names),
-                )
-            })
+        let Some((snapshot, sampled)) = self
+            .connections
+            .borrow()
+            .as_ref()
+            .map(|publication| (Arc::clone(&publication.snapshot), publication.sampled))
         else {
             return;
         };
@@ -572,15 +574,19 @@ impl Application {
         else {
             return;
         };
-        let viewport = self.map.viewport();
+        self.map.settle();
+        let shown = self.map.shown();
+        let scale = self.map.fitted_scale();
+        let meridian = self.map.viewport().meridian;
         let cities = self.settings.borrow().committed.detail == settings::Detail::Cities;
         let key = SceneKey {
             snapshot: Arc::as_ptr(&snapshot) as usize,
             world: Arc::as_ptr(&world) as usize,
             version,
             cities,
-            meridian: viewport.meridian,
-            scale: viewport.scale,
+            meridian,
+            scale,
+            shown,
         };
         if self.scene.get() == Some(key) {
             return;
@@ -589,13 +595,14 @@ impl Application {
         let result = self.work.borrow_mut().prepare_scene(
             work::scene::Request {
                 id,
+                source: self.connection_generation.get(),
                 world,
                 snapshot,
                 sampled,
-                names,
                 cities,
-                meridian: viewport.meridian,
-                scale: viewport.scale,
+                meridian,
+                scale,
+                shown,
                 version,
             },
             self.wake.get(),
@@ -605,131 +612,150 @@ impl Application {
                 self.scene.set(Some(key));
                 self.scene_generation.set(id);
             }
-            Err(error) => *self.status.borrow_mut() = format!("Could not prepare the map: {error}"),
+            Err(error) => {
+                *self.status.borrow_mut() = format!("The map couldn't be updated: {error}")
+            }
         }
     }
 
     pub fn status(&self) -> String {
         let mut status = self.status.borrow().clone();
-        if let Some(error) = &self.settings.borrow().error {
-            status.push_str(&format!(" {error}"));
+        match &*self.capture.borrow() {
+            CaptureRequest::Requesting => status.push_str(" Waiting for administrator permission…"),
+            CaptureRequest::Connecting => status.push_str(" Starting to measure speeds…"),
+            CaptureRequest::Idle => {}
         }
-        if let Some(publication) = self.connections.borrow().as_ref() {
-            let current = self.scene.get().is_some_and(|key| {
-                key.snapshot == Arc::as_ptr(&publication.snapshot) as usize
-                    && self
-                        .locations
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|report| report.version == key.version)
-            });
-            if current && self.presented_scene.get() == Some(self.scene_generation.get()) {
-                let unlocated = self.map.unlocated();
-                let located = publication
-                    .snapshot
-                    .observations
-                    .len()
-                    .saturating_sub(unlocated);
-                status.push_str(&format!(" {located} located; {unlocated} unmapped."));
+        if self.connections.borrow().is_some() {
+            if let Some((located, unlocated)) = self.location_counts() {
+                status.push_str(&format!(
+                    " {located} on the map, {unlocated} without a location."
+                ));
+                if let Some(traffic) = self.map.traffic() {
+                    status.push_str(&format!(" {traffic}."));
+                }
             } else {
-                status.push_str(" Locations updating.");
+                status.push_str(" Finding locations…");
             }
+        }
+        if let Some(usage) = self.map.usage() {
+            status.push_str(&format!(" {usage}."));
         }
         status.push(' ');
         status.push_str(&self.origin_status());
         if let Some(report) = &*self.locations.borrow() {
-            match &report.country {
-                Availability::Missing => status.push_str(" Country data is missing."),
-                Availability::Failed(error) => {
-                    status.push_str(&format!(" Country data unavailable: {error}"))
-                }
-                Availability::Ready { .. } => {}
-            }
-            match &report.city {
-                Availability::Ready { built } => {
-                    status.push_str(&format!(" City data ready ({built})."))
+            match &report.cities {
+                Availability::Ready { month, .. } => {
+                    status.push_str(&format!(" City data is from {month}."))
                 }
                 Availability::Failed(error) => {
-                    status.push_str(&format!(" City data unavailable: {error}"))
+                    status.push_str(&format!(" City data couldn't be read: {error}"))
                 }
-                Availability::Missing => {}
+                Availability::Missing => {
+                    status.push_str(" The map shows countries until city data arrives.")
+                }
             }
         }
-        if let Some(description) = self.inspection_description() {
+        if let Some(description) = self.pointed_description() {
             status = format!("{description}. {status}");
         }
         self.city_status()
-            .map(|city| format!("{city} {status}"))
+            .map(|city| format!("{city}. {status}"))
             .unwrap_or(status)
     }
 
-    pub fn paint_map(&self, width: u32, height: u32, dpi: u32) -> Result<crate::map::Frame> {
-        let inspection = self.inspection.borrow().clone();
-        self.map.paint(width, height, dpi, inspection)
+    pub fn paint_map(&self, width: u32, height: u32, dpi: u32) -> Result<Frame> {
+        self.settle_map();
+        let pointed = self.pointed.borrow().clone();
+        self.map.paint(width, height, dpi, pointed)
     }
 
-    pub fn inspection_description(&self) -> Option<String> {
-        self.map.describe(&self.inspection.borrow())
+    /// Draws the map on its desktop window. The speeds go to the top there,
+    /// because notifications and the icon's menu use the bottom of the screen.
+    pub fn paint_desktop(&self, window: HWND, width: u32, height: u32, dpi: u32) -> Result<Frame> {
+        self.settle_map();
+        self.map
+            .paint_surface(window, width, height, dpi, SpeedCorner::Top)
     }
 
-    fn reconcile_inspection(&self) {
-        let mut inspection = self.inspection.borrow_mut();
-        if inspection
-            .pointed
-            .as_ref()
-            .is_some_and(|key| self.map.place(key).is_none())
-        {
-            inspection.pointed = None;
-        }
-        if inspection
-            .selected
-            .as_ref()
-            .is_some_and(|place| !self.map.has_place(place))
-        {
-            inspection.selected = None;
+    fn settle_map(&self) {
+        if self.map.settle() {
+            self.prepare_scene();
         }
     }
 
-    pub fn hover_map(&self, position: Option<windows_numerics::Vector2>) {
-        let mut inspection = self.inspection.borrow().clone();
-        inspection.pointed = position.and_then(|point| self.map.hit(point));
-        self.set_inspection(inspection);
+    /// The facts of the pointed place, and where it is on the map in DIPs.
+    pub fn pointed(&self) -> Option<(crate::map::model::Facts, windows_numerics::Vector2)> {
+        self.map.pointed(self.pointed.borrow().as_ref()?)
     }
 
-    pub fn choose_map(&self, position: windows_numerics::Vector2) {
-        let pointed = self.map.hit(position);
-        let selected = pointed.as_ref().and_then(|key| self.map.place(key));
-        self.exploration_filter.replace(selected.clone());
-        self.exploration_requested.set(selected.is_some());
-        self.set_inspection(Inspection { pointed, selected });
+    /// Whether the elevated collector measures the whole PC.
+    pub fn capturing(&self) -> bool {
+        matches!(self.connection_source.get(), Some(work::Source::Broker(_)))
+            || self
+                .connections
+                .borrow()
+                .as_ref()
+                .is_some_and(|publication| publication.snapshot.coverage == Coverage::Complete)
+    }
+
+    /// Whether the capture neither runs nor starts now.
+    pub fn can_capture(&self) -> bool {
+        matches!(*self.capture.borrow(), CaptureRequest::Idle) && !self.capturing()
+    }
+
+    /// Whether Windows keeps the traffic of each connection from NetMap until an
+    /// administrator allows the capture.
+    pub fn restricted(&self) -> bool {
+        self.connections
+            .borrow()
+            .as_ref()
+            .is_some_and(|publication| publication.snapshot.coverage == Coverage::Restricted)
+    }
+
+    /// What went wrong since the last call, oldest first.
+    pub fn take_problems(&self) -> Vec<Problem> {
+        self.problems.take()
+    }
+
+    fn report(&self, problem: Problem) {
+        self.problems.borrow_mut().push(problem);
         self.refresh_presentation(false);
     }
 
-    fn set_inspection(&self, inspection: Inspection) {
-        {
-            let mut current = self.inspection.borrow_mut();
-            if *current == inspection {
-                return;
-            }
-            *current = inspection;
+    fn capture_failed(&self, error: &str) {
+        self.report(Problem {
+            title: "The traffic of each connection isn't shown",
+            text: format!("{error}\nTo try again, open the menu and select {MEASURE_CONNECTIONS}."),
+        });
+    }
+
+    fn city_failed(&self, error: &str) {
+        self.report(Problem {
+            title: "City data couldn't be downloaded",
+            text: format!("{error}\nTo try again, open the menu and select {UPDATE_CITIES}."),
+        });
+    }
+
+    pub fn pointed_description(&self) -> Option<String> {
+        self.map.describe(self.pointed.borrow().as_ref()?)
+    }
+
+    fn reconcile_pointed(&self) {
+        self.pointed
+            .borrow_mut()
+            .take_if(|key| !self.map.holds(key));
+    }
+
+    pub fn hover_map(&self, position: Option<windows_numerics::Vector2>) {
+        self.set_pointed(position.and_then(|point| self.map.hit(point)));
+    }
+
+    fn set_pointed(&self, pointed: Option<DestinationKey>) {
+        if *self.pointed.borrow() == pointed {
+            return;
         }
+        self.pointed.replace(pointed);
         self.refresh_presentation(true);
-    }
-
-    pub fn clear_inspection(&self) {
-        let filtered = self.exploration_filter.take().is_some();
-        self.set_inspection(Inspection::default());
-        if filtered {
-            self.refresh_presentation(false);
-        }
-    }
-
-    pub fn exploration_rows(&self) -> Option<Arc<exploration::Rows>> {
-        self.exploration_rows.borrow().clone()
-    }
-
-    pub(crate) fn retire_rows(&self, rows: Arc<exploration::Rows>) {
-        self.work.borrow().retire_rows(rows);
     }
 
     fn present_model(
@@ -741,37 +767,6 @@ impl Application {
         let (changed, previous) = self.map.set_model(model, at, sampled);
         self.work.borrow().retire_model(previous);
         changed
-    }
-
-    pub fn selected_place(&self) -> Option<crate::map::model::Place> {
-        self.inspection.borrow().selected.clone()
-    }
-
-    pub fn reconcile_row_place(&self, selected: Option<crate::map::model::Place>) {
-        if self.selected_place() != selected {
-            let mut inspection = self.inspection.borrow().clone();
-            inspection.selected = selected;
-            self.set_inspection(inspection);
-        }
-    }
-
-    pub fn select_place(&self, selected: Option<crate::map::model::Place>) {
-        self.set_inspection(Inspection {
-            pointed: None,
-            selected,
-        });
-    }
-
-    pub fn exploration_filter(&self) -> Option<crate::map::model::Place> {
-        self.exploration_filter.borrow().clone()
-    }
-
-    pub fn take_exploration_request(&self) -> bool {
-        self.exploration_requested.replace(false)
-    }
-
-    pub fn take_source_reset(&self) -> bool {
-        self.source_reset.replace(false)
     }
 
     pub fn discover_desktop(&self) {
@@ -810,143 +805,142 @@ impl Application {
         self.desktop_result.take()
     }
 
-    pub fn inspect_next(&self, backwards: bool) -> Update {
-        let next = self.map.cycle(&self.inspection.borrow(), backwards);
+    pub fn point_next(&self, backwards: bool) -> Update {
+        let next = self.map.cycle(self.pointed.borrow().as_ref(), backwards);
         let Some(next) = next else {
             return Update {
                 changed: false,
                 capture: crate::map::Capture::Keep,
             };
         };
-        self.set_inspection(Inspection {
-            selected: self.map.place(&next),
-            pointed: Some(next.clone()),
-        });
+        self.set_pointed(Some(next.clone()));
         self.map.reveal(&next)
     }
 
-    pub fn zoom_inspection(&self, steps: f64) -> Update {
-        self.map.zoom_inspection(&self.inspection.borrow(), steps)
+    pub fn zoom_pointed(&self, steps: f64) -> Update {
+        self.map.zoom_pointed(self.pointed.borrow().as_ref(), steps)
     }
 
-    pub fn desktop_monitors(&self) -> Vec<(String, bool)> {
-        self.monitors.borrow().clone()
-    }
-
-    pub fn screen_saver_status(&self) -> String {
-        self.saver_status.borrow().clone()
-    }
-
-    pub fn start_capture(&self) {
-        if self.capture_pending.get() {
+    /// Starts to measure speeds. `ask` lets Windows show its administrator prompt.
+    pub fn start_capture(&self, ask: bool) {
+        if !self.can_capture() {
             return;
         }
-        let result = self.work.borrow_mut().start_capture(self.wake.get());
+        let owner = self.presentation.get().unwrap_or(self.wake.get());
+        let result = self
+            .work
+            .borrow_mut()
+            .start_capture(self.wake.get(), owner, ask);
         match result {
             Ok(()) => {
-                self.capture_pending.set(true);
-                self.status
-                    .replace("Requesting permission for whole-PC collection…".into());
+                self.capture.replace(CaptureRequest::Requesting);
             }
             Err(error) => {
-                self.status.replace(error.to_string());
+                self.capture.replace(CaptureRequest::Idle);
+                self.capture_failed(&error.to_string());
             }
         }
         self.refresh_presentation(false);
     }
 
-    pub fn screen_saver_action(&self, action: settings::SaverAction) {
-        if self.saver_pending.get() {
-            return;
-        }
-        let result = self
-            .work
-            .borrow_mut()
-            .screen_saver_action(action, self.wake.get());
-        match result {
-            Ok(()) => {
-                self.saver_pending.set(true);
-                self.saver_status
-                    .replace("Opening the requested Windows command…".into());
-            }
-            Err(error) => {
-                self.saver_status.replace(error.to_string());
-            }
-        }
-        self.refresh_settings();
-    }
-
+    /// What the map says about the city data; nothing while it is there.
     pub fn city_status(&self) -> Option<String> {
         match &*self.city.borrow() {
-            City::Idle => None,
-            City::Failed(error) => Some(format!("City data: {error}.")),
-            City::Running { phase, .. } => Some(match phase {
-                Phase::Downloading { bytes, total } => format!(
-                    "Downloading city data: {:.1} MiB{}.",
-                    *bytes as f64 / 1048576.0,
-                    total
-                        .map(|total| format!(" of {:.1} MiB", total as f64 / 1048576.0))
-                        .unwrap_or_default()
-                ),
-                Phase::Unpacking { bytes } => {
-                    format!("Unpacking city data: {:.1} MiB.", *bytes as f64 / 1048576.0)
-                }
-                Phase::Validating => "Validating city data…".into(),
-                Phase::Installing => "Installing city data…".into(),
-            }),
+            City::Running(Phase::Downloading {
+                bytes,
+                total: Some(total),
+            }) => Some(format!(
+                "Getting city data · {}%",
+                bytes * 100 / (*total).max(1)
+            )),
+            City::Running(Phase::Downloading { total: None, .. }) => {
+                Some("Getting city data".into())
+            }
+            City::Running(_) => Some("Preparing city data".into()),
+            City::Idle | City::Failed => None,
         }
+    }
+
+    /// The month of the city data in use.
+    fn city_month(&self) -> Option<Box<str>> {
+        match &self.locations.borrow().as_ref()?.cities {
+            Availability::Ready { month } => Some(month.clone()),
+            _ => None,
+        }
+    }
+
+    fn has_cities(&self) -> bool {
+        self.city_month().is_some()
     }
 
     pub fn can_download_city(&self) -> bool {
-        self.locations.borrow().is_some() && !matches!(*self.city.borrow(), City::Running { .. })
+        self.locations.borrow().is_some() && !matches!(*self.city.borrow(), City::Running(_))
     }
 
-    pub fn can_cancel_city(&self) -> bool {
-        matches!(
-            *self.city.borrow(),
-            City::Running {
-                phase: Phase::Downloading { .. } | Phase::Unpacking { .. } | Phase::Validating,
-                ..
-            }
-        )
+    /// Whether there is city data to get: any while there is none, and then only
+    /// newer data.
+    pub fn can_update_city(&self) -> bool {
+        let month = self.city_month();
+        self.can_download_city() && (month.is_none() || *self.outdated_cities.borrow() == month)
     }
 
-    pub fn city_available(&self) -> bool {
-        self.locations
-            .borrow()
-            .as_ref()
-            .is_some_and(|report| matches!(report.city, Availability::Ready { .. }))
+    /// Asks the server for newer city data, once an hour while the calendar
+    /// allows some and none is known.
+    fn check_cities(&self, now: Instant) {
+        const PAUSE: Duration = Duration::from_hours(1);
+        let Some(month) = self.city_month() else {
+            return;
+        };
+        let recent = |checked| now.saturating_duration_since(checked) < PAUSE;
+        if !self.completes_cities.get()
+            || self.outdated_cities.borrow().as_ref() == Some(&month)
+            || self.cities_checked.get().is_some_and(recent)
+            || !dataset::may_be_newer(&month)
+        {
+            return;
+        }
+        self.cities_checked.set(Some(now));
+        // Without a free worker, it asks an hour later.
+        let _ = self.work.borrow_mut().check_city(month, self.wake.get());
+    }
+
+    /// Lets NetMap get missing city data by itself, now and after a failure
+    /// when the network changes.
+    pub fn allow_city_download(&self) {
+        self.completes_cities.set(true);
+    }
+
+    fn complete_cities(&self) {
+        if self.completes_cities.get()
+            && self.can_download_city()
+            && !self.has_cities()
+            && matches!(*self.city.borrow(), City::Idle)
+        {
+            self.download_city();
+        }
     }
 
     pub fn download_city(&self) {
         if !self.can_download_city() {
             return;
         }
-        let id = self.city_generation.get() + 1;
-        self.city_generation.set(id);
         let result = data_directory().and_then(|directory| {
             self.work
                 .borrow_mut()
-                .download_city(id, directory, self.wake.get())
+                .download_city(directory, self.wake.get())
         });
         self.city.replace(match result {
-            Ok(()) => City::Running {
-                id,
-                phase: Phase::Downloading {
-                    bytes: 0,
-                    total: None,
-                },
-            },
-            Err(error) => City::Failed(error.to_string()),
+            Ok(()) => City::Running(Phase::Downloading {
+                bytes: 0,
+                total: None,
+            }),
+            Err(error) => {
+                self.city_failed(&error.to_string());
+                City::Failed
+            }
         });
-        self.refresh_presentation(false);
-        self.refresh_settings();
-    }
-
-    pub fn cancel_city(&self) {
-        if self.can_cancel_city() {
-            self.work.borrow().cancel_city();
-        }
+        let redraw = self.map.set_note(&self.city_status().unwrap_or_default());
+        self.refresh_presentation(redraw);
     }
 
     pub fn cancel_work(&self) {
@@ -975,7 +969,7 @@ impl Application {
         let point = self.origin.borrow().point(world.as_deref());
         let update = self.map.set_origin(point);
         if update.changed {
-            self.inspection.borrow_mut().pointed = None;
+            self.pointed.take();
         }
         let deadline = self.origin.borrow().deadline();
         self.arm_origin(deadline);
@@ -1016,31 +1010,10 @@ impl Application {
         self.origin.borrow_mut().tick(now);
         let redraw = self.reconcile_origin(now);
         self.refresh_presentation(redraw);
-        self.refresh_settings();
     }
 
     pub fn preferences(&self) -> settings::Settings {
         self.settings.borrow().clone()
-    }
-
-    pub fn can_choose_detail(&self, detail: settings::Detail) -> bool {
-        let settings = self.settings.borrow();
-        matches!(settings.phase, settings::Phase::Ready)
-            && !self.work.borrow().retired()
-            && (detail == settings::Detail::Countries
-                || self.city_available()
-                || settings.committed.detail == detail)
-    }
-
-    pub fn choose_detail(&self, detail: settings::Detail) {
-        if !self.can_choose_detail(detail) {
-            return;
-        }
-        let mut desired = self.settings.borrow().committed.clone();
-        if desired.detail != detail {
-            desired.detail = detail;
-            self.save_preferences(desired);
-        }
     }
 
     pub fn take_window_placement(&self) -> Option<Option<placement::Placement>> {
@@ -1065,69 +1038,37 @@ impl Application {
         });
         if let Err(error) = result {
             self.status
-                .replace(format!("Window placement could not be saved: {error}"));
+                .replace(format!("The window's place couldn't be saved: {error}"));
         }
     }
 
-    pub fn save_preferences(&self, desired: settings::Preferences) -> Option<u64> {
-        let previous = self.settings.borrow().committed.clone();
-        if settings::Draft::from(&desired)
-            .validate(self.city_available(), &previous)
-            .is_err()
-        {
-            return None;
-        }
-        let id = self.settings.borrow_mut().begin_save(desired.clone())?;
+    /// Saves the changes, after a save that already runs.
+    pub fn change_preferences(&self, changes: impl IntoIterator<Item = settings::Change>) {
+        self.settings.borrow_mut().change(changes);
+        self.save_changes();
+    }
+
+    fn save_changes(&self) {
+        let changes = self.settings.borrow_mut().begin_save();
+        let Some(changes) = changes else {
+            return;
+        };
         let result = data_directory().and_then(|directory| {
-            self.work.borrow_mut().save_preferences(
-                id,
-                directory,
-                previous,
-                desired,
-                self.wake.get(),
-            )
+            self.work
+                .borrow_mut()
+                .change_preferences(directory, changes, self.wake.get())
         });
         if let Err(error) = result {
-            self.settings.borrow_mut().saved(id, Err(error));
-        }
-        self.refresh_settings();
-        Some(id)
-    }
-
-    fn refresh_settings(&self) {
-        if let Some((id, window)) = self.settings_dialog.get() {
-            // SAFETY: The modal dialog registers and retires this borrowed HWND
-            // on the UI thread; identity rejects messages after handle reuse.
-            unsafe {
-                let _ = PostMessageW(
-                    Some(window),
-                    settings::REFRESH,
-                    WPARAM(id as usize),
-                    LPARAM(0),
-                );
-            }
+            self.preferences_saved(Err(error));
         }
     }
 
-    pub fn location_status(&self) -> String {
-        let describe = |name, availability: &Availability| match availability {
-            Availability::Missing => format!("{name} data is not installed."),
-            Availability::Ready { built } => {
-                format!("{name} data: {built}. DB-IP Lite, CC BY 4.0.")
-            }
-            Availability::Failed(error) => format!("{name} data unavailable: {error}"),
-        };
-        self.locations
-            .borrow()
-            .as_ref()
-            .map(|report| {
-                format!(
-                    "{}\r\n{}",
-                    describe("Country", &report.country),
-                    describe("City", &report.city)
-                )
-            })
-            .unwrap_or_else(|| "Loading location data…".into())
+    fn preferences_saved(&self, result: std::io::Result<settings::Preferences>) {
+        let saved = self.settings.borrow_mut().saved(result);
+        if let Err(problem) = saved {
+            self.report(problem);
+        }
+        self.save_changes();
     }
 }
 
@@ -1142,7 +1083,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn origin_transitions_clear_hover_and_preserve_place_selection() {
+    fn origin_transitions_clear_the_pointed_place() {
         use crate::{
             connections::*,
             geography::Point,
@@ -1163,16 +1104,18 @@ mod tests {
         let observation = Observation {
             id: ObservationId(1),
             tuple: Tuple {
-                process: ProcessId {
+                process: Some(ProcessId {
                     pid: 1,
                     generation: 1,
-                },
+                }),
                 local: Endpoint::new("127.0.0.1:1".parse().unwrap()),
                 remote: Endpoint::new("8.8.8.8:443".parse().unwrap()),
             },
             life: Life::Tcp(TcpState::Established),
             introduced: Duration::ZERO,
             bytes: Bytes::default(),
+            total_bytes: Bytes::default(),
+            process_bytes: Bytes::default(),
             rates: None,
         };
         let model = Model::arrange(
@@ -1185,37 +1128,67 @@ mod tests {
             0.0,
             1.0,
         );
-        let selected = model.groups[0].place.clone();
         for longitude in [20.0, -40.0] {
-            *app.inspection.borrow_mut() = Inspection {
-                pointed: Some(model.destinations[0].key.clone()),
-                selected: Some(selected.clone()),
-            };
-            app.origin.borrow_mut().configure(
-                settings::Origin::Manual(Point {
-                    latitude: 50.0,
-                    longitude,
-                }),
-                Instant::now(),
-            );
+            app.pointed
+                .replace(Some(model.destinations[0].landing.key.clone()));
+            app.origin.borrow_mut().fixed = Some(Point {
+                latitude: 50.0,
+                longitude,
+            });
             assert!(app.reconcile_origin(Instant::now()));
-            assert!(app.inspection.borrow().pointed.is_none());
-            assert_eq!(app.inspection.borrow().selected.as_ref(), Some(&selected));
+            assert!(app.pointed.borrow().is_none());
         }
         app.cancel_work();
     }
 
     #[test]
-    fn dataset_status_survives_the_end_of_cancel_eligibility() {
+    fn the_map_and_the_menu_say_what_the_city_data_needs() {
         let app = Application::new();
-        app.city.replace(City::Running {
-            id: 1,
-            phase: Phase::Installing,
+        assert!(!app.can_update_city());
+        let report = |cities| {
+            app.locations.replace(Some(Report { version: 1, cities }));
+        };
+        report(Availability::Missing);
+        assert!(app.can_update_city());
+        app.city.replace(City::Running(Phase::Downloading {
+            bytes: 45,
+            total: Some(100),
+        }));
+        assert!(!app.can_update_city());
+        assert_eq!(app.city_status().unwrap(), "Getting city data · 45%");
+        app.accept_reply(
+            work::Reply::CityFinished(Err(DatasetError::File(std::io::Error::other(
+                "Disk is full",
+            )))),
+            Instant::now(),
+        );
+        assert!(app.can_update_city());
+        assert_eq!(app.city_status(), None);
+        // The person hears of each problem once, also when another follows it.
+        app.accept_reply(
+            work::Reply::World(Err(std::io::Error::other("It is damaged."))),
+            Instant::now(),
+        );
+        let problems = app.take_problems();
+        assert_eq!(
+            problems[0].text,
+            "Disk is full\nTo try again, open the menu and select Update city data."
+        );
+        assert_eq!(problems[1].title, "The map couldn't be loaded");
+        assert!(app.take_problems().is_empty());
+
+        // An update that fails leaves the old data in use.
+        report(Availability::Ready {
+            month: "2024-10".into(),
         });
-        assert!(!app.can_cancel_city());
-        assert!(app.city_status().is_some());
-        app.city.replace(City::Failed("Disk is full".into()));
-        assert!(!app.can_cancel_city());
-        assert!(app.city_status().unwrap().contains("Disk is full"));
+        assert!(!app.can_update_city());
+        app.accept_reply(work::Reply::CityOutdated("2024-10".into()), Instant::now());
+        assert!(app.can_update_city());
+        assert_eq!(app.city_status(), None);
+        // An update that arrived answers what the server said about the old data.
+        report(Availability::Ready {
+            month: "2026-12".into(),
+        });
+        assert!(!app.can_update_city());
     }
 }

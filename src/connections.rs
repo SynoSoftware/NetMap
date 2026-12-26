@@ -1,3 +1,4 @@
+mod adapters;
 mod collector;
 pub(crate) mod etw;
 mod model;

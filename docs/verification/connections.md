@@ -300,6 +300,78 @@ all failed runs without treating them as a complete pass. The user requests
 minimal screen disruption, so the remaining visible journey waits for an
 announced attended batch.
 
+Unattended follow-up keeps one retirement queue across the fixture restart,
+with its registered thread transferred to the continuing Work owner. A second
+queue could hold a duplicate guard for a still-accepted allocation and leave
+both queues waiting for uniqueness. The helper now shares the original sender/
+receiver authority and removes its obsolete fallible return. This is cfg(test)
+only; product A461327D is unchanged. Formatting/all-targets Release Clippy pass.
+Preserved 70876E40 covers off-screen rendering and 107 ordinary tests before this
+last helper correction; do not use it as broker-fix evidence.
+
+The user subsequently authorizes UAC. Final optimized fixture 6B152D32, preserved
+with its PDB in `V:/temp/netmap-broker-final-20261024/`, includes the single-queue
+correction and passes 107 ordinary tests, with 27 native opt-ins ignored. Runs
+h/i stop before any collector starts: elevated logman inventory respectively
+times out or returns nonzero. Ordinary read-only probes complete with exit zero
+in 107/193 ms, including the isolated profile. The wrapper keeps the original
+five-second bound and now retains inventory stdout/stderr and reports its exit
+status instead of discarding failure diagnostics.
+
+Run `V:/temp/netmap-native-broker-20261024-j/` uses packaged A461327D and test
+6B152D32. Its preserved result proves measured RX/TX (65,536/131,072 bytes) and
+rates in all nine native ListView cells, the real production window's Capture
+complete status, rejected ordinary write access and successful paused phase
+with the original selection retained. Inventory completes normally. The actual
+saver exits during its subscriber-only phase; its empty stderr does not establish
+the dismissal cause. Replacement-source, selection-clearance and finish phases
+are therefore untested in this run. The viewer reports Host retirement during
+failure cleanup. Collector 1 exits naturally with code zero; collector 2 never
+starts, and no owned processes remain. The full journey is still incomplete;
+no further visible retry is launched in this batch.
+
+Offline tracing confirms the saver deliberately dismisses on input or
+WM_ACTIVATEAPP deactivation. The wrapper had closed another visible ordinary
+product window after saver startup. It now closes that window first, while the
+measured native fixture retains the subscription, then starts the saver and
+pauses the fixture. This removes a possible activation disturbance without
+changing the eleven-second saver-only or five-second final-client grace checks.
+The revised order has not run natively and is not evidence of the last dismissal's
+cause. It checks the production ordinary subscriber before the saver, with the
+ordinary native fixture bridging their lifetimes; it does not newly prove
+simultaneous production ordinary-window/saver presentation. Wrapper parsing and
+diff checks pass; neither a Rust rebuild nor another review round is needed for
+this script-only ordering correction. Preserve run j unchanged.
+
+The subsequent corrected attempt k remains at Windows consent; no elevated
+supervisor or collector is observed. Lead creates the wrapper's existing stop
+marker and terminates only its verified ordinary wrapper PID/creation/command
+identity, so late consent cannot start its collector sequence. The exec handle
+then terminates. `consent-wait-stopped.json` records this launcher outcome,
+separately from native acceptance; no replacement prompt is launched. The
+corrected full broker journey still has no passing result.
+
+Final-release run l uses product D38B1074 and test A026FE47. It reaches measured
+native rows and the retained-selection paused phase; the saver exits zero before
+eleven-second survival, aborting replacement checks under the old wrapper flow.
+The wrapper now preserves that saver failure while continuing independent
+source checks, and records its actual exit time/code instead of treating early
+dismissal as an exception that prevents the remaining evidence.
+
+Run `V:/temp/netmap-native-broker-20261024-m/` then completes the full source
+sequence on the same final artifacts: measured → paused → reconnected → finished.
+The native row contains 49,152 received / 98,304 sent bytes and positive rates in
+all nine verified cells. The original exact selection survives the pause, then
+clears on the new authenticated source epoch; complete replacement coverage
+arrives. Both epoch sequence records run from 1 through 2 with count two and no
+invalid sequence state. The fixture and both elevated collectors exit naturally
+with code zero, and the supervisor exits. `BrokerSourcePassed=true` records
+those completed source requirements. The saver exits zero before its survival
+interval, so `SaverOnlyCompleted=false` and overall `Passed=false` preserve that
+distinct incomplete requirement; the cause of dismissal is not established.
+No further elevation is launched. The earlier run f's 11.08-second saver-only
+observation remains separately scoped to its recorded artifacts.
+
 Prove the implemented process lifecycle/rundown correlation alongside the current
 census, using the owned ETW source and raw-QPC epoch described in
 [native source evidence](native-source.md). Resolve scoped-event uncertainty

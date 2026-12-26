@@ -3,8 +3,8 @@
 use super::*;
 use crate::{
     connections::{
-        Bytes, Counts, Endpoint, Life, Observation, ObservationId, ProcessId, Snapshot, TcpState,
-        Tuple, Window,
+        Bytes, Counts, Endpoint, Life, Observation, ObservationId, Process, ProcessId, Snapshot,
+        TcpState, Tuple, Window,
     },
     geography::Point,
     geolocation::Location,
@@ -73,6 +73,10 @@ pub(crate) fn origin_point(app: &Application) -> Option<Point> {
     app.origin.borrow().point(app.map.world().as_deref())
 }
 
+pub(crate) fn city_failed(app: &Application) -> bool {
+    matches!(*app.city.borrow(), City::Failed)
+}
+
 /// Supply a controlled discovery answer without submitting public HTTP. Lookup,
 /// origin reconciliation and scene preparation then use the ordinary owners.
 pub(crate) fn seed_local_origin(
@@ -80,14 +84,11 @@ pub(crate) fn seed_local_origin(
     address: std::net::IpAddr,
 ) -> Result<origin::Request> {
     let now = Instant::now();
-    {
-        let mut settings = app.settings.borrow_mut();
-        settings.committed.origin = settings::Origin::Automatic;
-        settings.committed.detail = settings::Detail::Cities;
-    }
+    app.settings.borrow_mut().committed.detail = settings::Detail::Cities;
     let request = {
         let mut origin = app.origin.borrow_mut();
-        origin.configure(settings::Origin::Automatic, now);
+        origin.fixed = None;
+        origin.discover(now);
         let Some(origin::Request::Discover { id }) = origin.request() else {
             return Err(Error::new(
                 E_FAIL,
@@ -118,16 +119,8 @@ pub(crate) fn sample_anchor(app: &Application) -> Option<(Duration, Instant)> {
 }
 
 pub(crate) fn set_origin(app: &Application, point: Option<Point>) -> bool {
-    let now = Instant::now();
-    match point {
-        Some(point) => {
-            let choice = settings::Origin::Manual(point);
-            app.settings.borrow_mut().committed.origin = choice;
-            app.origin.borrow_mut().configure(choice, now);
-        }
-        None => app.origin.borrow_mut().preferences_failed(),
-    }
-    app.reconcile_origin(now)
+    app.origin.borrow_mut().fixed = point;
+    app.reconcile_origin(Instant::now())
 }
 
 pub(crate) fn set_highlight(app: &Application, bright: Duration, fade: Duration) {
@@ -142,16 +135,17 @@ pub(crate) fn set_highlight(app: &Application, bright: Duration, fade: Duration)
 pub(crate) fn run() -> Result<()> {
     let app = Rc::new(Application::new());
     app.collection_allowed.set(false);
-    app.placement.replace(placement::Restore::Ready(None));
-    let origin = settings::Origin::Manual(Point {
+    // Native journeys opt into showing their own window when required. Feed
+    // refreshes must not show a deliberately hidden fixture through restoration.
+    app.placement.replace(placement::Restore::Applied);
+    app.settings
+        .borrow_mut()
+        .loaded(Ok(settings::Preferences::default()))
+        .map_err(|problem| Error::new(E_FAIL, problem.text))?;
+    app.origin.borrow_mut().fixed = Some(Point {
         latitude: 0.0,
         longitude: 0.0,
     });
-    app.settings.borrow_mut().loaded(Ok(settings::Preferences {
-        origin,
-        ..Default::default()
-    }));
-    app.origin.borrow_mut().configure(origin, Instant::now());
     // Setup precedes Host/endpoint creation. No file I/O runs in a UI callback,
     // and no extra asset is embedded in the resource-measurement executable.
     {
@@ -168,7 +162,7 @@ pub(crate) fn run() -> Result<()> {
         .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
     let endpoint = work::Endpoint::new(&app)?;
     app.wake.set(endpoint.window());
-    let result = host::run(Rc::clone(&app));
+    let result = host::run(Rc::clone(&app), false);
     app.finish();
     drop(endpoint);
     result
@@ -210,13 +204,15 @@ pub(crate) fn observations() -> Vec<Observation> {
     .map(|(id, pid, port, remote, life)| Observation {
         id: ObservationId(id),
         tuple: Tuple {
-            process: ProcessId { pid, generation: 1 },
+            process: Some(ProcessId { pid, generation: 1 }),
             local: Endpoint::new(format!("192.0.2.1:{port}").parse().unwrap()),
             remote: Endpoint::new(remote.parse().unwrap()),
         },
         life,
         introduced: Duration::from_secs(100),
         bytes: Bytes::default(),
+        total_bytes: Bytes::default(),
+        process_bytes: Bytes::default(),
         rates: None,
     })
     .collect()
@@ -227,16 +223,21 @@ pub(crate) fn facts(
     observations: Vec<Observation>,
     at: u64,
     source: u64,
-    previous: Option<&exploration::Rows>,
 ) -> Arc<Snapshot> {
-    let names: Arc<HashMap<_, _>> = Arc::new(
+    let processes: Arc<HashMap<_, _>> = Arc::new(
         observations
             .iter()
-            .map(|observation| {
-                (
-                    observation.tuple.process,
-                    format!("fixture-{}.exe", observation.tuple.process.pid).into_boxed_str(),
-                )
+            .filter_map(|observation| {
+                let process = observation.tuple.process?;
+                Some((
+                    process,
+                    Process {
+                        name: Some(format!("fixture-{}.exe", process.pid).into_boxed_str()),
+                        created: None,
+                        path: None,
+                        parent: None,
+                    },
+                ))
             })
             .collect(),
     );
@@ -272,9 +273,6 @@ pub(crate) fn facts(
         rates: None,
         ambiguous_events: 0,
     });
-    let rows = Arc::new(exploration::Rows::prepare_pending(
-        &snapshot, &names, previous,
-    ));
     app.accept_reply(
         work::Reply::Connections(Ok(work::ConnectionUpdate {
             publication: Publication {
@@ -283,10 +281,10 @@ pub(crate) fn facts(
                 limitation: Some(
                     "Deterministic native-control fixture; no network collection".into(),
                 ),
-                names,
+                processes,
             },
-            rows,
             source: work::Source::Local(source),
+            usage: None,
         })),
         Instant::now(),
     );
@@ -355,7 +353,7 @@ pub(crate) fn prepared_located_scene(
     };
     let world = app.map.world().unwrap();
     let viewport = app.map.viewport();
-    let model = Arc::new(Model::arrange(
+    let mut model = Model::arrange(
         &world,
         snapshot.observations.iter().map(|observation| Located {
             observation,
@@ -364,19 +362,19 @@ pub(crate) fn prepared_located_scene(
         cities,
         viewport.meridian,
         viewport.scale,
-    ));
-    let (names, sampled) = {
-        let publication = app.connections.borrow();
-        let publication = publication.as_ref().unwrap();
-        (Arc::clone(&publication.names), publication.sampled)
-    };
-    let rows = Arc::new(exploration::Rows::prepare(snapshot, Some(&model), &names));
+    );
+    let sampled = app.connections.borrow().as_ref().unwrap().sampled;
+    model.sampled = snapshot.interval.end;
+    let model = Arc::new(model);
     let id = app.scene_generation.get() + 1;
     app.scene_generation.set(id);
     let reply = work::Reply::Scene {
+        traffic: crate::map::Traffic {
+            connections: snapshot.observations.len(),
+            countries: 0,
+        },
         id,
         model: Arc::clone(&model),
-        rows,
         at: snapshot.interval.end,
         sampled,
     };

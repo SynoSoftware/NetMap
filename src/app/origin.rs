@@ -1,4 +1,3 @@
-use super::settings::Origin as Choice;
 use crate::{
     geography::{Point, World},
     geolocation::Location,
@@ -43,7 +42,6 @@ enum State {
     #[default]
     Waiting,
     Blocked(String),
-    Manual(Point),
     Debouncing(Instant),
     Discovering {
         id: u64,
@@ -73,39 +71,26 @@ pub struct Origin {
     dataset: Option<u64>,
     failures: u32,
     watch_error: Option<String>,
+    /// Where a test puts this PC, without asking the public service.
+    #[cfg(test)]
+    pub fixed: Option<Point>,
 }
 
 impl Origin {
-    pub fn needs_preferences(&self) -> bool {
-        matches!(self.state, State::Waiting | State::Blocked(_))
-    }
-
-    pub fn configure(&mut self, choice: Choice, now: Instant) {
-        self.failures = 0;
+    pub fn discover(&mut self, now: Instant) {
         self.generation += 1;
-        self.state = match choice {
-            Choice::Manual(point) => State::Manual(point),
-            Choice::Automatic => State::Discovering {
-                id: self.generation,
-                until: now + DISCOVERY_TIMEOUT,
-            },
+        self.state = State::Discovering {
+            id: self.generation,
+            until: now + DISCOVERY_TIMEOUT,
         };
     }
 
-    pub fn preferences_failed(&mut self) {
-        self.state =
-            State::Blocked("Origin unavailable: saved preferences could not be read.".into());
-    }
-
-    fn automatic(&self) -> bool {
-        !matches!(
-            self.state,
-            State::Waiting | State::Blocked(_) | State::Manual(_)
-        )
+    fn started(&self) -> bool {
+        !matches!(self.state, State::Waiting | State::Blocked(_))
     }
 
     pub fn network_changed(&mut self, now: Instant) {
-        if self.automatic() {
+        if self.started() {
             // Stale egress facts stop supplying a point immediately, before
             // debounce. No late request may restore the old overview origin.
             self.generation += 1;
@@ -251,22 +236,14 @@ impl Origin {
             | State::Failed {
                 retry: Retry::Discover,
                 ..
-            } => {
-                self.generation += 1;
-                self.state = State::Discovering {
-                    id: self.generation,
-                    until: now + DISCOVERY_TIMEOUT,
-                };
-            }
+            } => self.discover(now),
             State::Failed {
                 retry: Retry::Locate(address),
                 ..
             } => self.locate(address),
-            State::Discovering { .. } => self.fail(
-                "Public-address discovery timed out".into(),
-                Retry::Discover,
-                now,
-            ),
+            State::Discovering { .. } => {
+                self.fail("The server didn't answer.".into(), Retry::Discover, now)
+            }
             _ => {}
         }
     }
@@ -276,12 +253,15 @@ impl Origin {
     }
 
     pub fn timer_failed(&mut self) {
-        self.state = State::Blocked("Automatic origin refresh could not be scheduled.".into());
+        self.state = State::Blocked("Your location can't be updated.".into());
     }
 
     pub fn point(&self, world: Option<&World>) -> Option<Point> {
+        #[cfg(test)]
+        if self.fixed.is_some() {
+            return self.fixed;
+        }
         match &self.state {
-            State::Manual(point) => Some(*point),
             State::Ready {
                 location: Some(location),
                 ..
@@ -294,38 +274,30 @@ impl Origin {
 
     pub fn status(&self) -> String {
         let status = match &self.state {
-            State::Waiting => "Waiting for saved origin preferences.".into(),
+            State::Waiting
+            | State::Debouncing(_)
+            | State::Discovering { .. }
+            | State::WaitingForData(_)
+            | State::Locating { .. } => "Finding your location…".into(),
             State::Blocked(reason) => reason.clone(),
-            State::Manual(point) => {
-                format!("Manual origin: {}, {}.", point.latitude, point.longitude)
-            }
-            State::Debouncing(_) => {
-                "Origin unknown: network changed; waiting for it to settle.".into()
-            }
-            State::Discovering { .. } => "Finding public egress address…".into(),
-            State::WaitingForData(_) => "Origin unknown: waiting for local location data.".into(),
-            State::Locating { .. } => "Locating the public egress address locally…".into(),
-            State::Ready { location: None, .. } => {
-                "Automatic origin is unknown in the installed location data.".into()
-            }
+            State::Ready { location: None, .. } => "Your location isn't known.".into(),
             State::Ready {
                 location: Some(location),
                 ..
             } => match &location.city {
-                Some(city) if location.point.is_some() => format!(
-                    "Approximate automatic origin: {city}, {}.",
-                    location.country
-                ),
-                _ => format!("Automatic origin: {} (country estimate).", location.country),
+                Some(city) if location.point.is_some() => {
+                    format!("Your location is near {city}, {}.", location.country)
+                }
+                _ => format!("Your location is in {}.", location.country),
             },
             State::Failed { reason, .. } => {
-                format!("Origin unknown: {reason}. Retrying with backoff.")
+                format!("Your location isn't known yet. {reason} NetMap will try again.")
             }
         };
-        if self.automatic()
+        if self.started()
             && let Some(error) = &self.watch_error
         {
-            format!("{status} Network-change detection unavailable: {error}")
+            format!("{status} Network changes can't be detected: {error}")
         } else {
             status
         }
@@ -336,7 +308,7 @@ pub fn parse_address(bytes: &[u8]) -> Result<IpAddr, String> {
     let address: IpAddr = std::str::from_utf8(bytes)
         .ok()
         .and_then(|text| text.trim().parse().ok())
-        .ok_or_else(|| "The discovery provider did not return an IP address".to_owned())?;
+        .ok_or_else(|| "The server sent no address.".to_owned())?;
     let address = match address {
         IpAddr::V6(address) => address
             .to_ipv4_mapped()
@@ -345,7 +317,7 @@ pub fn parse_address(bytes: &[u8]) -> Result<IpAddr, String> {
         _ => address,
     };
     if address.is_unspecified() || address.is_loopback() || address.is_multicast() {
-        return Err("The discovery provider returned an unusable egress address".into());
+        return Err("The server sent an address that can't be used.".into());
     }
     Ok(address)
 }
@@ -355,30 +327,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn manual_choice_supersedes_discovery_and_ignores_network_events() {
-        let now = Instant::now();
-        let mut origin = Origin::default();
-        assert!(origin.request().is_none());
-        origin.configure(Choice::Automatic, now);
-        let id = origin.request().unwrap().id();
-        let point = Point {
-            latitude: 4.0,
-            longitude: -55.0,
-        };
-        origin.configure(Choice::Manual(point), now);
-        origin.discovered(id, Ok("8.8.8.8".parse().unwrap()), now);
-        origin.network_changed(now);
-        origin.dataset_changed(2);
-        assert_eq!(origin.point(None), Some(point));
-        assert!(origin.request().is_none());
-        assert!(origin.deadline().is_none());
-    }
-
-    #[test]
     fn route_bursts_invalidate_old_results_and_debounce_one_new_request() {
         let now = Instant::now();
         let mut origin = Origin::default();
-        origin.configure(Choice::Automatic, now);
+        origin.discover(now);
         let old = origin.request().unwrap().id();
         origin.network_changed(now);
         origin.network_changed(now + Duration::from_secs(1));
@@ -393,7 +345,7 @@ mod tests {
     fn dataset_replacement_reuses_address_without_a_second_public_request() {
         let now = Instant::now();
         let mut origin = Origin::default();
-        origin.configure(Choice::Automatic, now);
+        origin.discover(now);
         let id = origin.request().unwrap().id();
         let address = "8.8.8.8".parse().unwrap();
         origin.discovered(id, Ok(address), now);
@@ -415,7 +367,7 @@ mod tests {
     fn failed_discovery_backs_off_and_invalid_public_addresses_are_rejected() {
         let now = Instant::now();
         let mut origin = Origin::default();
-        origin.configure(Choice::Automatic, now);
+        origin.discover(now);
         let id = origin.request().unwrap().id();
         origin.discovered(id, Err("offline".into()), now);
         assert_eq!(origin.deadline(), Some(now + Duration::from_secs(5)));
@@ -435,7 +387,7 @@ mod tests {
     fn discovery_deadline_rejects_late_completion_and_retries_with_a_new_identity() {
         let now = Instant::now();
         let mut origin = Origin::default();
-        origin.configure(Choice::Automatic, now);
+        origin.discover(now);
         let old = origin.request().unwrap().id();
         let deadline = now + DISCOVERY_TIMEOUT;
         assert_eq!(origin.deadline(), Some(deadline));
@@ -483,10 +435,5 @@ mod tests {
         assert_eq!(origin.point(Some(&world)), Some(point));
         origin.network_changed(Instant::now());
         assert_eq!(origin.point(Some(&world)), None);
-        assert!(
-            super::super::settings::Page::Location
-                .caption("disclosure")
-                .contains(PROVIDER)
-        );
     }
 }

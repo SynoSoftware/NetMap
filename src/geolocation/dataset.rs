@@ -10,7 +10,6 @@ use std::{
     io::{Read, Write},
     os::windows::ffi::OsStrExt,
     sync::atomic::{AtomicBool, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
 };
 use windows::{
     Win32::{Storage::FileSystem::*, System::SystemInformation::GetSystemTime},
@@ -21,6 +20,8 @@ use windows::{
 // Keep streaming bounds well above it while rejecting runaway responses/gzip.
 const ARCHIVE_LIMIT: u64 = 512 * 1024 * 1024;
 const DATABASE_LIMIT: u64 = 1024 * 1024 * 1024;
+const UNPACKED: &str = "city.mmdb.tmp";
+const SERVER: &str = "download.db-ip.com";
 
 #[cfg(test)]
 pub(crate) mod native_checks;
@@ -28,7 +29,7 @@ pub(crate) mod native_checks;
 #[derive(Clone, Debug)]
 pub enum Phase {
     Downloading { bytes: u64, total: Option<u64> },
-    Unpacking { bytes: u64 },
+    Unpacking,
     Validating,
     Installing,
 }
@@ -42,7 +43,7 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Cancelled => f.write_str("City download cancelled"),
+            Self::Cancelled => f.write_str("The download was canceled."),
             Self::Http(error) => error.fmt(f),
             Self::File(error) => error.fmt(f),
         }
@@ -91,24 +92,48 @@ impl Month {
             }
         }
     }
-    fn path(self) -> String {
-        format!(
-            "/free/dbip-city-lite-{:04}-{:02}.mmdb.gz",
-            self.year, self.month
-        )
+    /// Sorts by date.
+    fn name(self) -> String {
+        format!("{:04}-{:02}", self.year, self.month)
     }
+    fn path(self) -> String {
+        format!("/free/dbip-city-lite-{}.mmdb.gz", self.name())
+    }
+}
+
+/// Whether the calendar allows newer data than that of `month`.
+pub fn may_be_newer(month: &str) -> bool {
+    Month::current().name().as_str() > month
+}
+
+/// Whether the server has newer data than that of `month`. DB-IP publishes some
+/// hours into a month, so until then the month before can be the newest.
+pub fn is_newer(month: &str, cancelled: &AtomicBool) -> Result<bool, Error> {
+    let current = Month::current();
+    for candidate in [current, current.previous()] {
+        if candidate.name().as_str() > month && http::exists(SERVER, &candidate.path(), cancelled)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub struct Candidate {
     path: PathBuf,
 }
 impl Candidate {
-    fn create(path: PathBuf) -> io::Result<(File, Self)> {
+    /// Starts an empty file. One that an interrupted download left is used
+    /// again; one that another NetMap still writes or reads is refused. The file
+    /// comes last, so it closes before the candidate deletes it.
+    fn create(path: PathBuf) -> io::Result<(Self, File)> {
         let file = OpenOptions::new()
             .write(true)
-            .create_new(true)
+            .create(true)
+            .truncate(true)
+            .share_mode(0)
             .open(&path)?;
-        Ok((file, Self { path }))
+        Ok((Self { path }, file))
     }
 }
 impl Drop for Candidate {
@@ -138,19 +163,14 @@ pub fn build(
 ) -> Result<Candidate, Error> {
     check_cancel(cancelled)?;
     std::fs::create_dir_all(directory)?;
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_nanos();
-    let name = format!("city-{}-{stamp}", std::process::id());
-    let (mut output, archive) = Candidate::create(directory.join(format!("{name}.gz.part")))?;
+    let (archive, mut output) = Candidate::create(directory.join("city.gz.part"))?;
     let month = Month::current();
     progress(Phase::Downloading {
         bytes: 0,
         total: None,
     });
     let transfer = http::download(
-        "download.db-ip.com",
+        SERVER,
         &month.path(),
         &mut output,
         ARCHIVE_LIMIT,
@@ -163,7 +183,7 @@ pub fn build(
             // or transport failures retain their actual error and do not retry.
             output.set_len(0)?;
             http::download(
-                "download.db-ip.com",
+                SERVER,
                 &month.previous().path(),
                 &mut output,
                 ARCHIVE_LIMIT,
@@ -173,11 +193,13 @@ pub fn build(
         }
         other => other?,
     }
+    check_cancel(cancelled)?;
     output.sync_all()?;
     drop(output);
     check_cancel(cancelled)?;
+    progress(Phase::Unpacking);
     let mut decoder = GzDecoder::new(File::open(&archive.path)?);
-    let (mut output, candidate) = Candidate::create(directory.join(format!("{name}.mmdb.tmp")))?;
+    let (candidate, mut output) = Candidate::create(directory.join(UNPACKED))?;
     let mut buffer = [0u8; 64 * 1024];
     let mut total = 0u64;
     loop {
@@ -190,24 +212,25 @@ pub fn build(
         if total > DATABASE_LIMIT {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "City database exceeds the supported size",
+                "The city data is larger than expected.",
             )
             .into());
         }
         output.write_all(&buffer[..count])?;
-        progress(Phase::Unpacking { bytes: total });
     }
+    check_cancel(cancelled)?;
     output.sync_all()?;
     drop(output);
     check_cancel(cancelled)?;
     progress(Phase::Validating);
+    check_cancel(cancelled)?;
     validate(&candidate)?;
     check_cancel(cancelled)?;
     Ok(candidate)
 }
 
 fn validate(candidate: &Candidate) -> io::Result<()> {
-    let database = Database::open(&candidate.path, Kind::City)?;
+    let database = Database::open(&candidate.path, CITIES)?;
     database.reader.verify().map_err(invalid)
 }
 
@@ -215,18 +238,20 @@ impl Geolocation {
     /// Serializes the short commit with lookup readers. The caller holds this
     /// owner only on a worker; cancellation cannot interrupt a commit halfway.
     pub fn install(&mut self, candidate: Candidate, directory: &Path) -> io::Result<Report> {
-        let target = directory.join("city.mmdb");
-        let backup = candidate.path.with_extension("backup");
-        let previous_path = self.cities.database().map(|database| database.path.clone());
-        if let Some(previous) = &previous_path {
-            std::fs::copy(previous, &backup)?;
-            OpenOptions::new().write(true).open(&backup)?.sync_all()?;
-        }
+        let target = directory.join(CURRENT);
+        let backup = directory.join(BACKUP);
         let target_exists = target.try_exists()?;
-        // Release immutable mappings before native replacement, but retain the
-        // independently flushed backup until reopening the new file succeeds.
-        let previous = std::mem::take(&mut self.cities);
-        drop(previous);
+        let serves_backup = self
+            .cities
+            .database()
+            .is_some_and(|database| database.path == backup);
+        if !serves_backup {
+            let _ = std::fs::remove_file(&backup);
+        }
+        // Windows replaces no mapped file. From here to the end, a backup that
+        // exists holds the data that was in use.
+        self.cities = Dataset::Missing;
+        let kept = windows_path(&backup);
         // SAFETY: Paths are owned same-directory files. Native strings live for
         // each synchronous worker call; the map/UI holds no file/owner borrow.
         let replaced = unsafe {
@@ -234,7 +259,11 @@ impl Geolocation {
                 ReplaceFileW(
                     &windows_path(&target),
                     &windows_path(&candidate.path),
-                    PCWSTR::null(),
+                    if serves_backup {
+                        PCWSTR::null()
+                    } else {
+                        PCWSTR(kept.as_ptr())
+                    },
                     REPLACE_FILE_FLAGS(0),
                     None,
                     None,
@@ -251,38 +280,27 @@ impl Geolocation {
         .and_then(|_| {
             #[cfg(test)]
             native_checks::after_replace(&target, &backup)?;
-            Database::open(&target, Kind::City)
+            Database::open(&target, CITIES)
         });
         match replaced {
             Ok(database) => {
                 self.cities = Dataset::Ready(Box::new(database));
                 self.version += 1;
                 let _ = std::fs::remove_file(&backup);
-                // A previous failed restore may have kept its backup mapped.
-                if let Some(path) = previous_path.filter(|path| path != &target) {
-                    let _ = std::fs::remove_file(path);
-                }
                 Ok(self.report())
             }
             Err(error) => {
-                if previous_path.is_some() {
-                    // ReplaceFile can partially rename files on failure. Restore
-                    // from the independent backup; if another process blocks it,
-                    // keep serving that backup and leave it recoverable on disk.
-                    // SAFETY: This restores only the flushed process-owned
-                    // backup to its canonical dataset path, after mappings end.
-                    let restored = unsafe {
-                        MoveFileExW(
-                            &windows_path(&backup),
-                            &windows_path(&target),
-                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                        )
-                    }
-                    .is_ok();
-                    self.cities = load(if restored { &target } else { &backup }, Kind::City);
-                } else {
-                    self.cities = Dataset::Failed(error.to_string());
+                // Without a backup, the earlier data never left its place. If
+                // another process blocks the move, the backup serves from there.
+                // SAFETY: This moves only our own file, after its mapping ended.
+                unsafe {
+                    let _ = MoveFileExW(
+                        &windows_path(&backup),
+                        &windows_path(&target),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                    );
                 }
+                self.cities = load_city(directory);
                 Err(error)
             }
         }
@@ -292,6 +310,32 @@ impl Geolocation {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::SystemTime;
+
+    #[test]
+    fn months_sort_by_date_also_across_a_year() {
+        let january = Month {
+            year: 2027,
+            month: 1,
+        };
+        assert_eq!(january.previous().name(), "2026-12");
+        assert!(january.name() > january.previous().name());
+        assert!(may_be_newer("2026-10"));
+        assert!(!may_be_newer("9999-12"));
+    }
+    #[test]
+    fn a_download_that_stops_leaves_no_file() {
+        let name = format!("netmap-stopped-{}.part", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let stop = || -> io::Result<()> {
+            let (_candidate, mut output) = Candidate::create(path.clone())?;
+            output.write_all(b"part")?;
+            Err(io::Error::other("Disk is full"))
+        };
+        assert_eq!(stop().unwrap_err().to_string(), "Disk is full");
+        assert!(!path.exists());
+    }
+
     #[test]
     fn january_falls_back_to_december_of_the_previous_year() {
         assert_eq!(
@@ -324,7 +368,7 @@ mod tests {
             "netmap-install-{}-{}",
             std::process::id(),
             SystemTime::now()
-                .duration_since(UNIX_EPOCH)
+                .duration_since(SystemTime::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
         ));
@@ -332,30 +376,30 @@ mod tests {
         let target = directory.join("city.mmdb");
         std::fs::copy(&source, &target).unwrap();
         let mut geo = Geolocation {
-            cities: load(&target, Kind::City),
+            cities: load(&target, CITIES),
             countries: Dataset::Missing,
             version: 41,
         };
         let address = "8.8.8.8".parse().unwrap();
         let before = geo.find(address).unwrap();
         assert!(before.as_ref().unwrap().point.is_some());
-        let blocker = Database::open(&target, Kind::City).unwrap();
-        let path = directory.join("city-1-1.mmdb.tmp");
+        let blocker = Database::open(&target, CITIES).unwrap();
+        let path = directory.join(UNPACKED);
         std::fs::copy(&source, &path).unwrap();
-        assert!(geo.install(Candidate { path }, &directory).is_err());
+        let candidate = Candidate { path: path.clone() };
+        assert!(geo.install(candidate, &directory).is_err());
         assert_eq!(geo.version, 41);
         assert_eq!(geo.find(address).unwrap(), before);
-        let backup = geo.cities.database().unwrap().path.clone();
-        assert_ne!(backup, target);
-        assert!(backup.is_file());
         drop(blocker);
         drop(geo);
-        std::fs::remove_file(&target).unwrap();
+        // NetMap ended after the old file moved and before the new one opened.
+        let backup = directory.join(BACKUP);
+        std::fs::rename(&target, &backup).unwrap();
+        std::fs::write(&target, "damaged").unwrap();
         let mut restarted = Geolocation::default();
-        let report = restarted.load(&directory.join("absent-assets"), &directory);
-        assert!(matches!(report.city, Availability::Ready { .. }));
+        let report = restarted.load(&directory.join("no assets"), &directory);
+        assert!(matches!(report.cities, Availability::Ready { .. }));
         assert_eq!(restarted.find(address).unwrap(), before);
-        let path = directory.join("city-1-2.mmdb.tmp");
         std::fs::copy(&source, &path).unwrap();
         let report = restarted.install(Candidate { path }, &directory).unwrap();
         assert_eq!(report.version, 2);

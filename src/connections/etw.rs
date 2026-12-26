@@ -255,7 +255,9 @@ fn decode(
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Statistics {
+    #[cfg(test)]
     pub buffers: u32,
+    #[cfg(test)]
     pub buffer_kib: u32,
     pub events_lost: u32,
     pub buffers_lost: u32,
@@ -309,7 +311,9 @@ impl Properties {
     fn statistics(&mut self) -> Statistics {
         let value = self.get();
         Statistics {
+            #[cfg(test)]
             buffers: value.NumberOfBuffers,
+            #[cfg(test)]
             buffer_kib: value.BufferSize,
             events_lost: value.EventsLost,
             buffers_lost: value

@@ -10,22 +10,23 @@ use std::{
 
 use super::{Reply, Reporter};
 use crate::{
-    app::exploration::Rows,
-    connections::{ProcessId, Snapshot},
+    connections::Snapshot,
     geography::World,
     geolocation::{Geolocation, Location},
     map::model::{Located, Model},
 };
+use windows_numerics::Vector2;
 
 pub(crate) struct Request {
     pub id: u64,
+    pub source: u64,
     pub world: Arc<World>,
     pub snapshot: Arc<Snapshot>,
-    pub names: Arc<HashMap<ProcessId, Box<str>>>,
     pub sampled: std::time::Instant,
     pub cities: bool,
     pub meridian: f32,
     pub scale: f32,
+    pub shown: Vector2,
     pub version: u64,
 }
 
@@ -52,12 +53,19 @@ pub(super) fn run(
         if cancelled.load(Ordering::Acquire) {
             break;
         }
+        // Destinations keep their landings while only the connections change.
+        let retained = previous.as_ref().is_some_and(|old| {
+            Arc::ptr_eq(&old.world, &request.world)
+                && old.source == request.source
+                && old.cities == request.cities
+                && old.meridian == request.meridian
+                && old.scale == request.scale
+                && old.shown == request.shown
+                && old.version == request.version
+        });
         let changed = previous.as_ref().is_none_or(|old| {
-            !Arc::ptr_eq(&old.world, &request.world)
-                || old.cities != request.cities
-                || old.meridian != request.meridian
-                || old.scale != request.scale
-                || old.version != request.version
+            !retained
+                || old.snapshot.interval != request.snapshot.interval
                 || old.snapshot.observations != request.snapshot.observations
         });
         if changed {
@@ -86,15 +94,15 @@ pub(super) fn run(
                 cache.entry(address).or_insert_with(|| {
                     // Private/local endpoints remain counted, without misleading
                     // geographic destinations even if a dataset supplies one.
-                    if unplottable(address).is_none() {
-                        geo.find(address).ok().flatten()
-                    } else {
+                    if placeless(address) {
                         None
+                    } else {
+                        geo.find(address).ok().flatten()
                     }
                 });
             }
             drop(geo);
-            prepared = Arc::new(Model::arrange(
+            let mut model = Model::arrange(
                 &request.world,
                 request
                     .snapshot
@@ -109,16 +117,19 @@ pub(super) fn run(
                 request.cities,
                 request.meridian,
                 request.scale,
-            ));
+            );
+            model.merge(
+                request.meridian,
+                request.shown,
+                retained.then_some(prepared.as_ref()),
+            );
+            model.sampled = request.snapshot.interval.end;
+            prepared = Arc::new(model);
         }
         if !reporter.send(Reply::Scene {
+            traffic: super::traffic::count(&request.snapshot, &cache),
             id: request.id,
             model: Arc::clone(&prepared),
-            rows: Arc::new(Rows::prepare(
-                &request.snapshot,
-                Some(&prepared),
-                &request.names,
-            )),
             at: request.snapshot.interval.end,
             sampled: request.sampled,
         }) {
@@ -128,73 +139,29 @@ pub(super) fn run(
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Unplottable {
-    Loopback,
-    Private,
-    LinkLocal,
-    Shared,
-    Multicast,
-    Broadcast,
-    Unspecified,
-    Reserved,
-}
-
-impl Unplottable {
-    pub(crate) fn description(self) -> &'static str {
-        match self {
-            Self::Loopback => "Local loopback · no geographic destination",
-            Self::Private => "Private / LAN address · no geographic destination",
-            Self::LinkLocal => "Link-local address · no geographic destination",
-            Self::Shared => "Shared address space · no public geographic destination",
-            Self::Multicast => "Multicast · no single geographic destination",
-            Self::Broadcast => "Broadcast · no single geographic destination",
-            Self::Unspecified => "Unspecified address · no geographic destination",
-            Self::Reserved => "Reserved address · no geographic destination",
-        }
-    }
-}
-
-/// One classification policy serves lookup admission and prepared row reasons.
-pub(crate) fn unplottable(address: IpAddr) -> Option<Unplottable> {
+/// Whether a location for the address could only mislead: it names no one place
+/// on the public internet.
+fn placeless(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(ip) => {
-            if ip.is_loopback() {
-                Some(Unplottable::Loopback)
-            } else if ip.is_private() {
-                Some(Unplottable::Private)
-            } else if ip.is_link_local() {
-                Some(Unplottable::LinkLocal)
-            } else if ip.is_broadcast() {
-                Some(Unplottable::Broadcast)
-            } else if ip.is_unspecified() {
-                Some(Unplottable::Unspecified)
-            } else if ip.is_multicast() {
-                Some(Unplottable::Multicast)
-            } else if ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]) {
-                Some(Unplottable::Shared)
-            } else if ip.octets()[0] == 0 || ip.octets()[0] >= 240 {
-                Some(Unplottable::Reserved)
-            } else {
-                None
-            }
+            let [first, second, ..] = ip.octets();
+            ip.is_loopback()
+                || ip.is_private()
+                || ip.is_link_local()
+                || ip.is_multicast()
+                || first == 0
+                || first >= 240
+                || first == 100 && (64..128).contains(&second)
         }
         IpAddr::V6(ip) => {
             if let Some(ip) = ip.to_ipv4_mapped() {
-                unplottable(IpAddr::V4(ip))
-            } else if ip.is_loopback() {
-                Some(Unplottable::Loopback)
-            } else if ip.is_unspecified() {
-                Some(Unplottable::Unspecified)
-            } else if ip.is_unicast_link_local() {
-                Some(Unplottable::LinkLocal)
-            } else if ip.is_unique_local() {
-                Some(Unplottable::Private)
-            } else if ip.is_multicast() {
-                Some(Unplottable::Multicast)
-            } else {
-                None
+                return placeless(IpAddr::V4(ip));
             }
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unicast_link_local()
+                || ip.is_unique_local()
+                || ip.is_multicast()
         }
     }
 }
@@ -204,27 +171,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn local_endpoints_keep_distinct_reasons_without_a_geographic_lookup() {
-        for (address, reason) in [
-            ("127.0.0.1", Unplottable::Loopback),
-            ("10.0.0.1", Unplottable::Private),
-            ("169.254.1.2", Unplottable::LinkLocal),
-            ("100.64.1.2", Unplottable::Shared),
-            ("224.0.0.1", Unplottable::Multicast),
-            ("255.255.255.255", Unplottable::Broadcast),
-            ("0.0.0.0", Unplottable::Unspecified),
-            ("240.0.0.1", Unplottable::Reserved),
-            ("::1", Unplottable::Loopback),
-            ("fc00::1", Unplottable::Private),
-            ("fe80::1", Unplottable::LinkLocal),
-            ("ff02::1", Unplottable::Multicast),
-            ("::", Unplottable::Unspecified),
-            ("::ffff:127.0.0.1", Unplottable::Loopback),
+    fn only_public_addresses_have_a_place() {
+        for address in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.1.2",
+            "100.64.1.2",
+            "224.0.0.1",
+            "255.255.255.255",
+            "0.0.0.0",
+            "240.0.0.1",
+            "::1",
+            "fc00::1",
+            "fe80::1",
+            "ff02::1",
+            "::",
+            "::ffff:127.0.0.1",
         ] {
-            assert_eq!(unplottable(address.parse().unwrap()), Some(reason));
+            assert!(placeless(address.parse().unwrap()), "{address}");
         }
-        for address in ["8.8.8.8", "2606:4700:4700::1111"] {
-            assert_eq!(unplottable(address.parse().unwrap()), None);
+        for address in ["8.8.8.8", "100.128.0.1", "2606:4700:4700::1111"] {
+            assert!(!placeless(address.parse().unwrap()), "{address}");
         }
     }
 }

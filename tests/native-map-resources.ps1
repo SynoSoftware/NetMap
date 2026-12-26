@@ -7,6 +7,8 @@ param(
     [ValidateRange(30, 1800)][int] $TimeoutSeconds = 1200,
     [switch] $GpuOnly,
     [switch] $VisualFamilies,
+    [switch] $Offscreen,
+    [switch] $NativeOnly,
     [ValidateSet('control', 'presentation', 'text', 'treatment')][string] $ColdArm
 )
 
@@ -14,6 +16,7 @@ Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 if ($ColdArm -and $GpuOnly) { throw '-ColdArm and -GpuOnly are separate measurement modes.' }
 if ($VisualFamilies -and ($ColdArm -or $GpuOnly)) { throw '-VisualFamilies is an images-only mode.' }
+if ($NativeOnly -and ($ColdArm -or $GpuOnly -or $VisualFamilies)) { throw '-NativeOnly measures the full native resource journey.' }
 $Executable = (Resolve-Path -LiteralPath $Executable).Path
 $ReferenceDirectory = (Resolve-Path -LiteralPath $ReferenceDirectory).Path
 if (Test-Path -LiteralPath $EvidenceDirectory) { throw 'Use a new evidence directory.' }
@@ -79,16 +82,16 @@ if ($VisualFamilies) {
 } else {
 $fixtures = Read-Json 'baseline-fixtures.json'
 $review = Read-Json 'review.json'
-Assert ($null -eq $review.failure) 'The reference capture failed; retain its failure before comparing.'
+if (-not $NativeOnly) { Assert ($null -eq $review.failure) 'The reference capture failed; retain its failure before comparing.' }
 Assert ($fixtures.source_revision -eq '95be5335eff5261d4f94b2e77a4bc0db0dcbf151') 'Unexpected reference revision.'
 Assert ($fixtures.detail -eq 'countries') 'Only the countries-detail matched fixture is supported.'
 Assert ($fixtures.schema -eq 1 -and $fixtures.selection -eq 'none' -and $fixtures.hover -eq 'none') 'Unexpected reference scene schema or selection.'
 $referenceSamples = @($review.outcomes | Where-Object journey -eq 'netmap-reference-baseline')
 $palettes = @($review.outcomes | Where-Object journey -eq 'reference palette')
-Assert ($referenceSamples.Count -eq $fixtures.scenes.Count * 12) 'The reference memory matrix is incomplete.'
+if (-not $NativeOnly) { Assert ($referenceSamples.Count -eq $fixtures.scenes.Count * 12) 'The reference memory matrix is incomplete.' }
 Assert ($palettes.Count -eq $fixtures.scenes.Count * 2) 'The reference palette matrix is incomplete.'
 $referenceGpu = @(Get-Content -LiteralPath (Join-Path $ReferenceDirectory 'baseline-gpu.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
-Assert ($referenceGpu.Count -eq $referenceSamples.Count) 'The reference GPU checkpoint matrix is incomplete.'
+if (-not $NativeOnly) { Assert ($referenceGpu.Count -eq $referenceSamples.Count) 'The reference GPU checkpoint matrix is incomplete.' }
 # A reference counter failure is retained as an evidence gap and does not
 # prevent measuring native CPU/private bytes against the same source scenes.
 $referenceGpuFailed = @($referenceGpu | Where-Object { $null -ne $_.error }).Count -gt 0
@@ -135,10 +138,12 @@ foreach ($scene in $fixtures.scenes) {
     Assert ($scene.connections -eq $peers.Count -and $scene.active -eq $active -and $scene.receive_bytes_per_second -eq $down -and $scene.send_bytes_per_second -eq $up) 'The exported scene aggregate is inconsistent.'
     $destinations = foreach ($width in 1920, 3840) {
         $samples = @($referenceSamples | Where-Object { $_.scene -eq $scene.Name -and $_.target_width -eq $width })
-        Assert ($samples.Count -eq 6) 'Reference scene is missing lifetime phases.'
-        $counts = @($samples.destinations | Sort-Object -Unique)
-        Assert ($counts.Count -eq 1 -and $counts[0] -gt 0) 'Reference destinations changed during sampling.'
+        if (-not $NativeOnly) { Assert ($samples.Count -eq 6) 'Reference scene is missing lifetime phases.' }
+        $palette = @($palettes | Where-Object { $_.scene -eq $scene.Name -and $_.Width -eq $width })
+        Assert ($palette.Count -eq 1 -and @($palette[0].destinations).Count -gt 0) 'Reference scene is missing its exact destination manifest.'
+        $destinationCount = @($palette[0].destinations).Count
         foreach ($sample in $samples) {
+            Assert ($sample.destinations -eq $destinationCount) 'Reference destinations changed during sampling.'
             Assert ($sample.target_height -eq $width * 9 / 16) 'Reference target aspect ratio differs.'
             Assert ($sample.connections -eq $peers.Count -and $sample.active -eq $active -and $sample.Down -eq $down -and $sample.Up -eq $up) 'Reference aggregate facts differ from exported peers.'
             if ($sample.visible) {
@@ -146,7 +151,7 @@ foreach ($scene in $fixtures.scenes) {
                 Assert ([math]::Abs($sample.map_height * $scale - $sample.target_height) -lt .1 -and [math]::Abs($sample.canvas_height * $scale - $sample.target_height) -lt .1) 'Reference height was clamped.'
             }
         }
-        [int]$counts[0]
+        $destinationCount
     }
     $lines.Add((@('scene', $scene.Name, $peers.Count, $active, (Number $down), (Number $up), $destinations[0], $destinations[1], 'countries') -join "`t"))
     foreach ($peer in $peers) {
@@ -238,6 +243,18 @@ if ($ColdArm) {
     $provenance | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $EvidenceDirectory 'provenance.json') -Encoding utf8NoBOM
 }
 
+$provenance['offscreen'] = [bool]$Offscreen
+$provenance['native_only'] = [bool]$NativeOnly
+if ($NativeOnly) {
+    $provenance.measurement_scope = 'Native resource/CPU/GPU/image journey from exact exported source facts and destination manifests; no matched-reference performance or memory comparison'
+    $provenance['reference_failure'] = $review.failure
+    $provenance.limitations += 'The reference lifetime/performance matrix may be incomplete. Only its exported facts, palette and destination identities are required here; its failure remains unresolved and no comparison output is produced.'
+}
+if ($Offscreen) {
+    $provenance.limitations += 'The non-activating host is outside the virtual desktop. Native drawing/readbacks still run; compositor/display behavior and on-screen performance/resource equivalence are unproved.'
+}
+$provenance | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $EvidenceDirectory 'provenance.json') -Encoding utf8NoBOM
+
 $process = $null
 $counterJob = $null
 $lastSample = 0
@@ -246,11 +263,13 @@ $previous = [Environment]::GetEnvironmentVariable('NETMAP_MAP_RESOURCE_DIRECTORY
 $previousGpuOnly = [Environment]::GetEnvironmentVariable('NETMAP_MAP_RESOURCE_GPU_ONLY', 'Process')
 $previousColdArm = [Environment]::GetEnvironmentVariable('NETMAP_MAP_RESOURCE_COLD_ARM', 'Process')
 $previousVisual = [Environment]::GetEnvironmentVariable('NETMAP_MAP_RESOURCE_VISUAL_FAMILIES', 'Process')
+$previousOffscreen = [Environment]::GetEnvironmentVariable('NETMAP_MAP_RESOURCE_OFFSCREEN', 'Process')
 try {
     [Environment]::SetEnvironmentVariable('NETMAP_MAP_RESOURCE_DIRECTORY', $EvidenceDirectory, 'Process')
     [Environment]::SetEnvironmentVariable('NETMAP_MAP_RESOURCE_GPU_ONLY', $(if ($GpuOnly) { '1' } else { '0' }), 'Process')
     [Environment]::SetEnvironmentVariable('NETMAP_MAP_RESOURCE_COLD_ARM', $ColdArm, 'Process')
     [Environment]::SetEnvironmentVariable('NETMAP_MAP_RESOURCE_VISUAL_FAMILIES', $(if ($VisualFamilies) { '1' } else { $null }), 'Process')
+    [Environment]::SetEnvironmentVariable('NETMAP_MAP_RESOURCE_OFFSCREEN', $(if ($Offscreen) { '1' } else { $null }), 'Process')
     $process = Start-Process -FilePath $Executable -ArgumentList @(
         '--ignored', '--exact', 'map::renderer::resource_checks::native_matched_map_resources', '--nocapture', '--test-threads=1'
     ) -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $EvidenceDirectory 'stdout.txt') -RedirectStandardError (Join-Path $EvidenceDirectory 'stderr.txt')
@@ -258,6 +277,7 @@ try {
     [Environment]::SetEnvironmentVariable('NETMAP_MAP_RESOURCE_GPU_ONLY', $previousGpuOnly, 'Process')
     [Environment]::SetEnvironmentVariable('NETMAP_MAP_RESOURCE_COLD_ARM', $previousColdArm, 'Process')
     [Environment]::SetEnvironmentVariable('NETMAP_MAP_RESOURCE_VISUAL_FAMILIES', $previousVisual, 'Process')
+    [Environment]::SetEnvironmentVariable('NETMAP_MAP_RESOURCE_OFFSCREEN', $previousOffscreen, 'Process')
     $deadline = [DateTime]::UtcNow.AddSeconds($(if ($ColdArm) { [math]::Min($TimeoutSeconds, 120) } elseif ($VisualFamilies) { [math]::Min($TimeoutSeconds, 600) } else { $TimeoutSeconds }))
     while (-not $process.WaitForExit(50)) {
         Assert ([DateTime]::UtcNow -lt $deadline) 'Native map resource journey exceeded its total timeout.'
@@ -310,6 +330,13 @@ try {
     Assert (Test-Path -LiteralPath (Join-Path $EvidenceDirectory 'complete.txt')) 'The requested native measurement passes did not finish.'
     $expectedSamples = if ($VisualFamilies) { 0 } elseif ($ColdArm) { 3 } elseif ($GpuOnly) { 0 } else { $fixtures.scenes.Count * 12 }
     Assert ($lastSample -eq $expectedSamples) 'The NetMap memory/GPU checkpoint matrix differs from the requested scope.'
+    if ($Offscreen) {
+        $placements = @(Get-Content -LiteralPath (Join-Path $EvidenceDirectory 'stdout.txt') | ForEach-Object {
+            if ($_ -match 'NETMAP_RESOURCE_PLACEMENT (\{.+\})$') { $Matches[1] | ConvertFrom-Json }
+        })
+        Assert ($placements.Count -gt 0 -and @($placements | Where-Object { $_.right -ge $_.desktop_left }).Count -eq 0) 'Native off-screen host placement was not established.'
+        $placements | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath (Join-Path $EvidenceDirectory 'offscreen-placement.json') -Encoding utf8NoBOM
+    }
     $records = @(Get-Content -LiteralPath (Join-Path $EvidenceDirectory 'measurements.jsonl') | ForEach-Object { $_ | ConvertFrom-Json })
     if ($VisualFamilies) {
         $images = @($records | Where-Object journey -eq 'visual-image')
@@ -320,7 +347,7 @@ try {
             Assert ([BitConverter]::ToInt32($bytes,18) -eq $image.width -and -[BitConverter]::ToInt32($bytes,22) -eq $image.height) 'Native image extent differs.'
             [ordered]@{native = $image; native_sha256 = (Get-FileHash -LiteralPath $path).Hash; source = @($visual.cases | Where-Object id -eq $image.id)[0]}
         }
-        [ordered]@{schema = 1; images = @($results); source_failures = @($visual.failures); coverage_complete = (@($visual.failures).Count -eq 0); scope = $provenance.measurement_scope} |
+        [ordered]@{schema = 1; offscreen = [bool]$Offscreen; images = @($results); source_failures = @($visual.failures); coverage_complete = (@($visual.failures).Count -eq 0); scope = $provenance.measurement_scope} |
             ConvertTo-Json -Depth 30 | Set-Content -LiteralPath (Join-Path $EvidenceDirectory 'visual-images.json') -Encoding utf8NoBOM
         Write-Output "Completed $($images.Count) native visual counterparts; source gaps: $(@($visual.failures).Count). Evidence: $EvidenceDirectory"
         return
@@ -336,7 +363,7 @@ try {
         if ($ColdArm -eq 'text') {
             Assert (@($samples | Where-Object { $null -ne $_.destinations -or $null -ne $_.scene -or $_.scene_arranged -or $_.blank_presents -ne 0 -or $_.text_presents -ne 2 -or ($_.text_content -join '|') -ne 'Speed|Traffic unavailable' -or -not $_.graphics_mode }).Count -eq 0) 'Production text metadata differs.'
         }
-        [ordered]@{ schema = 1; arm = $ColdArm; samples = $samples; gpu_allocation_gaps = $gpuFailed; scope = $provenance.measurement_scope } |
+        [ordered]@{ schema = 1; offscreen = [bool]$Offscreen; arm = $ColdArm; samples = $samples; gpu_allocation_gaps = $gpuFailed; scope = $provenance.measurement_scope } |
             ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $EvidenceDirectory 'cold-contribution.json') -Encoding utf8NoBOM
         Write-Output "Completed cold $ColdArm arm: 3 primary checkpoints. GPU allocation gaps: $gpuFailed. Evidence: $EvidenceDirectory"
         return
@@ -355,6 +382,18 @@ try {
         source_comparison = 'Reference GPU execution timing is unavailable'
         results = $gpuTimings
     } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $EvidenceDirectory 'gpu-main-draw.json') -Encoding utf8NoBOM
+    if ($NativeOnly) {
+        [ordered]@{
+            schema = 1; native_only = $true; offscreen = [bool]$Offscreen
+            native_measurements_complete = $true; memory_checkpoints = $lastSample
+            scenes = @($fixtures.scenes.Name); gpu_allocation_gaps = $gpuFailed
+            gpu_timing_batches_with_gaps = $gpuTimingGaps; reference_failure = $review.failure
+            scope = $provenance.measurement_scope
+        } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $EvidenceDirectory 'native-resources.json') -Encoding utf8NoBOM
+        Assert (-not $gpuFailed) 'Native GPU allocation measurements contain gaps; retained native results are incomplete.'
+        Write-Output "Completed $lastSample native-only memory phases; $gpuTimingGaps GPU timing batches have explicit gaps. No matched-reference acceptance claim. Evidence: $EvidenceDirectory"
+        return
+    }
     if (-not $GpuOnly) {
         $comparisons = foreach ($scene in $fixtures.scenes) {
             foreach ($width in 1920, 3840) {
@@ -366,7 +405,8 @@ try {
                         netmap_private_bytes = @($measured.private_bytes); reference_private_bytes = @($source.private_bytes)
                         netmap_working_set = @($measured.working_set); reference_working_set = @($source.working_set)
                         netmap_handles = @($measured.handles); netmap_gdi = @($measured.gdi_objects); netmap_user = @($measured.user_objects)
-                        note = 'Raw three-cycle samples; repeat warmed process runs to assess variation and growth. No automatic memory-acceptance claim.'
+                        offscreen = [bool]$Offscreen
+                        note = if ($Offscreen) { 'Native off-screen samples and the recorded source use different presentation conditions. These are diagnostics, not matched on-screen resource acceptance.' } else { 'Raw three-cycle samples; repeat warmed process runs to assess variation and growth. No automatic memory-acceptance claim.' }
                     }
                 }
             }
@@ -377,13 +417,14 @@ try {
     if ($GpuOnly) {
         Write-Output "Completed native GPU timing only; memory/resource comparison was not run. $gpuTimingGaps GPU timing batches have explicit gaps. Evidence: $EvidenceDirectory"
     } else {
-        Write-Output "Completed $lastSample matched memory phases; $gpuTimingGaps GPU timing batches have explicit gaps. Evidence: $EvidenceDirectory"
+        Write-Output "Completed $lastSample $(if ($Offscreen) { 'off-screen native' } else { 'matched' }) memory phases; $gpuTimingGaps GPU timing batches have explicit gaps. Evidence: $EvidenceDirectory"
     }
 } finally {
     [Environment]::SetEnvironmentVariable('NETMAP_MAP_RESOURCE_DIRECTORY', $previous, 'Process')
     [Environment]::SetEnvironmentVariable('NETMAP_MAP_RESOURCE_GPU_ONLY', $previousGpuOnly, 'Process')
     [Environment]::SetEnvironmentVariable('NETMAP_MAP_RESOURCE_COLD_ARM', $previousColdArm, 'Process')
     [Environment]::SetEnvironmentVariable('NETMAP_MAP_RESOURCE_VISUAL_FAMILIES', $previousVisual, 'Process')
+    [Environment]::SetEnvironmentVariable('NETMAP_MAP_RESOURCE_OFFSCREEN', $previousOffscreen, 'Process')
     if ($counterJob) { Stop-Job -Job $counterJob; Remove-Job -Job $counterJob -Force }
     if ($process) {
         if (-not $process.HasExited) {

@@ -9,9 +9,9 @@ use std::{
 use windows::{
     Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS},
     Win32::{
-        Foundation::{HANDLE, UNICODE_STRING},
+        Foundation::{FILETIME, HANDLE, UNICODE_STRING},
         System::Threading::{
-            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
             QueryFullProcessImageNameW,
         },
     },
@@ -19,11 +19,12 @@ use windows::{
 };
 
 use super::{
-    Observation, ProcessId, Window,
+    Observation, Process, ProcessId, Window,
     etw::{Clock, ProcessFact, ProcessKind},
 };
 
 pub(super) const MAX_NAME_BYTES: usize = 1024;
+pub(super) const MAX_PATH_BYTES: usize = 128 * 1024;
 const NAME_QUERIES_PER_SAMPLE: usize = 32;
 
 pub(super) fn valid_name(name: &str) -> bool {
@@ -34,12 +35,53 @@ pub(super) fn valid_name(name: &str) -> bool {
             .any(|value| value.is_control() || matches!(value, '\\' | '/' | ':'))
 }
 
-fn process_name(pid: u32) -> Option<Box<str>> {
+pub(super) fn valid_path(path: &str) -> bool {
+    path.len() <= MAX_PATH_BYTES
+        && path.encode_utf16().count() <= 32767
+        && std::path::Path::new(path).is_absolute()
+        && !path.chars().any(char::is_control)
+}
+
+fn process(pid: u32) -> Process {
     // SAFETY: A limited-information handle is opened only for the candidate PID.
     // Its instance identity is validated by censuses on both sides of this query.
-    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let Ok(handle) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return Process::default();
+    };
     // SAFETY: The successful open transfers its unique close obligation here.
     let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+    let mut creation = FILETIME::default();
+    let mut exit = FILETIME::default();
+    let mut kernel = FILETIME::default();
+    let mut user = FILETIME::default();
+    // SAFETY: The owned process handle and all four output records remain live.
+    let created = unsafe {
+        GetProcessTimes(
+            HANDLE(handle.as_raw_handle()),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    }
+    .ok()
+    .map(|()| (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+    .filter(|&created| created != 0);
+    let path = process_path(&handle);
+    let name = path
+        .as_deref()
+        .and_then(|path| path.rsplit(['\\', '/']).next())
+        .filter(|name| valid_name(name))
+        .map(Box::from);
+    Process {
+        name,
+        path,
+        created,
+        parent: None,
+    }
+}
+
+fn process_path(handle: &OwnedHandle) -> Option<Box<str>> {
     let mut path = vec![0_u16; 32768];
     let mut length = path.len() as u32;
     // SAFETY: Handle and complete initialized output remain live through the
@@ -54,8 +96,7 @@ fn process_name(pid: u32) -> Option<Box<str>> {
     }
     .ok()?;
     let path = String::from_utf16(path.get(..length as usize)?).ok()?;
-    let name = path.rsplit(['\\', '/']).next()?;
-    valid_name(name).then(|| Box::<str>::from(name))
+    valid_path(&path).then(|| path.into_boxed_str())
 }
 
 // SDK winternl.h (10.0.28000): windows-rs does not yet expose class 252 or
@@ -74,6 +115,7 @@ struct BasicProcess {
 pub(super) struct Census {
     pub window: Window,
     pub sequences: HashMap<u32, u64>,
+    pub parents: HashMap<u32, u32>,
 }
 
 impl Census {
@@ -101,6 +143,7 @@ impl Census {
                 }
                 let mut offset = 0;
                 let mut sequences = HashMap::new();
+                let mut parents = HashMap::new();
                 loop {
                     if offset > length - size_of::<BasicProcess>() {
                         return Err(io::Error::other("Invalid process census"));
@@ -119,6 +162,11 @@ impl Census {
                     let pid = u32::try_from(process.pid.0 as usize)
                         .map_err(|_| io::Error::other("Invalid process ID"))?;
                     sequences.insert(pid, process.sequence);
+                    let parent = u32::try_from(process.parent.0 as usize)
+                        .map_err(|_| io::Error::other("Invalid parent process ID"))?;
+                    if pid != 0 && parent != 0 && parent != pid {
+                        parents.insert(pid, parent);
+                    }
                     if process.next == 0 {
                         return Ok(Self {
                             window: Window {
@@ -126,6 +174,7 @@ impl Census {
                                 end: clock.now()?,
                             },
                             sequences,
+                            parents,
                         });
                     }
                     if (process.next as usize) < size_of::<BasicProcess>() {
@@ -185,6 +234,7 @@ struct Episode {
     missing: bool,
     trace: Option<Trace>,
     used: bool,
+    parent: Option<ProcessId>,
 }
 
 impl Episode {
@@ -200,6 +250,7 @@ impl Episode {
             missing: false,
             trace: None,
             used: false,
+            parent: None,
         }
     }
 
@@ -227,10 +278,22 @@ pub(super) struct Processes {
     rundown: bool,
     epoch: u64,
     since: Duration,
-    names: HashMap<ProcessId, Option<Box<str>>>,
+    metadata: HashMap<ProcessId, Process>,
 }
 
 impl Processes {
+    pub fn is_current(&self, process: ProcessId) -> bool {
+        self.episodes.get(&process.pid).is_some_and(|episodes| {
+            episodes.iter().any(|episode| {
+                episode.id == process
+                    && ((!episode.missing && episode.sequence.is_some())
+                        || episode.trace.is_some_and(|trace| {
+                            trace.trusted && trace.end.is_none() && !episode.missing
+                        }))
+            })
+        })
+    }
+
     fn current_sequence(&self, process: ProcessId) -> Option<u64> {
         self.episodes
             .get(&process.pid)?
@@ -239,19 +302,72 @@ impl Processes {
             .sequence
     }
 
-    pub fn names(
+    fn parent_candidate(&self, process: ProcessId, census: &Census) -> Option<ProcessId> {
+        let sequence = self.current_sequence(process)?;
+        if census.sequences.get(&process.pid) != Some(&sequence) {
+            return None;
+        }
+        let pid = *census.parents.get(&process.pid)?;
+        if pid == 0 || pid == process.pid {
+            return None;
+        }
+        self.episodes.get(&pid)?.iter().find_map(|episode| {
+            (!episode.missing
+                && episode.sequence.is_some()
+                && episode.sequence == census.sequences.get(&pid).copied())
+            .then_some(episode.id)
+        })
+    }
+
+    fn interests(
+        &self,
+        observed: &HashSet<ProcessId>,
+        census: Option<&Census>,
+    ) -> HashSet<ProcessId> {
+        let mut interested = observed.clone();
+        let mut pending: Vec<_> = observed.iter().copied().collect();
+        while let Some(process) = pending.pop() {
+            let parent = self
+                .metadata
+                .get(&process)
+                .and_then(|metadata| metadata.parent)
+                .or_else(|| {
+                    self.episodes
+                        .get(&process.pid)?
+                        .iter()
+                        .find(|episode| episode.id == process)?
+                        .parent
+                })
+                .or_else(|| census.and_then(|census| self.parent_candidate(process, census)));
+            if let Some(parent) = parent
+                && interested.insert(parent)
+            {
+                pending.push(parent);
+            }
+        }
+        interested
+    }
+
+    pub fn metadata(
         &mut self,
         observations: &[Observation],
         before: Option<&Census>,
         clock: Clock,
-    ) -> Arc<HashMap<ProcessId, Box<str>>> {
-        let interested: HashSet<_> = observations.iter().map(|row| row.tuple.process).collect();
-        self.names.retain(|process, _| interested.contains(process));
-        if let Some(before) = before {
+    ) -> Arc<HashMap<ProcessId, Process>> {
+        let observed: HashSet<_> = observations
+            .iter()
+            .filter_map(|row| row.tuple.process)
+            .collect();
+        let interested = self.interests(&observed, before);
+        self.metadata
+            .retain(|process, _| interested.contains(process));
+        if !interested.is_empty()
+            && let Some(before) = before
+        {
             let queried: Vec<_> = interested
                 .iter()
                 .filter_map(|&process| {
-                    if self.names.contains_key(&process) {
+                    if self.metadata.contains_key(&process) {
                         return None;
                     }
                     let sequence = self.current_sequence(process)?;
@@ -259,37 +375,95 @@ impl Processes {
                         .then_some((process, sequence))
                 })
                 .take(NAME_QUERIES_PER_SAMPLE)
-                .map(|(process, sequence)| (process, sequence, process_name(process.pid)))
+                .map(|(id, sequence)| (id, sequence, process(id.pid)))
                 .collect();
-            if !queried.is_empty()
-                && let Ok(after) = Census::read(clock)
-            {
-                self.accept_names(before, &after, queried);
+            if let Ok(after) = Census::read(clock) {
+                self.accept_metadata(before, &after, queried);
             }
         }
-        Arc::new(
-            self.names
-                .iter()
-                .filter_map(|(&process, name)| name.as_ref().map(|name| (process, name.clone())))
-                .collect(),
-        )
+        self.resolve_parents();
+        let mut published = HashMap::new();
+        let mut pending: Vec<_> = observed.into_iter().collect();
+        while let Some(process) = pending.pop() {
+            if published.contains_key(&process) {
+                continue;
+            }
+            if let Some(metadata) = self.metadata.get(&process) {
+                if let Some(parent) = metadata.parent {
+                    pending.push(parent);
+                }
+                published.insert(process, metadata.clone());
+            }
+        }
+        Arc::new(published)
     }
 
-    fn accept_names(
+    fn accept_metadata(
         &mut self,
         before: &Census,
         after: &Census,
-        queried: Vec<(ProcessId, u64, Option<Box<str>>)>,
+        queried: Vec<(ProcessId, u64, Process)>,
     ) {
-        for (process, sequence, name) in queried {
+        for (process, sequence, metadata) in queried {
             // A PID can change owner between OpenProcess and the native query.
             // Only this published episode's unchanged native sequence accepts
             // either a name or a cached unavailable result. Unknown stays unknown.
             if before.stable(after, process.pid) == Some(sequence)
                 && self.current_sequence(process) == Some(sequence)
             {
-                self.names.insert(process, name);
+                self.metadata.insert(process, metadata);
             }
+        }
+        // The numeric parent field is only a candidate. Both census identities
+        // must survive the metadata reads before creation times may bind them.
+        let parents: Vec<_> = self
+            .metadata
+            .iter()
+            .filter(|(_, metadata)| metadata.parent.is_none())
+            .filter_map(|(&process, _)| {
+                let parent = self.parent_candidate(process, before)?;
+                (self.parent_candidate(process, after) == Some(parent)
+                    && before.stable(after, process.pid) == self.current_sequence(process)
+                    && before.stable(after, parent.pid) == self.current_sequence(parent))
+                .then_some((process, parent))
+            })
+            .collect();
+        for (process, parent) in parents {
+            for id in [process, parent] {
+                if let Some(episode) = self
+                    .episodes
+                    .get_mut(&id.pid)
+                    .and_then(|episodes| episodes.iter_mut().find(|episode| episode.id == id))
+                {
+                    episode.used = true;
+                    if id == process {
+                        episode.parent = Some(parent);
+                    }
+                }
+            }
+        }
+        self.resolve_parents();
+    }
+
+    fn resolve_parents(&mut self) {
+        let parents: Vec<_> = self
+            .metadata
+            .iter()
+            .filter(|(_, metadata)| metadata.parent.is_none())
+            .filter_map(|(&process, metadata)| {
+                let parent = self
+                    .episodes
+                    .get(&process.pid)?
+                    .iter()
+                    .find(|episode| episode.id == process)?
+                    .parent?;
+                let created = metadata.created?;
+                let parent_created = self.metadata.get(&parent)?.created?;
+                (parent_created < created).then_some((process, parent))
+            })
+            .collect();
+        for (process, parent) in parents {
+            self.metadata.get_mut(&process).unwrap().parent = Some(parent);
         }
     }
 
@@ -304,6 +478,9 @@ impl Processes {
             }
         }
         for (&pid, &sequence) in &census.sequences {
+            if pid == 0 {
+                continue;
+            }
             let episodes = self.episodes.entry(pid).or_default();
             let index = episodes
                 .iter()
@@ -340,7 +517,7 @@ impl Processes {
     }
 
     pub fn event(&mut self, fact: ProcessFact) {
-        if fact.at <= self.since {
+        if fact.pid == 0 || fact.at <= self.since {
             return;
         }
         let episodes = self.episodes.entry(fact.pid).or_default();

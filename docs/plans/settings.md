@@ -1,5 +1,9 @@
 # NetMap Settings specification
 
+> **Removed on 2026-12-24.** NetMap is only the map now, so it no longer has this window.
+> This plan stays as the record of the removed design. The
+> [software specification](rust-map.md) owns the current behavior.
+
 Status: implementation in progress, 2026-10-23. The native shell, three lazy
 pages, preference/draft rules and asynchronous recoverable persistence are
 present. Native journey, layout/accessibility and runtime-effect acceptance
@@ -29,6 +33,14 @@ only for available features; stage 1 has no empty or disabled future categories.
 
 ## Window and content tree
 
+Menus contain commands for the current view and immediate application actions;
+Settings owns persistent preferences and occasional maintenance. City dataset
+download, update and cancellation live on the Location page, with progress and
+Cancel also available in the main status bar while an operation runs. There is
+no separate top-level Location menu or map-context origin command. Automatic
+origin is the normal path; manual coordinates are a fallback for a failed or
+incorrect discovery, not a primary navigation feature.
+
 The tree below is the information hierarchy. The left navigation is a flat
 native single-selection ListView, as in Goz; page sections are not nested
 navigation nodes.
@@ -40,9 +52,14 @@ Settings
 |   |-- Map                     | Heading: Map
 |   |                           |-- Display
 |   |                           |   |-- Detail: Countries / Cities [combo]
-|   |                           |   `-- Speeds: Top-left / Bottom-left /
-|   |                           |               Bottom-right [combo]
-|   |                           |-- Note: Windows appearance and motion settings apply
+|   |                           |   |-- Speeds: Top-left / Top-right / Bottom-left /
+|   |                           |   |           Bottom-right [combo]
+|   |                           |   |-- Theme: Windows default / Light / Dark [combo]
+|   |                           |   |-- Show memory use in the status bar [checkbox]
+|   |                           |   `-- Show CPU use in the status bar [checkbox]
+|   |                           |-- Note: map, title bar and connection rows follow theme;
+|   |                           |         other native controls retain Windows appearance;
+|   |                           |         Windows contrast and motion settings apply
 |   |                           `-- Reset [page button, lower right]
 |   |-- Connections             | Heading: Connections
 |   |                           |-- New connections
@@ -52,6 +69,8 @@ Settings
 |   |                           |   `-- Explanation: measured send/receive moves
 |   |                           |       toward destination/origin; it does not
 |   |                           |       restart establishment brightness
+|   |                           |-- Filtered software… [native list dialog]
+|   |                           |   `-- Executable paths; Restore selected / Restore all
 |   |                           `-- Reset
 |   `-- Location                | Heading: Location
 |                               |-- Map origin
@@ -87,6 +106,11 @@ detail if its data becomes unavailable and show the product's country fallback;
 explain the unavailable choice and provide the Location page route. Speed
 placement keeps TinyTorrent2's default when ported, recorded with that source
 revision. Do not invent a different default in the dialog.
+
+All push buttons use the shared native 14-dialog-unit height, including page
+actions, shell commands and the filtered-software dialog. Captions may determine
+width; wrapped content never increases button height. Reflow surrounding text or
+controls instead of inventing taller buttons for individual pages.
 
 Connections uses the defaults, duration rules and traffic behavior in
 [Connection visibility and traffic](rust-map.md#connection-visibility-and-traffic).

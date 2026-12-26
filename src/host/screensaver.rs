@@ -30,6 +30,20 @@ pub(crate) enum Mode {
     Preview(HWND),
 }
 
+/// Answers the Settings button of Windows' screen saver page.
+pub(crate) fn configure(owner: Option<usize>) {
+    let owner = owner.map(|value| HWND(value as *mut _));
+    // SAFETY: Windows supplied this window, and it only owns the modal message.
+    unsafe {
+        MessageBoxW(
+            owner.filter(|&owner| IsWindow(Some(owner)).as_bool()),
+            w!("This screen saver has no settings of its own.\n\nIt shows the same map as NetMap."),
+            w!("NetMap"),
+            MB_OK | MB_ICONINFORMATION,
+        );
+    }
+}
+
 struct Saver {
     app: Rc<Application>,
     mode: Mode,
@@ -165,7 +179,7 @@ impl Saver {
                 Some((self as *const Self).cast()),
             )?
         };
-        self.app.map.attach_surface(window)?;
+        self.app.map.attach_surface(window);
         Ok(window)
     }
 
@@ -320,6 +334,7 @@ impl Saver {
                 client.right.max(0) as u32,
                 client.bottom.max(0) as u32,
                 dpi,
+                Default::default(),
             )
         })();
         // SAFETY: Retire the prior wake after ending the matching paint.
@@ -521,10 +536,15 @@ unsafe extern "system" fn window_proc(
             }
             WM_WTSSESSION_CHANGE | WM_POWERBROADCAST => {
                 if window == saver.first.get() {
-                    if let Some(activity) = saver.activity.borrow_mut().as_mut() {
-                        activity.message(message, wparam, lparam);
-                    }
+                    let idle = saver
+                        .activity
+                        .borrow_mut()
+                        .as_mut()
+                        .is_some_and(|activity| activity.message(message, wparam, lparam));
                     saver.invalidate();
+                    if idle {
+                        saver.app.map.trim();
+                    }
                 }
                 return LRESULT(1);
             }

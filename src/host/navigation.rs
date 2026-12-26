@@ -3,323 +3,124 @@
 // If a copy was not distributed with this file, obtain one at https://mozilla.org/MPL/2.0/.
 
 use super::*;
-use crate::map::{Capture, Command, Direction, Input, Update};
+use crate::map::{Capture, Command, Direction, Help, Input, Update};
 use windows::Win32::{
     Foundation::POINT,
-    Graphics::Gdi::ScreenToClient,
-    System::SystemServices::{MK_LBUTTON, SS_CENTER, SS_CENTERIMAGE},
-    UI::Controls::{
-        NMHDR, NMTTDISPINFOW, TOOLTIPS_CLASSW, TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_POP,
-        TTM_SETMAXTIPWIDTH, TTN_GETDISPINFOW, TTS_ALWAYSTIP, TTS_NOPREFIX, TTTOOLINFOW,
-        WM_MOUSELEAVE,
-    },
+    Graphics::Gdi::{ClientToScreen, ScreenToClient},
+    System::SystemServices::{MK_LBUTTON, MK_SHIFT},
+    UI::Controls::WM_MOUSELEAVE,
+    UI::HiDpi::GetSystemMetricsForDpi,
     UI::Input::KeyboardAndMouse::*,
 };
 use windows_numerics::Vector2;
 
-pub(super) fn command(id: u16) -> Option<Command> {
-    match id {
-        ids::IDM_ZOOM_IN => Some(Command::ZoomIn),
-        ids::IDM_ZOOM_OUT => Some(Command::ZoomOut),
-        ids::IDM_FIT => Some(Command::Fit),
-        _ => None,
-    }
-}
+/// The height, in DIPs, of the strip where a title bar would be.
+const TITLE: f32 = 32.0;
+/// The part of a zoom step that a wheel notch takes with Ctrl.
+const FINE: f64 = 0.1;
+/// How long the help stays after the person's last step, in milliseconds.
+const HELP: u32 = 1500;
 
 impl Host {
-    pub(super) fn map_command(&self, id: u16) -> Result<bool> {
-        if let Some(command) = command(id) {
-            self.navigate(command);
-            return Ok(true);
-        }
-        use crate::app::settings::{self, Detail, Page};
-        let detail = match id {
-            ids::IDM_COUNTRIES => Some(Detail::Countries),
-            ids::IDM_CITIES => Some(Detail::Cities),
-            _ => None,
+    /// Shows the help for what the person does, for a moment.
+    fn show_help(&self, help: Help) {
+        // On the desktop there is no window to drag.
+        let help = match help {
+            Help::Drag if self.moving() => Help::Moving,
+            help => help,
         };
-        if let Some(detail) = detail {
-            self.app.choose_detail(detail);
-            self.focus_map();
-            return Ok(true);
-        }
-        if id == ids::IDM_ORIGIN && !self.window.get().is_invalid() {
-            settings::show(&self.app, self.window.get(), Page::Location)?;
-            return Ok(true);
-        }
-        Ok(false)
+        self.set_help(Some(help));
+        self.time_help();
     }
 
-    pub(super) fn create_tooltip(
-        &self,
-        instance: HINSTANCE,
-        window: HWND,
-        map: HWND,
-    ) -> Result<()> {
-        // SAFETY: One native tooltip is owned by our main window. Callback text
-        // stays in Host until that owner destroys the tooltip during shutdown.
+    pub(super) fn set_help(&self, help: Option<Help>) {
+        if self.app.map.set_help(help) {
+            self.apply_map_update(Update {
+                changed: true,
+                capture: self.app.map.capture(),
+            });
+        }
+    }
+
+    /// Lets the help go after a moment without another step.
+    fn time_help(&self) {
+        // SAFETY: The timer belongs to our own window.
         unsafe {
-            let tooltip = CreateWindowExW(
-                WS_EX_TOPMOST,
-                TOOLTIPS_CLASSW,
-                None,
-                WS_POPUP | WINDOW_STYLE(TTS_ALWAYSTIP | TTS_NOPREFIX),
-                0,
-                0,
-                0,
-                0,
-                Some(window),
-                None,
-                Some(instance),
-                None,
-            )?;
-            self.tooltip.set(tooltip);
-            let tool = TTTOOLINFOW {
-                cbSize: std::mem::size_of::<TTTOOLINFOW>() as u32,
-                uFlags: TTF_IDISHWND | TTF_SUBCLASS,
-                hwnd: map,
-                uId: map.0 as usize,
-                lpszText: windows::core::PWSTR(usize::MAX as *mut u16),
-                ..Default::default()
-            };
-            if SendMessageW(
-                tooltip,
-                TTM_ADDTOOLW,
-                None,
-                Some(LPARAM((&tool as *const TTTOOLINFOW) as isize)),
-            )
-            .0 == 0
-            {
-                return Err(Error::new(E_FAIL, "Could not attach map tooltip"));
-            }
-            SendMessageW(tooltip, TTM_SETMAXTIPWIDTH, None, Some(LPARAM(480)));
+            SetTimer(Some(self.window.get()), HELP_TIMER, HELP, None);
         }
-        Ok(())
     }
 
-    pub(super) fn refresh_tooltip(&self) {
-        let text = HSTRING::from(if self.app.map.panning() {
-            String::new()
-        } else {
-            self.app.inspection_description().unwrap_or_default()
-        });
-        if *self.tooltip_text.borrow() == text {
+    fn keep_help(&self) {
+        // SAFETY: Ends only our own window's timer.
+        unsafe {
+            let _ = KillTimer(Some(self.window.get()), HELP_TIMER);
+        }
+    }
+
+    pub(super) fn clear_help(&self) {
+        // The timer comes again while the person holds the map.
+        if self.app.map.pressed() {
             return;
         }
-        let tooltip = self.tooltip.get();
-        if !tooltip.is_invalid() {
-            // SAFETY: Hide any use of the previous callback text before replacing
-            // its storage. TTF_DI_SETITEM is never set, so each show asks again.
+        self.keep_help();
+        // On the desktop, the person must always see how to finish.
+        self.set_help(self.moving().then_some(Help::Moving));
+    }
+
+    /// Shows the pointed place's card beside the pointer, or beside the place
+    /// itself when the keyboard chose it.
+    pub(super) fn refresh_card(&self) {
+        let Some(card) = self.card.get() else {
+            return;
+        };
+        let pointed = if self.app.map.panning() {
+            None
+        } else {
+            self.app.pointed()
+        };
+        let Some((facts, place)) = pointed else {
+            card.hide();
+            return;
+        };
+        let at = if self.pointing.get() {
+            self.pointer.get()
+        } else {
+            let map = self.map_window.get();
+            // SAFETY: Maps a point of our live window to the screen.
             unsafe {
-                SendMessageW(tooltip, TTM_POP, None, None);
-            }
-        }
-        self.tooltip_text.replace(text);
-    }
-
-    pub(super) fn tooltip_notification(&self, lparam: LPARAM) -> bool {
-        if lparam.0 == 0 {
-            return false;
-        }
-        // SAFETY: WM_NOTIFY supplies a live NMHDR. Only our tooltip's matching
-        // notification has the larger writable NMTTDISPINFOW payload.
-        unsafe {
-            let header = &*(lparam.0 as *const NMHDR);
-            if header.hwndFrom != self.tooltip.get() || header.code != TTN_GETDISPINFOW {
-                return false;
-            }
-            let notification = &mut *(lparam.0 as *mut NMTTDISPINFOW);
-            notification.lpszText =
-                windows::core::PWSTR(self.tooltip_text.borrow().as_ptr() as *mut u16);
-        }
-        true
-    }
-
-    pub(super) fn create_navigation(&self, instance: HINSTANCE, window: HWND) -> Result<()> {
-        // SAFETY: These ordinary native controls belong to the main window;
-        // their IDs, font and lifetime are coordinated by Host.
-        unsafe {
-            self.zoom.set(CreateWindowExW(
-                Default::default(),
-                w!("STATIC"),
-                PCWSTR::null(),
-                WS_CHILD | WS_CLIPSIBLINGS | WINDOW_STYLE(SS_CENTER.0 | SS_CENTERIMAGE.0),
-                0,
-                0,
-                1,
-                1,
-                Some(window),
-                Some(HMENU(ids::IDC_ZOOM as usize as *mut _)),
-                Some(instance),
-                None,
-            )?);
-            self.fit.set(CreateWindowExW(
-                Default::default(),
-                w!("BUTTON"),
-                w!("&Fit"),
-                WS_CHILD | WS_CLIPSIBLINGS | WS_TABSTOP,
-                0,
-                0,
-                1,
-                1,
-                Some(window),
-                Some(HMENU(ids::IDC_FIT as usize as *mut _)),
-                Some(instance),
-                None,
-            )?);
-        }
-        Ok(())
-    }
-
-    pub(super) fn layout_navigation(&self, width: i32, height: i32, dpi: u32) -> Result<()> {
-        let scale = dpi as f64 / 96.0;
-        let px = |value: i32| (f64::from(value) * scale).round() as i32;
-        let left = (width - px(144)) / 2;
-        let top = (height - px(48)).max(0);
-        // SAFETY: Batch changed sibling positions under the same native parent.
-        unsafe {
-            let mut changed = Vec::with_capacity(2);
-            for (control, x, w) in [
-                (self.zoom.get(), left, px(72)),
-                (self.fit.get(), left + px(80), px(64)),
-            ] {
-                if control.is_invalid() {
-                    continue;
-                }
-                let mut previous = RECT::default();
-                GetWindowRect(control, &mut previous)?;
-                let mut point = POINT {
-                    x: previous.left,
-                    y: previous.top,
+                let place = place * (GetDpiForWindow(map) as f32 / 96.0);
+                let mut at = POINT {
+                    x: place.X as i32,
+                    y: place.Y as i32,
                 };
-                let _ = ScreenToClient(self.window.get(), &mut point);
-                if point.x != x
-                    || point.y != top
-                    || previous.right - previous.left != w
-                    || previous.bottom - previous.top != px(32)
-                {
-                    changed.push((control, x, w));
-                }
+                let _ = ClientToScreen(map, &mut at);
+                at
             }
-            if !changed.is_empty() {
-                let mut batch = BeginDeferWindowPos(changed.len() as i32)?;
-                for (control, x, w) in changed {
-                    batch = DeferWindowPos(
-                        batch,
-                        control,
-                        Some(HWND_TOP),
-                        x,
-                        top,
-                        w,
-                        px(32),
-                        SWP_NOACTIVATE,
-                    )?;
-                }
-                EndDeferWindowPos(batch)?;
-            }
-        }
-        self.refresh_navigation();
-        Ok(())
-    }
-
-    pub(super) fn refresh_navigation(&self) {
-        let view = self.app.map.viewport();
-        let visible = !self.on_desktop()
-            && self.view.get() != super::exploration::View::Table
-            && !view.fitted()
-            && view.size.X >= 176.0
-            && view.size.Y >= 64.0;
-        let text = HSTRING::from(format!("{:.1}×", view.zoom));
-        // SAFETY: Readback avoids replacing an unchanged caption. When hiding
-        // a focused command, move focus before removing it from the tab order.
-        unsafe {
-            if self.window.get().is_invalid() {
-                return;
-            }
-            if !visible && GetFocus() == self.fit.get() {
-                self.focus_map();
-            }
-            if self.window.get().is_invalid() {
-                return;
-            }
-            let zoom = self.zoom.get();
-            let mut current = [0u16; 32];
-            let length = GetWindowTextW(zoom, &mut current).max(0) as usize;
-            if current[..length] != text[..] {
-                let _ = SetWindowTextW(zoom, &text);
-            }
-            for control in [self.zoom.get(), self.fit.get()] {
-                if control.is_invalid() {
-                    continue;
-                }
-                let was_visible = GetWindowLongPtrW(control, GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
-                if was_visible != visible {
-                    let _ = ShowWindow(control, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
-                }
-            }
-            let bounds = if visible {
-                let (mut zoom, mut fit) = (RECT::default(), RECT::default());
-                if GetWindowRect(self.zoom.get(), &mut zoom).is_ok()
-                    && GetWindowRect(self.fit.get(), &mut fit).is_ok()
-                {
-                    let mut point = POINT {
-                        x: zoom.left.min(fit.left),
-                        y: zoom.top.min(fit.top),
-                    };
-                    let scale = GetDpiForWindow(self.map_window.get()) as f32 / 96.0;
-                    let width = zoom.right.max(fit.right) - point.x;
-                    let height = zoom.bottom.max(fit.bottom) - point.y;
-                    if ScreenToClient(self.map_window.get(), &mut point).as_bool() {
-                        Some(windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
-                            left: point.x as f32 / scale,
-                            top: point.y as f32 / scale,
-                            right: (point.x + width) as f32 / scale,
-                            bottom: (point.y + height) as f32 / scale,
-                        })
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            self.app.map.set_navigation_bounds(bounds);
+        };
+        if card.show(facts, at).is_err() {
+            card.hide();
         }
     }
 
     pub(super) fn navigation_key(&self, message: &MSG) -> bool {
+        // SAFETY: Only the map's own keys are interpreted here.
+        let focus = unsafe { GetFocus() };
+        if self.choosing.get() && focus == self.map_window.get() {
+            // Windows sends the keys that go with Alt as system keys.
+            if matches!(message.message, WM_KEYDOWN | WM_SYSKEYDOWN) {
+                self.choose_key(message.wParam.0 as u16);
+                return true;
+            }
+            return message.message == WM_SYSKEYUP;
+        }
         if message.message != WM_KEYDOWN {
             return false;
         }
-        if message.wParam.0 == VK_ESCAPE.0 as usize && self.split_drag.get().is_some() {
-            self.cancel_split();
-            return true;
-        }
-        // SAFETY: Only map/Fit keys are interpreted; future edit controls retain theirs.
-        let focus = unsafe { GetFocus() };
-        if message.wParam.0 == VK_ESCAPE.0 as usize
-            && self
-                .exploration
-                .get()
-                .is_some_and(|table| table.window() == focus)
-        {
-            self.clear_exploration();
-            return true;
-        }
-        (focus == self.map_window.get() || focus == self.fit.get())
-            && self.key(message.wParam.0 as u16)
+        focus == self.map_window.get() && self.key(message.wParam.0 as u16)
     }
 
     pub(super) fn focus_map(&self) {
-        let map = if self.view.get() == super::exploration::View::Table {
-            self.exploration
-                .get()
-                .map_or(self.map_window.get(), |table| table.window())
-        } else {
-            self.map_window.get()
-        };
+        let map = self.map_window.get();
         if !map.is_invalid() {
             // SAFETY: Focus only our live child, with no model borrow held.
             unsafe {
@@ -329,12 +130,18 @@ impl Host {
     }
 
     pub(super) fn navigate(&self, command: Command) {
-        if self.map_window.get().is_invalid() || !self.app.map.available(command) {
+        if self.map_window.get().is_invalid() {
+            return;
+        }
+        if !matches!(command, Command::Pan(_)) {
+            self.show_help(Help::Keys);
+        }
+        if !self.app.map.available(command) {
             return;
         }
         let update = match command {
-            Command::ZoomIn => self.app.zoom_inspection(1.0),
-            Command::ZoomOut => self.app.zoom_inspection(-1.0),
+            Command::ZoomIn => self.app.zoom_pointed(1.0),
+            Command::ZoomOut => self.app.zoom_pointed(-1.0),
             _ => self.app.map.input(Input::Command(command)),
         };
         self.apply_map_update(update);
@@ -343,6 +150,14 @@ impl Host {
 
     pub(super) fn apply_map_update(&self, update: Update) {
         self.app.prepare_scene();
+        if update.changed {
+            for desktop in self.desktop_windows() {
+                // SAFETY: Redraws only our own live window.
+                unsafe {
+                    let _ = InvalidateRect(Some(desktop), None, false);
+                }
+            }
+        }
         let map = self.map_window.get();
         if map.is_invalid() {
             return;
@@ -352,7 +167,6 @@ impl Host {
             unsafe {
                 let _ = InvalidateRect(Some(map), None, false);
             }
-            self.refresh_navigation();
             self.refresh_status();
             if self.map_window.get() != map {
                 return;
@@ -404,58 +218,8 @@ impl Host {
         }
     }
 
-    pub(super) fn update_navigation_menu(&self, menu: HMENU) {
-        for id in [ids::IDM_ZOOM_IN, ids::IDM_ZOOM_OUT, ids::IDM_FIT] {
-            let enabled = self.app.map.available(command(id).unwrap());
-            // SAFETY: The menu is provided by our message or owned popup. Flags
-            // update existing commands and do not transfer native ownership.
-            unsafe {
-                let _ = EnableMenuItem(
-                    menu,
-                    u32::from(id),
-                    MF_BYCOMMAND | if enabled { MF_ENABLED } else { MF_GRAYED },
-                );
-            }
-        }
-        use crate::app::settings::Detail;
-        let committed = self.app.preferences().committed.detail;
-        for (id, detail) in [
-            (ids::IDM_COUNTRIES, Detail::Countries),
-            (ids::IDM_CITIES, Detail::Cities),
-        ] {
-            // SAFETY: Refresh existing native commands from the shared owner;
-            // execution rechecks the same availability after modal menu reentry.
-            unsafe {
-                let _ = EnableMenuItem(
-                    menu,
-                    u32::from(id),
-                    MF_BYCOMMAND
-                        | if self.app.can_choose_detail(detail) {
-                            MF_ENABLED
-                        } else {
-                            MF_GRAYED
-                        },
-                );
-                let _ = CheckMenuItem(
-                    menu,
-                    u32::from(id),
-                    (MF_BYCOMMAND
-                        | if committed == detail {
-                            MF_CHECKED
-                        } else {
-                            MF_UNCHECKED
-                        })
-                    .0,
-                );
-            }
-        }
-    }
-
     fn map_point(&self, window: HWND, lparam: LPARAM, screen: bool) -> Vector2 {
-        let mut point = POINT {
-            x: lparam.0 as i16 as i32,
-            y: (lparam.0 >> 16) as i16 as i32,
-        };
+        let mut point = hosting::point(lparam.0);
         // SAFETY: Coordinates refer to our live map. Mouse-wheel/context-menu
         // coordinates are screen pixels; other mouse messages are client pixels.
         let dpi = unsafe {
@@ -487,17 +251,19 @@ impl Host {
             VK_UP if control => Some(Command::Pan(Direction::Up)),
             VK_DOWN if control => Some(Command::Pan(Direction::Down)),
             VK_ESCAPE => {
-                if !self.app.map.pressed() {
-                    self.clear_exploration();
+                if self.app.map.pressed() {
+                    let update = self.app.map.input(Input::Cancel);
+                    self.apply_map_update(update);
+                } else {
+                    self.close_map();
                 }
-                let update = self.app.map.input(Input::Cancel);
-                self.apply_map_update(update);
                 return true;
             }
             VK_LEFT | VK_UP | VK_RIGHT | VK_DOWN => {
+                self.pointing.set(false);
                 let update = self
                     .app
-                    .inspect_next(matches!(VIRTUAL_KEY(key), VK_LEFT | VK_UP));
+                    .point_next(matches!(VIRTUAL_KEY(key), VK_LEFT | VK_UP));
                 self.apply_map_update(update);
                 return true;
             }
@@ -511,77 +277,48 @@ impl Host {
         }
     }
 
-    fn map_menu(&self, window: HWND, lparam: LPARAM) -> Result<()> {
-        // SAFETY: This popup is owned for the modal call and destroyed afterward;
-        // the command runs only after rechecking the current model/window.
+    fn map_menu(&self, window: HWND, lparam: LPARAM) {
+        let at = if lparam.0 == -1 {
+            // The keyboard asked, so the menu opens in the middle of the map.
+            let mut bounds = RECT::default();
+            // SAFETY: Reads our live window into a local rectangle.
+            unsafe {
+                let _ = GetWindowRect(window, &mut bounds);
+            }
+            POINT {
+                x: (bounds.left + bounds.right) / 2,
+                y: (bounds.top + bounds.bottom) / 2,
+            }
+        } else {
+            hosting::point(lparam.0)
+        };
+        self.open_menu(at, true);
+    }
+
+    /// Lets Windows move the window with the pointer, as by a title bar.
+    fn drag_window(&self) {
+        self.pointing.set(false);
+        self.app.hover_map(None);
+        self.refresh_card();
+        self.keep_help();
+        let mut at = POINT::default();
+        // SAFETY: Windows runs the drag for our live window until the button is
+        // up. No model borrow spans it.
         unsafe {
-            let menu = CreatePopupMenu()?;
-            let result = (|| {
-                AppendMenuW(
-                    menu,
-                    MF_STRING,
-                    usize::from(ids::IDM_ZOOM_IN),
-                    w!("Zoom &in\t+"),
-                )?;
-                AppendMenuW(
-                    menu,
-                    MF_STRING,
-                    usize::from(ids::IDM_ZOOM_OUT),
-                    w!("Zoom &out\t-"),
-                )?;
-                AppendMenuW(
-                    menu,
-                    MF_STRING,
-                    usize::from(ids::IDM_FIT),
-                    w!("&Fit\tCtrl+0"),
-                )?;
-                AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-                AppendMenuW(
-                    menu,
-                    MF_STRING,
-                    usize::from(ids::IDM_COUNTRIES),
-                    w!("&Countries"),
-                )?;
-                AppendMenuW(menu, MF_STRING, usize::from(ids::IDM_CITIES), w!("C&ities"))?;
-                AppendMenuW(menu, MF_SEPARATOR, 0, None)?;
-                AppendMenuW(
-                    menu,
-                    MF_STRING,
-                    usize::from(ids::IDM_ORIGIN),
-                    w!("Map &origin..."),
-                )?;
-                self.update_navigation_menu(menu);
-                let point = if lparam.0 == -1 {
-                    let mut rect = RECT::default();
-                    GetWindowRect(window, &mut rect)?;
-                    POINT {
-                        x: (rect.left + rect.right) / 2,
-                        y: (rect.top + rect.bottom) / 2,
-                    }
-                } else {
-                    POINT {
-                        x: lparam.0 as i16 as i32,
-                        y: (lparam.0 >> 16) as i16 as i32,
-                    }
-                };
-                let selected = TrackPopupMenu(
-                    menu,
-                    TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                    point.x,
-                    point.y,
-                    None,
-                    window,
-                    None,
-                )
-                .0 as u16;
-                if self.map_window.get() == window {
-                    self.map_command(selected)?;
-                }
-                Ok(())
-            })();
-            let _ = DestroyMenu(menu);
-            result
+            // Windows holds back other messages until the pointer moves, so the
+            // help is drawn first.
+            let _ = UpdateWindow(self.map_window.get());
+            let _ = GetCursorPos(&mut at);
+            SendMessageW(
+                self.window.get(),
+                WM_NCLBUTTONDOWN,
+                Some(WPARAM(HTCAPTION as usize)),
+                Some(LPARAM(
+                    (at.x as u16 as isize) | ((at.y as u16 as isize) << 16),
+                )),
+            );
         }
+        self.time_help();
     }
 
     pub(super) fn map_input(
@@ -591,37 +328,70 @@ impl Host {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> Option<LRESULT> {
-        let was_pressed = self.app.map.pressed();
-        let was_panning = self.app.map.panning();
         let input = match message {
             WM_LBUTTONDOWN => {
                 self.focus_map();
                 if self.map_window.get() != window {
                     return Some(LRESULT(0));
                 }
-                Some(Input::Press(self.map_point(window, lparam, false)))
+                self.show_help(Help::Drag);
+                // The whole world leaves nothing to pan. Over a closer view, the
+                // top of the window or Shift still moves the window.
+                if !self.moving()
+                    && (self.app.map.viewport().fitted()
+                        || self.map_point(window, lparam, false).Y < TITLE
+                        || wparam.0 & MK_SHIFT.0 as usize != 0)
+                {
+                    self.drag_window();
+                    return Some(LRESULT(0));
+                }
+                // SAFETY: Reads the user's drag distance in DIPs.
+                let drag = unsafe {
+                    Vector2::new(
+                        GetSystemMetricsForDpi(SM_CXDRAG, 96) as f32,
+                        GetSystemMetricsForDpi(SM_CYDRAG, 96) as f32,
+                    )
+                };
+                Some(Input::Press {
+                    position: self.map_point(window, lparam, false),
+                    drag,
+                })
             }
             WM_MOUSEMOVE => Some(Input::Move {
                 position: self.map_point(window, lparam, false),
                 left_down: wparam.0 & MK_LBUTTON.0 as usize != 0,
             }),
-            WM_LBUTTONUP => Some(Input::Release(self.map_point(window, lparam, false))),
+            WM_LBUTTONUP => {
+                self.time_help();
+                Some(Input::Release(self.map_point(window, lparam, false)))
+            }
             WM_MOUSELEAVE => {
+                self.pointing.set(false);
                 self.app.hover_map(None);
+                self.refresh_card();
                 return Some(LRESULT(0));
             }
-            WM_LBUTTONDBLCLK => Some(Input::Zoom {
-                steps: 1.0,
-                anchor: self.map_point(window, lparam, false),
-            }),
+            WM_LBUTTONDBLCLK => {
+                self.show_help(Help::Scroll);
+                Some(Input::Zoom {
+                    steps: 1.0,
+                    anchor: self.map_point(window, lparam, false),
+                })
+            }
             WM_MOUSEWHEEL => {
                 let anchor = self.map_point(window, lparam, true);
                 let size = self.app.map.viewport().size;
                 if anchor.X < 0.0 || anchor.Y < 0.0 || anchor.X >= size.X || anchor.Y >= size.Y {
                     return None;
                 }
+                self.show_help(Help::Scroll);
+                // Windows sends a touchpad pinch as a wheel with MK_CONTROL. Only
+                // the key itself asks for fine steps, so a pinch keeps its speed.
+                // SAFETY: Reads this UI thread's keyboard state.
+                let fine = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
+                let notches = f64::from((wparam.0 >> 16) as i16) / 120.0;
                 Some(Input::Zoom {
-                    steps: f64::from((wparam.0 >> 16) as i16) / 120.0,
+                    steps: if fine { FINE * notches } else { notches },
                     anchor,
                 })
             }
@@ -645,15 +415,15 @@ impl Host {
                 return Some(LRESULT(1));
             }
             WM_CONTEXTMENU => {
-                if let Err(error) = self.map_menu(window, lparam) {
-                    self.fail(error);
-                }
+                self.map_menu(window, lparam);
                 return Some(LRESULT(0));
             }
             _ => None,
         };
         input.map(|input| {
+            let before = self.app.map.viewport();
             let update = self.app.map.input(input);
+            let view = self.app.map.viewport();
             if message == WM_MOUSEMOVE && !self.app.map.pressed() {
                 // SAFETY: Native leave tracking belongs to this live child.
                 unsafe {
@@ -664,11 +434,21 @@ impl Host {
                         ..Default::default()
                     });
                 }
-                self.app
-                    .hover_map(Some(self.map_point(window, lparam, false)));
-            } else if message == WM_LBUTTONUP && was_pressed && !was_panning {
-                self.app.choose_map(self.map_point(window, lparam, false));
-            } else if self.app.map.panning() {
+                let mut at = hosting::point(lparam.0);
+                // SAFETY: Maps a point of our live window to the screen.
+                unsafe {
+                    let _ = ClientToScreen(window, &mut at);
+                }
+                // Windows repeats a mouse move when a window, such as the card,
+                // appears near a still pointer. Only a real move points.
+                if self.pointer.replace(at) != at || self.pointing.get() {
+                    self.pointing.set(true);
+                    self.app
+                        .hover_map(Some(self.map_point(window, lparam, false)));
+                    self.refresh_card();
+                }
+            } else if view != before {
+                // The place under the pointer has moved away.
                 self.app.hover_map(None);
             }
             self.apply_map_update(update);

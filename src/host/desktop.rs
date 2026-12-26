@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, mem::size_of, rc::Rc};
+use std::{cell::Cell, marker::PhantomData, mem::size_of, rc::Rc, time::Instant};
 use windows::{
     Win32::{
         Foundation::{
@@ -9,10 +9,10 @@ use windows::{
         },
         UI::WindowsAndMessaging::*,
     },
-    core::{BOOL, Error, HRESULT, PCWSTR, Result, w},
+    core::{BOOL, Error, PCWSTR, Result, w},
 };
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Monitor {
     pub(crate) device: String,
     pub(crate) rect: RECT,
@@ -179,6 +179,65 @@ unsafe extern "system" fn find_host(window: HWND, value: LPARAM) -> BOOL {
     BOOL(1)
 }
 
+impl Monitor {
+    /// Windows' own name for a display, such as `\\.\DISPLAY5`, matches nothing
+    /// that a person sees. The size tells the screens apart.
+    pub(crate) fn label(&self, number: usize) -> String {
+        let width = self.rect.right - self.rect.left;
+        let height = self.rect.bottom - self.rect.top;
+        let main = if self.primary { " (main)" } else { "" };
+        format!("Screen {number}, {width} × {height}{main}")
+    }
+}
+
+/// The displays that show the map, with the main one first: the person's choices
+/// that are connected, and without any the main display.
+pub(crate) fn chosen<'a>(displays: &'a [Monitor], choices: &[String]) -> Vec<&'a Monitor> {
+    let mut chosen: Vec<_> = displays
+        .iter()
+        .filter(|display| choices.contains(&display.device))
+        .collect();
+    if chosen.is_empty() {
+        let main = displays.iter().find(|display| display.primary);
+        chosen.extend(main.or(displays.first()));
+    }
+    chosen.sort_by_key(|display| !display.primary);
+    chosen
+}
+
+/// The choices after the person selects `display`, while the map is on the
+/// `shown` ones. Nothing when that takes the map off the last one.
+pub(crate) fn toggled(
+    shown: &[&Monitor],
+    choices: &[String],
+    display: &Monitor,
+) -> Option<Vec<String>> {
+    // A choice that is not connected now stays, for when it is again.
+    let mut next = if shown.is_empty() {
+        Vec::new()
+    } else {
+        choices.to_vec()
+    };
+    for other in shown {
+        if !next.contains(&other.device) {
+            next.push(other.device.clone());
+        }
+    }
+    if !shown.contains(&display) {
+        next.push(display.device.clone());
+    } else if shown.len() > 1 {
+        next.retain(|device| *device != display.device);
+    } else {
+        return None;
+    }
+    // The main display alone needs no name, so the map follows it.
+    let main = shown.iter().chain([&display]).find(|other| other.primary);
+    if main.is_some_and(|main| next == [main.device.as_str()]) {
+        next.clear();
+    }
+    Some(next)
+}
+
 pub(crate) fn monitors() -> Result<Vec<Monitor>> {
     let mut found: Result<Vec<Monitor>> = Ok(Vec::new());
     // SAFETY: The callback receives this live stack-owned result only during
@@ -233,166 +292,82 @@ unsafe extern "system" fn read_monitor(
     BOOL(1)
 }
 
-/// UI-thread-owned attachment. Drop restores only our map child, never an
-/// Explorer window. Host must retire it before destroying the normal parent.
+/// The map's own window behind the desktop icons of one display, which this
+/// destroys when it goes. Explorer's windows stay as they are.
 pub(crate) struct Attached {
     map: Window,
-    original_parent: Window,
     attachment: Attachment,
-    style: isize,
-    extended: isize,
-    bounds: RECT,
-    restored: bool,
+    pub(crate) monitor: Monitor,
+    /// The share of it that other windows leave in sight.
+    pub(crate) in_sight: Cell<f32>,
+    /// When it went there.
+    pub(crate) since: Instant,
     ui_thread: PhantomData<Rc<()>>,
 }
 
+/// Puts the hidden `map` behind the icons, and takes it over also on failure.
 pub(crate) fn attach(map: HWND, attachment: &Attachment, monitor: &Monitor) -> Result<Attached> {
+    let attached = Attached {
+        map: Window::read(map).map_err(|error| native("Read owned map identity", error))?,
+        attachment: attachment.clone(),
+        monitor: monitor.clone(),
+        in_sight: Cell::new(1.0),
+        since: Instant::now(),
+        ui_thread: PhantomData,
+    };
     if !attachment.valid() {
         return Err(unavailable(
             "Explorer's desktop host changed; try desktop mode again",
         ));
     }
     // SAFETY: Called on the map's owning UI thread, with no model borrow held.
-    // The existing map is a child of the still-live normal NetMap window.
+    // Only our own window moves.
     unsafe {
-        let parent = GetParent(map).map_err(|error| native("Read normal map parent", error))?;
-        let mut bounds = RECT::default();
-        GetWindowRect(map, &mut bounds).map_err(|error| native("Read normal map bounds", error))?;
-        bounds = map_rect(bounds, None, Some(parent))
-            .map_err(|error| native("Map normal bounds into original parent", error))?;
-        let mut attached = Attached {
-            map: Window::read(map).map_err(|error| native("Read owned map identity", error))?,
-            original_parent: Window::read(parent)
-                .map_err(|error| native("Read original parent identity", error))?,
-            attachment: attachment.clone(),
-            style: GetWindowLongPtrW(map, GWL_STYLE),
-            extended: GetWindowLongPtrW(map, GWL_EXSTYLE),
-            bounds,
-            restored: false,
-            ui_thread: PhantomData,
-        };
-        let result = (|| {
-            set_style(
-                map,
-                GWL_STYLE,
-                (attached.style & !((WS_POPUP | WS_TABSTOP).0 as isize))
-                    | (WS_CHILD | WS_DISABLED).0 as isize,
-            )
-            .map_err(|error| native("Set passive desktop map style", error))?;
-            set_style(
-                map,
-                GWL_EXSTYLE,
-                attached.extended
-                    | (WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW).0 as isize,
-            )
-            .map_err(|error| native("Set nonactivating desktop map extended style", error))?;
-            SetParent(map, Some(attachment.parent.hwnd()))
-                .map_err(|error| native("Attach map to Explorer WorkerW", error))?;
-            let area = map_rect(monitor.rect, None, Some(attachment.parent.hwnd()))
-                .map_err(|error| native("Map monitor bounds into Explorer WorkerW", error))?;
-            SetWindowPos(
-                map,
-                Some(HWND_BOTTOM),
-                area.left,
-                area.top,
-                area.right - area.left,
-                area.bottom - area.top,
-                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-            )
-            .map_err(|error| native("Position desktop map behind icons", error))?;
-            if !attached.valid() {
-                return Err(unavailable(
-                    "Explorer changed or rejected the desktop map attachment",
-                ));
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            // Rollback is also repeated by Drop if this attempt fails.
-            let _ = attached.restore();
-            return Err(error);
-        }
-        Ok(attached)
+        SetParent(map, Some(attachment.parent.hwnd()))
+            .map_err(|error| native("Attach map to Explorer WorkerW", error))?;
+        let area = map_rect(monitor.rect, None, Some(attachment.parent.hwnd()))
+            .map_err(|error| native("Map monitor bounds into Explorer WorkerW", error))?;
+        SetWindowPos(
+            map,
+            Some(HWND_BOTTOM),
+            area.left,
+            area.top,
+            area.right - area.left,
+            area.bottom - area.top,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        )
+        .map_err(|error| native("Position desktop map behind icons", error))?;
     }
+    if !attached.valid() {
+        return Err(unavailable(
+            "Explorer changed or rejected the desktop map attachment",
+        ));
+    }
+    Ok(attached)
 }
 
 impl Attached {
+    pub(crate) fn window(&self) -> HWND {
+        self.map.hwnd()
+    }
+
     pub(crate) fn valid(&self) -> bool {
         self.map.valid() && self.attachment.valid()
             // SAFETY: Identity checks above precede this non-messaging query.
             && unsafe { GetParent(self.map.hwnd()) }.is_ok_and(|parent| parent == self.attachment.parent.hwnd())
     }
-
-    pub(crate) fn detach(mut self) -> Result<()> {
-        self.restore()
-    }
-
-    fn restore(&mut self) -> Result<()> {
-        if self.restored {
-            return Ok(());
-        }
-        if !self.map.valid() {
-            self.restored = true;
-            return Ok(());
-        }
-        if !self.original_parent.valid() {
-            return Err(unavailable(
-                "The normal map window was destroyed before desktop detachment",
-            ));
-        }
-        let map = self.map.hwnd();
-        // SAFETY: Both windows are our UI-thread-owned original identities.
-        // Never reparent into an Explorer or reused normal-window handle.
-        unsafe {
-            SetParent(map, Some(self.original_parent.hwnd()))
-                .map_err(|error| native("Restore normal map parent", error))?;
-            set_style(map, GWL_STYLE, self.style)
-                .map_err(|error| native("Restore normal map style", error))?;
-            set_style(map, GWL_EXSTYLE, self.extended)
-                .map_err(|error| native("Restore normal map extended style", error))?;
-            SetWindowPos(
-                map,
-                None,
-                self.bounds.left,
-                self.bounds.top,
-                self.bounds.right - self.bounds.left,
-                self.bounds.bottom - self.bounds.top,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            )
-            .map_err(|error| native("Restore normal map bounds", error))?;
-        }
-        self.restored = true;
-        Ok(())
-    }
 }
 
 impl Drop for Attached {
     fn drop(&mut self) {
-        let _ = self.restore();
-    }
-}
-
-fn set_style(window: HWND, index: WINDOW_LONG_PTR_INDEX, value: isize) -> Result<()> {
-    // SAFETY: Only the caller's own window styles are changed. Style messages
-    // can reenter our procedure and change last-error even after a successful
-    // zero-valued previous style. Verify the requested 32-bit native state;
-    // preserve the call's error only when that state was not established.
-    unsafe {
-        SetLastError(ERROR_SUCCESS);
-        let previous = SetWindowLongPtrW(window, index, value);
-        let error = GetLastError();
-        if IsWindow(Some(window)).as_bool()
-            && GetWindowLongPtrW(window, index) as u32 == value as u32
-        {
-            return Ok(());
-        }
-        if previous == 0 && error != ERROR_SUCCESS {
-            return Err(Error::from_hresult(HRESULT::from_win32(error.0)));
+        // Explorer takes the map with it when it ends.
+        if self.map.valid() {
+            // SAFETY: The identity check shows that this is still our window.
+            unsafe {
+                let _ = DestroyWindow(self.map.hwnd());
+            }
         }
     }
-    Err(unavailable(
-        "Windows did not retain the requested map window style",
-    ))
 }
 
 fn map_rect(rect: RECT, from: Option<HWND>, to: Option<HWND>) -> Result<RECT> {
@@ -428,4 +403,47 @@ fn unavailable(message: &str) -> Error {
 
 fn native(operation: &str, error: Error) -> Error {
     Error::new(error.code(), format!("{operation}: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_person_ticks_any_displays_and_the_main_one_serves_without_a_choice() {
+        let display = |device: &str, primary| Monitor {
+            device: device.into(),
+            rect: RECT::default(),
+            primary,
+        };
+        let all = [display("A", false), display("B", true), display("C", false)];
+        let [a, b, c] = &all;
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(chosen(&all, &[]), [b]);
+        assert_eq!(chosen(&all, &names(&["gone"])), [b]);
+        assert_eq!(chosen(&all, &names(&["A", "B", "gone"])), [b, a]);
+
+        // Off: the selected display alone.
+        assert_eq!(toggled(&[], &names(&["C"]), a), Some(names(&["A"])));
+        assert_eq!(toggled(&[], &names(&["C"]), b), Some(Vec::new()));
+        // On: one more, one less, and none.
+        assert_eq!(toggled(&[b], &[], c), Some(names(&["B", "C"])));
+        assert_eq!(
+            toggled(&[b, c], &names(&["B", "C"]), b),
+            Some(names(&["C"]))
+        );
+        assert_eq!(toggled(&[b, c], &names(&["B", "C"]), c), Some(Vec::new()));
+        assert_eq!(toggled(&[b], &[], b), None);
+        // A display that is unplugged keeps its choice.
+        assert_eq!(
+            toggled(&[b], &names(&["gone"]), a),
+            Some(names(&["gone", "B", "A"]))
+        );
+    }
 }

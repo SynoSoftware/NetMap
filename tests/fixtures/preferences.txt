@@ -1,0 +1,4 @@
+NetMap preferences 1
+detail=countries
+bright=10
+fade=20

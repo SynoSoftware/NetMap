@@ -5,10 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 use windows::{
-    Win32::{
-        Foundation::HWND,
-        Graphics::Direct2D::Common::{D2D_RECT_F, D2D1_COLOR_F},
-    },
+    Win32::{Foundation::HWND, Graphics::Direct2D::Common::D2D1_COLOR_F},
     core::Result,
 };
 
@@ -34,17 +31,8 @@ pub(crate) struct Presentations {
     pub returned: Cell<Option<Instant>>,
     pub attempts: Cell<u64>,
     pub latest: Cell<Option<PresentedFrame>>,
-    pub pulses: RefCell<Vec<PresentedPulse>>,
     pub capture: RefCell<Option<std::path::PathBuf>>,
     pub captured: Cell<Option<PresentedFrame>>,
-}
-
-#[cfg(test)]
-#[derive(Clone)]
-pub(crate) struct PresentedPulse {
-    pub key: model::DestinationKey,
-    pub sending: bool,
-    pub position: Vector2,
 }
 
 #[cfg(test)]
@@ -77,6 +65,11 @@ impl Default for Map {
 #[derive(Default)]
 struct State {
     viewport: Viewport,
+    /// The size in DIPs of the desktop that shows the map.
+    desktop: Option<Vector2>,
+    // When the view last moved, and the scale it last rested at.
+    moved: Option<Instant>,
+    shown: Vector2,
     navigation: Navigation,
     world: Option<Arc<World>>,
     origin: Option<Point>,
@@ -85,27 +78,90 @@ struct State {
     highlight: Option<Highlight>,
     appearance: Appearance,
     speeds: Speeds,
-    navigation_bounds: Option<D2D_RECT_F>,
+    traffic: Option<Traffic>,
+    note: Arc<str>,
+    usage: Option<Usage>,
+    help: Option<Help>,
+    hint: Arc<str>,
+    dots: Dots,
+    dot_speed: DotSpeed,
     revision: u64,
+}
+
+// Rebuilding detail or merging places at every step of a zoom or pan would be
+// thrown away by the next step, so both wait until the view has stayed this long.
+const REST: Duration = Duration::from_millis(250);
+
+impl State {
+    /// The view whose scale groups the places. The window and the desktop show
+    /// the same places, and opening the window changes none on the desktop.
+    fn grouping(&self) -> Viewport {
+        let mut view = self.viewport;
+        if let Some(size) = self.desktop {
+            view.resize(f64::from(size.X), f64::from(size.Y));
+        }
+        view
+    }
+
+    /// The time left until a moving view rests.
+    fn rest(&self) -> Option<Duration> {
+        REST.checked_sub(self.moved?.elapsed())
+            .filter(|left| !left.is_zero())
+    }
 }
 
 pub struct Prepared {
     pub viewport: Viewport,
+    /// The time left until the view rests; none while it does.
+    pub rest: Option<Duration>,
     pub world: Option<Arc<World>>,
     pub model: Arc<model::Model>,
     pub origin: Option<Point>,
     pub now: Duration,
     pub highlight: Option<Highlight>,
-    pub inspection: Inspection,
+    /// The place that the pointer or the keys chose.
+    pub pointed: Option<model::DestinationKey>,
     pub appearance: Appearance,
     pub speeds: Speeds,
-    pub navigation_bounds: Option<D2D_RECT_F>,
+    pub traffic: Option<Traffic>,
+    /// Takes the place of the traffic, unless it is empty.
+    pub note: Arc<str>,
+    /// How busy the processor is; none unless the person asked for it.
+    pub usage: Option<Usage>,
+    pub help: Option<Help>,
+    /// What the map asks or answers; empty for nothing to say.
+    pub hint: Arc<str>,
+    /// How fast dots move along the lines; none while no dots do.
+    pub dots: Option<DotSpeed>,
     revision: u64,
+}
+
+impl Prepared {
+    /// Whether the map glides from one sample to the next. Only the dots already
+    /// draw every frame, and a still map changes once with each sample.
+    fn glides(&self) -> bool {
+        self.dots.is_some() && !self.appearance.static_marks()
+    }
 }
 
 pub struct Update {
     pub changed: bool,
     pub capture: Capture,
+}
+
+/// The part of the world that the map shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct View {
+    pub center: Point,
+    pub zoom: f32,
+}
+
+fn dips(width: u32, height: u32, dpi: u32) -> Vector2 {
+    let scale = 96.0 / f64::from(dpi.max(1));
+    Vector2::new(
+        (f64::from(width) * scale) as f32,
+        (f64::from(height) * scale) as f32,
+    )
 }
 
 pub enum Frame {
@@ -114,12 +170,29 @@ pub enum Frame {
     After(Duration),
 }
 
+/// Where dots move along the lines, the way that their traffic goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Dots {
+    #[default]
+    Off,
+    Window,
+    Everywhere,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DotSpeed {
+    Slow,
+    #[default]
+    Medium,
+    Fast,
+}
+
+/// The corner of the map's right side that shows the speeds.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SpeedCorner {
-    TopLeft,
-    BottomLeft,
+    Top,
     #[default]
-    BottomRight,
+    Bottom,
 }
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -128,10 +201,60 @@ pub struct Speeds {
     pub rates: Option<Rates>,
 }
 
-#[derive(Clone, Default, PartialEq, Eq)]
-pub struct Inspection {
-    pub pointed: Option<model::DestinationKey>,
-    pub selected: Option<model::Place>,
+/// The PC's connections, and the countries that they reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Traffic {
+    pub connections: usize,
+    /// 0 while no location is known.
+    pub countries: usize,
+}
+
+impl Traffic {
+    /// The words that follow the two numbers.
+    fn words(self) -> (&'static str, &'static str) {
+        let word = |count, one, more| if count == 1 { one } else { more };
+        (
+            word(self.connections, "connection", "connections"),
+            word(self.countries, "country", "countries"),
+        )
+    }
+}
+
+impl std::fmt::Display for Traffic {
+    fn fmt(&self, text: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (connections, countries) = self.words();
+        write!(text, "{} {connections}", self.connections)?;
+        if self.countries > 0 {
+            write!(text, " · {} {countries}", self.countries)?;
+        }
+        Ok(())
+    }
+}
+
+/// Parts of the time of all logical processors, from 0 to 1.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Usage {
+    pub pc: f64,
+    pub netmap: f64,
+}
+
+impl std::fmt::Display for Usage {
+    fn fmt(&self, text: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (pc, netmap) = (100.0 * self.pc, 100.0 * self.netmap);
+        write!(text, "CPU {pc:.0}% · NetMap {netmap:.1}%")
+    }
+}
+
+/// What the person does now. The help on the map is about that alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Help {
+    /// Zooms with the mouse.
+    Scroll,
+    /// Zooms with the keyboard.
+    Keys,
+    Drag,
+    /// Has the map on the desktop in front, to move it.
+    Moving,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -139,6 +262,8 @@ pub struct Appearance {
     pub palette: Palette,
     pub contrast: Option<(D2D1_COLOR_F, D2D1_COLOR_F)>,
     pub animations: bool,
+    /// Whether the window behind the map shows a blur of what lies under it.
+    pub translucent: bool,
 }
 
 impl Default for Appearance {
@@ -147,6 +272,7 @@ impl Default for Appearance {
             palette: Palette::default(),
             contrast: None,
             animations: true,
+            translucent: false,
         }
     }
 }
@@ -162,6 +288,7 @@ impl Appearance {
                 download: ink,
                 upload: ink,
             },
+            None if self.translucent => self.palette.translucent(),
             None => self.palette,
         }
     }
@@ -195,28 +322,104 @@ impl Map {
 
     #[cfg(test)]
     pub(crate) fn observe_presentations(&self) -> Result<std::rc::Rc<Presentations>> {
-        let observations = std::rc::Rc::new(Presentations::default());
-        let attached = self.with_renderer(|renderer| {
-            renderer.observe_presentations(std::rc::Rc::clone(&observations))
-        })?;
-        if attached.is_none() {
-            return Err(windows::core::Error::new(
+        let unattached = || {
+            windows::core::Error::new(
                 windows::Win32::Foundation::E_FAIL,
                 "Native check requires an attached map renderer",
-            ));
-        }
+            )
+        };
+        let target = self.target.get().ok_or_else(unattached)?;
+        let observations = std::rc::Rc::new(Presentations::default());
+        self.with_renderer(|renderer| {
+            renderer.attach(target)?;
+            renderer.observe_presentations(std::rc::Rc::clone(&observations))
+        })?
+        .ok_or_else(unattached)?;
         Ok(observations)
     }
 
-    pub fn set_navigation_bounds(&self, bounds: Option<D2D_RECT_F>) {
+    /// Shows a note in place of the counts under the speeds; empty for the
+    /// counts.
+    pub fn set_note(&self, note: &str) -> bool {
         let mut state = self.state.borrow_mut();
-        if state.navigation_bounds != bounds {
-            state.navigation_bounds = bounds;
+        if *state.note == *note {
+            return false;
+        }
+        state.note = note.into();
+        state.revision += 1;
+        true
+    }
+
+    pub fn set_help(&self, help: Option<Help>) -> bool {
+        let mut state = self.state.borrow_mut();
+        if state.help == help {
+            return false;
+        }
+        state.help = help;
+        state.revision += 1;
+        true
+    }
+
+    pub fn set_hint(&self, hint: &str) -> bool {
+        let mut state = self.state.borrow_mut();
+        if *state.hint == *hint {
+            return false;
+        }
+        state.hint = hint.into();
+        state.revision += 1;
+        true
+    }
+
+    pub fn set_dots(&self, dots: Dots, speed: DotSpeed) -> bool {
+        let mut state = self.state.borrow_mut();
+        if (state.dots, state.dot_speed) == (dots, speed) {
+            return false;
+        }
+        state.dots = dots;
+        state.dot_speed = speed;
+        state.revision += 1;
+        true
+    }
+
+    /// What the map shows; nothing while that is the whole world.
+    pub fn view(&self) -> Option<View> {
+        let view = self.state.borrow().viewport;
+        (!view.fitted()).then(|| View {
+            center: view.geographic_center(),
+            zoom: view.zoom,
+        })
+    }
+
+    pub fn show(&self, view: View) -> Update {
+        let mut state = self.state.borrow_mut();
+        let State {
+            navigation,
+            viewport,
+            ..
+        } = &mut *state;
+        let capture = navigation.input(viewport, Input::Cancel);
+        viewport.show(view.center, view.zoom);
+        state.shown = state.grouping().axis_scale();
+        state.revision += 1;
+        Update {
+            changed: true,
+            capture,
+        }
+    }
+
+    pub fn set_corner(&self, corner: SpeedCorner) {
+        let mut state = self.state.borrow_mut();
+        if state.speeds.corner != corner {
+            state.speeds.corner = corner;
             state.revision += 1;
         }
     }
-    pub fn set_speeds(&self, speeds: Speeds) -> bool {
+    pub fn set_rates(&self, rates: Option<Rates>) -> bool {
         let mut state = self.state.borrow_mut();
+        let speeds = Speeds {
+            corner: state.speeds.corner,
+            rates,
+        };
         if state.speeds == speeds {
             return false;
         }
@@ -224,6 +427,34 @@ impl Map {
         state.revision += 1;
         true
     }
+    pub fn rates(&self) -> Option<Rates> {
+        self.state.borrow().speeds.rates
+    }
+    pub fn set_traffic(&self, traffic: Option<Traffic>) -> bool {
+        let mut state = self.state.borrow_mut();
+        if state.traffic == traffic {
+            return false;
+        }
+        state.traffic = traffic;
+        state.revision += 1;
+        true
+    }
+    pub fn set_usage(&self, usage: Option<Usage>) -> bool {
+        let mut state = self.state.borrow_mut();
+        if state.usage == usage {
+            return false;
+        }
+        state.usage = usage;
+        state.revision += 1;
+        true
+    }
+    pub fn usage(&self) -> Option<Usage> {
+        self.state.borrow().usage
+    }
+    pub fn traffic(&self) -> Option<Traffic> {
+        self.state.borrow().traffic
+    }
+
     pub fn appearance(&self) -> Appearance {
         self.state.borrow().appearance
     }
@@ -237,18 +468,15 @@ impl Map {
         state.revision += 1;
         true
     }
-    pub fn attach(&self, target: HWND) -> Result<()> {
+    /// Draws on `target` from its next paint on, which can also recover a lost
+    /// device.
+    pub fn attach(&self, target: HWND) {
         self.target.set(Some(target));
-        self.with_renderer(|renderer| renderer.attach(target))
-            .map(|_| ())
     }
 
-    pub fn graphics_mode(&self) -> Option<&'static str> {
-        self.renderer
-            .borrow()
-            .as_ref()
-            .filter(|_| self.target.get().is_some())
-            .map(|renderer| renderer.graphics_mode())
+    #[cfg(test)]
+    pub fn attached(&self) -> bool {
+        self.target.get().is_some() && self.renderer.borrow().is_some()
     }
 
     pub fn detach(&self) {
@@ -256,10 +484,16 @@ impl Map {
         let _ = self.with_renderer(|_| Ok(()));
     }
 
-    pub fn attach_surface(&self, target: HWND) -> Result<()> {
+    /// Release expendable driver storage before display/session idle.
+    pub fn trim(&self) {
+        let _ = self.with_renderer(|renderer| {
+            renderer.trim();
+            Ok(())
+        });
+    }
+
+    pub fn attach_surface(&self, target: HWND) {
         self.surfaces.borrow_mut().insert(target.0 as isize);
-        self.with_renderer(|renderer| renderer.attach(target))
-            .map(|_| ())
     }
 
     pub fn detach_surface(&self, target: HWND) {
@@ -267,13 +501,28 @@ impl Map {
         let _ = self.with_renderer(|_| Ok(()));
     }
 
-    pub fn paint_surface(&self, target: HWND, width: u32, height: u32, dpi: u32) -> Result<Frame> {
-        let mut prepared = self.prepared(Inspection::default());
-        prepared.viewport.resize(
-            f64::from(width) * 96.0 / f64::from(dpi.max(1)),
-            f64::from(height) * 96.0 / f64::from(dpi.max(1)),
-        );
-        prepared.navigation_bounds = None;
+    /// Draws the same view on another window, without what belongs to the
+    /// window that takes the person's input.
+    pub fn paint_surface(
+        &self,
+        target: HWND,
+        width: u32,
+        height: u32,
+        dpi: u32,
+        corner: SpeedCorner,
+    ) -> Result<Frame> {
+        let mut prepared = self.prepared(None);
+        prepared.speeds.corner = corner;
+        if self.state.borrow().dots != Dots::Everywhere {
+            prepared.dots = None;
+        }
+        prepared.appearance.translucent = false;
+        prepared.help = None;
+        prepared.hint = Arc::default();
+        let size = dips(width, height, dpi);
+        prepared
+            .viewport
+            .resize(f64::from(size.X), f64::from(size.Y));
         if !self.surfaces.borrow().contains(&(target.0 as isize)) {
             return Ok(Frame::Idle);
         }
@@ -374,56 +623,66 @@ impl Map {
     }
 
     pub fn hit(&self, position: Vector2) -> Option<model::DestinationKey> {
-        let state = self.state.borrow();
-        let now = state.sampled.map_or(Duration::ZERO, |(at, sampled)| {
-            at.saturating_add(sampled.elapsed())
-        });
         self.renderer.borrow().as_ref()?.hit_target(
             self.target.get()?,
-            &state.viewport,
+            &self.state.borrow().viewport,
             position,
-            now,
-            state.highlight?,
-            state.appearance.static_marks(),
         )
     }
 
-    pub fn place(&self, key: &model::DestinationKey) -> Option<model::Place> {
+    /// Whether the map still shows a place.
+    pub fn holds(&self, key: &model::DestinationKey) -> bool {
+        self.state.borrow().model.destination(key).is_some()
+    }
+
+    /// The scale that places are merged for, in DIPs per degree of longitude
+    /// and latitude.
+    pub fn shown(&self) -> Vector2 {
+        self.state.borrow().shown
+    }
+
+    /// The scale of the whole world, which groups the parts of a country.
+    pub fn fitted_scale(&self) -> f32 {
+        self.state.borrow().grouping().scale
+    }
+
+    /// Takes the size of the desktop that shows the map; none while none does.
+    pub fn set_desktop(&self, size: Option<(u32, u32, u32)>) {
+        self.state.borrow_mut().desktop = size.map(|(width, height, dpi)| dips(width, height, dpi));
+    }
+
+    /// Takes the scale of a view that has come to rest. Returns whether it
+    /// changed, so the places must be merged again.
+    pub fn settle(&self) -> bool {
+        let mut state = self.state.borrow_mut();
+        let shown = state.grouping().axis_scale();
+        if state.shown == shown || state.navigation.panning() || state.rest().is_some() {
+            return false;
+        }
+        state.shown = shown;
+        true
+    }
+
+    pub fn describe(&self, key: &model::DestinationKey) -> Option<String> {
         let state = self.state.borrow();
-        let destination = state
-            .model
-            .destinations
-            .iter()
-            .find(|destination| destination.key == *key)?;
-        Some(state.model.groups[destination.group].place.clone())
+        Some(state.model.describe(state.model.destination(key)?))
     }
 
-    pub fn has_place(&self, place: &model::Place) -> bool {
-        self.state
-            .borrow()
-            .model
-            .groups
-            .iter()
-            .any(|group| group.place == *place)
-    }
-
-    pub fn describe(&self, inspection: &Inspection) -> Option<String> {
+    /// The facts of a place, and where it is in the window in DIPs.
+    pub fn pointed(&self, key: &model::DestinationKey) -> Option<(model::Facts, Vector2)> {
         let state = self.state.borrow();
-        let destination = state
-            .model
-            .destinations
-            .iter()
-            .find(|destination| inspection.pointed.as_ref() == Some(&destination.key))
-            .or_else(|| {
-                state.model.destinations.iter().find(|destination| {
-                    inspection.selected.as_ref()
-                        == Some(&state.model.groups[destination.group].place)
-                })
-            })?;
-        Some(state.model.describe(destination))
+        let destination = state.model.destination(key)?;
+        Some((
+            state.model.facts(destination),
+            state.viewport.screen(destination.landing.point),
+        ))
     }
 
-    pub fn cycle(&self, inspection: &Inspection, backwards: bool) -> Option<model::DestinationKey> {
+    pub fn cycle(
+        &self,
+        pointed: Option<&model::DestinationKey>,
+        backwards: bool,
+    ) -> Option<model::DestinationKey> {
         let state = self.state.borrow();
         if state.viewport.scale <= 0.0 {
             return None;
@@ -437,11 +696,11 @@ impl Map {
             .destinations
             .iter()
             .filter(|destination| {
-                let group = &state.model.groups[destination.group];
-                highlight.opacity(group.introduced, now, state.appearance.static_marks()) > 0.0
-                    || group
-                        .rates
-                        .is_some_and(|rates| rates.received + rates.sent > 0.0)
+                state.model.groups_of(destination).any(|group| {
+                    group.active > 0
+                        || highlight.opacity(group.introduced, now, state.appearance.static_marks())
+                            > 0.0
+                })
             })
             .collect();
         if destinations.is_empty() {
@@ -449,31 +708,21 @@ impl Map {
         }
         let current = destinations
             .iter()
-            .position(|destination| inspection.pointed.as_ref() == Some(&destination.key))
-            .or_else(|| {
-                destinations.iter().position(|destination| {
-                    inspection.selected.as_ref()
-                        == Some(&state.model.groups[destination.group].place)
-                })
-            });
+            .position(|destination| pointed == Some(&destination.landing.key));
         let index = match current {
             Some(index) if backwards => (index + destinations.len() - 1) % destinations.len(),
             Some(index) => (index + 1) % destinations.len(),
             None if backwards => destinations.len() - 1,
             None => 0,
         };
-        Some(destinations[index].key.clone())
+        Some(destinations[index].landing.key.clone())
     }
 
     pub fn reveal(&self, key: &model::DestinationKey) -> Update {
         let point = {
             let state = self.state.borrow();
-            state
-                .model
-                .destinations
-                .iter()
-                .find(|destination| destination.key == *key)
-                .map(|destination| destination.point)
+            let destination = state.model.destination(key);
+            destination.map(|destination| destination.landing.point)
         };
         point.map_or(
             Update {
@@ -484,34 +733,16 @@ impl Map {
         )
     }
 
-    pub fn zoom_inspection(&self, inspection: &Inspection, steps: f64) -> Update {
-        let key = inspection.pointed.clone().or_else(|| {
-            let state = self.state.borrow();
-            state
-                .model
-                .destinations
-                .iter()
-                .find(|destination| {
-                    inspection.selected.as_ref()
-                        == Some(&state.model.groups[destination.group].place)
-                })
-                .map(|destination| destination.key.clone())
-        });
-        if let Some(key) = &key {
+    pub fn zoom_pointed(&self, pointed: Option<&model::DestinationKey>, steps: f64) -> Update {
+        if let Some(key) = pointed {
             self.reveal(key);
         }
         let anchor = {
             let state = self.state.borrow();
-            key.as_ref()
-                .and_then(|key| {
-                    state
-                        .model
-                        .destinations
-                        .iter()
-                        .find(|destination| destination.key == *key)
-                })
+            pointed
+                .and_then(|key| state.model.destination(key))
                 .map_or(state.viewport.offset, |destination| {
-                    state.viewport.screen(destination.point)
+                    state.viewport.screen(destination.landing.point)
                 })
         };
         self.input(Input::Zoom { steps, anchor })
@@ -536,6 +767,7 @@ impl Map {
         let capture = navigation.input(viewport, input);
         let changed = state.viewport != before;
         if changed {
+            state.moved = Some(Instant::now());
             state.revision += 1;
         }
         Update { changed, capture }
@@ -543,10 +775,7 @@ impl Map {
 
     pub fn resize(&self, width: u32, height: u32, dpi: u32) -> Update {
         let mut state = self.state.borrow_mut();
-        let size = windows_numerics::Vector2::new(
-            (f64::from(width) * 96.0 / f64::from(dpi)) as f32,
-            (f64::from(height) * 96.0 / f64::from(dpi)) as f32,
-        );
+        let size = dips(width, height, dpi);
         if state.viewport.size == size {
             return Update {
                 changed: false,
@@ -559,10 +788,8 @@ impl Map {
             ..
         } = &mut *state;
         let capture = navigation.input(viewport, Input::Cancel);
-        state.viewport.resize(
-            f64::from(width) * 96.0 / f64::from(dpi),
-            f64::from(height) * 96.0 / f64::from(dpi),
-        );
+        state.viewport.resize(f64::from(size.X), f64::from(size.Y));
+        state.shown = state.grouping().axis_scale();
         state.revision += 1;
         Update {
             changed: true,
@@ -575,9 +802,9 @@ impl Map {
         width: u32,
         height: u32,
         dpi: u32,
-        inspection: Inspection,
+        pointed: Option<model::DestinationKey>,
     ) -> Result<Frame> {
-        let prepared = self.prepared(inspection);
+        let prepared = self.prepared(pointed);
         let target = self.target.get();
         let Some(target) = target else {
             return Ok(Frame::Idle);
@@ -612,10 +839,11 @@ impl Map {
         result.map(Some)
     }
 
-    fn prepared(&self, inspection: Inspection) -> Prepared {
+    fn prepared(&self, pointed: Option<model::DestinationKey>) -> Prepared {
         let state = self.state.borrow();
         Prepared {
             viewport: state.viewport,
+            rest: state.rest(),
             world: state.world.clone(),
             model: Arc::clone(&state.model),
             origin: state.origin,
@@ -623,10 +851,15 @@ impl Map {
                 at.saturating_add(sampled.elapsed())
             }),
             highlight: state.highlight,
-            inspection,
+            pointed,
             appearance: state.appearance,
             speeds: state.speeds,
-            navigation_bounds: state.navigation_bounds,
+            traffic: state.traffic,
+            note: Arc::clone(&state.note),
+            usage: state.usage,
+            help: state.help,
+            hint: Arc::clone(&state.hint),
+            dots: (state.dots != Dots::Off).then_some(state.dot_speed),
             revision: state.revision,
         }
     }

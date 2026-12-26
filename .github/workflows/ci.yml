@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  push:
+    # scripts/github.ps1 sends the working tree to `work`.
+    branches: [main, work]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Apart from the checks, so a failing test does not hold back the program.
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      # rust-toolchain.toml names the toolchain. The cache comes after it,
+      # because its key holds the compiler's version.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Build
+        shell: pwsh
+        run: ./scripts/build.ps1 -Configuration Release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: netmap
+          path: target/x86_64-pc-windows-msvc/release/netmap.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  # Installs, updates and removes the real NetMap, as nothing else can.
+  setup:
+    needs: build
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: netmap
+          path: artifacts/github
+      - name: Make Setup
+        shell: pwsh
+        run: |
+          $installer = "$env:RUNNER_TEMP/innosetup.exe"
+          Invoke-WebRequest https://github.com/jrsoftware/issrc/releases/download/is-7_1_0/innosetup-7.1.0-x64.exe -OutFile $installer
+          $signature = Get-AuthenticodeSignature $installer
+          if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Pyrsys B\.V\.') { throw 'Inno Setup is not signed by its publisher.' }
+          Start-Process $installer -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CURRENTUSER', '/PORTABLE=1', "/DIR=$env:RUNNER_TEMP\inno" -Wait
+          ./scripts/installer.ps1 -Program artifacts/github/netmap.exe -ISCCPath "$env:RUNNER_TEMP/inno/ISCC.exe"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: setup
+          path: artifacts/packages/*/*-Setup.exe
+          if-no-files-found: error
+      - name: Walk through Setup
+        shell: pwsh
+        run: ./tests/native-setup.ps1 -Setup (Get-ChildItem artifacts/packages/*/*-Setup.exe)[0].FullName
+
+  # Each step runs although an earlier one failed, so one run reports every
+  # error that can be known.
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        if: ${{ !cancelled() }}
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        if: ${{ !cancelled() }}
+        run: cargo test --locked --all-targets --no-fail-fast

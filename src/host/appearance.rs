@@ -17,6 +17,33 @@ impl Host {
                 capture: self.app.map.capture(),
             });
         }
+        self.refresh_native_appearance();
+    }
+
+    pub(super) fn refresh_native_appearance(&self) {
+        let mut appearance = self.app.map.appearance();
+        let colors = appearance.colors();
+        let moving = self.moving();
+        let transparency = self.app.transparency();
+        appearance.translucent = appearance.contrast.is_none() && !moving && transparency;
+        // This runs for every snapshot, and DWM redraws the frame at each set.
+        let frame = Some((appearance, moving, transparency));
+        if self.frame.replace(frame) != frame {
+            let dark = appearance.contrast.is_none() && colors.background.r < 0.5;
+            acrylic::shape(self.window.get(), dark, !moving);
+            // Without the blur, the map must cover the desktop itself.
+            appearance.translucent &= acrylic::blur(self.window.get(), appearance.translucent);
+            if let Some(card) = self.card.get() {
+                card.set_surface(self.surface());
+            }
+            self.refresh_menu();
+            if self.app.map.set_appearance(appearance) {
+                self.apply_map_update(crate::map::Update {
+                    changed: true,
+                    capture: self.app.map.capture(),
+                });
+            }
+        }
     }
 }
 
@@ -53,6 +80,7 @@ pub(super) fn refresh(app: &Application) -> bool {
                     )
                 }),
             animations: animations.as_bool(),
+            translucent: app.map.appearance().translucent,
         }
     };
     app.map.set_appearance(appearance)
@@ -65,4 +93,10 @@ fn color(value: u32) -> D2D1_COLOR_F {
         b: ((value >> 16) & 255) as f32 / 255.0,
         a: 1.0,
     }
+}
+
+pub(super) fn colorref(value: D2D1_COLOR_F) -> u32 {
+    (value.r * 255.0).round() as u32
+        | ((value.g * 255.0).round() as u32) << 8
+        | ((value.b * 255.0).round() as u32) << 16
 }

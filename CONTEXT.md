@@ -9,6 +9,14 @@ locations. This glossary names the connection facts and what the map represents.
 One running occurrence of a program. A PID may refer to different process
 instances at different times.
 
+**Parent process**:
+The verified process instance that created another process instance. A numeric
+parent PID without matching lifetime evidence does not establish this relationship.
+
+**Program**:
+An executable identified by its full Windows path, which can have several process
+instances. Unavailable executable identity remains distinct from an identified program.
+
 **Endpoint**:
 A network address and port, including an IPv6 scope where applicable. Local and
 remote identify its relationship to this PC.
@@ -22,9 +30,15 @@ Datagrams observed between one process's local and remote endpoints. It does not
 establish the lifetime of a UDP socket or imply a TCP-style connection.
 
 **Observation**:
-The facts NetMap has captured about a TCP connection or an observed UDP flow,
+The facts NetMap has captured about a TCP connection, observed UDP flow or
+endpoint traffic,
 including available activity and location information. An observation can
 describe a recently ended connection as well as a current one.
+
+**Endpoint traffic**:
+Captured traffic between local and remote endpoints whose process or connection
+lifetime cannot be established. Its address, direction and observed bytes remain
+useful facts. It does not identify an application or prove a TCP connection lifetime.
 
 **Establishment highlight**:
 The initial bright appearance of a newly observed connection, followed by its
@@ -34,9 +48,9 @@ configured dimming period. It denotes establishment, not ongoing traffic.
 Measured send/receive bytes in the current observation interval. An open TCP
 connection may be idle, and an establishment highlight does not imply activity.
 
-**Traffic pulse**:
-A directional indication of measured activity on a guide: send toward the
-destination and receive toward the origin.
+**Route color**:
+The main direction of a guide's measured traffic: the download color when this PC
+receives more, and the upload color when it sends more.
 
 **Place**:
 A geographic scope: a country, a supplied coordinate, or a country's
@@ -47,9 +61,10 @@ The observations represented by one place, with their combined counts and
 activity.
 
 **Destination**:
-A map representation of a group at a supplied or estimated position. Several
-estimated destinations can represent the same group; they do not assign its
-individual connections to cities.
+A map representation of one or more groups at a supplied or estimated position.
+Places too close to tell apart at the shown zoom share one destination, which
+lands at the busiest of them. Several estimated destinations can represent the
+same group; they do not assign its individual connections to cities.
 
 **Guide**:
 A geographic great-circle arc from the origin to a destination. It describes

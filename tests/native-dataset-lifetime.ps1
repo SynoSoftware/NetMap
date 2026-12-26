@@ -27,13 +27,12 @@ $result = [ordered]@{
     CityDatabase = $CityDatabase
     SourceSHA256 = $sourceHash
     IsAdministrator = $isAdministrator
-    Scope = 'Actual registered city operation using flushed, production-validated local candidates; real replacement-before-reopen failure, rollback/retry, modal Settings availability via real reader reports, and sole-install-job Host fallback followed by canonical/backup restart reads. This is an explicit boundary interruption, not interruption inside an atomic OS call. No public HTTP, UAC, global input, OS settings or alternate installer.'
+    Scope = 'Actual registered city operation using flushed, production-validated local candidates; real replacement-before-reopen failure, rollback/retry, and sole-install-job Host fallback followed by canonical/backup restart reads. This is an explicit boundary interruption, not interruption inside an atomic OS call. No public HTTP, UAC, global input, OS settings or alternate installer.'
     Checks = @()
     Passed = $false
 }
 $tests = @(
     @{ Name = 'host::native_dataset::native_dataset_reopen_failure_rolls_back_and_retry_installs'; Mode = 'rollback'; Profile = 'rollback'; Seed = $true; Exit = 0 },
-    @{ Name = 'host::native_dataset::native_settings_revalidates_cities_after_actual_dataset_changes'; Mode = 'availability'; Profile = 'availability'; Seed = $false; Exit = 0 },
     @{ Name = 'host::native_dataset::native_dataset_replacement_survives_host_fallback'; Mode = 'fallback'; Profile = 'interrupted'; Seed = $true; Exit = 1 },
     @{ Name = 'host::native_dataset::native_dataset_restart_reads_replacement_and_recoverable_backup'; Mode = 'restart'; Profile = 'interrupted'; Seed = $false; Exit = 0 }
 )
@@ -60,7 +59,7 @@ try {
         $data = Join-Path $profileRoot 'NetMap'
         if ($test.Mode -ne 'restart') {
             New-Item -ItemType Directory -Path $data | Out-Null
-            Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/manual-preferences.txt') -Destination (Join-Path $data 'preferences.txt')
+            Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/preferences.txt') -Destination (Join-Path $data 'preferences.txt')
             if ($test.Seed) { Copy-Item -LiteralPath $CityDatabase -Destination (Join-Path $data 'city.mmdb') }
         }
         $env:LOCALAPPDATA = $profileRoot
@@ -99,14 +98,6 @@ try {
                 Check-CityFile (Join-Path $data 'city.mmdb')
                 Check-CityFile (Join-Path $data 'city-displaced-new.evidence')
                 if (@(Get-ChildItem -LiteralPath $data -Filter '*.backup').Count -ne 0) { throw 'Successful retry left an installer backup.' }
-            }
-            'availability' {
-                $proof = Require-Event $events 'settings_availability_verified'
-                if ($proof.ready_version -le $proof.missing_version -or $proof.withdrawn_version -le $proof.ready_version -or
-                    -not $proof.raw_latitude_retained -or -not $proof.stale_cities_rejected) { throw 'Modal current-availability/draft evidence is incomplete.' }
-                Check-CityFile (Join-Path $data 'city-withdrawn.evidence')
-                if (Test-Path -LiteralPath (Join-Path $data 'city.mmdb')) { throw 'Withdrawn canonical dataset still exists.' }
-                if ((Get-Content -LiteralPath (Join-Path $data 'preferences.txt') -Raw) -notmatch '(?m)^detail=countries\r?$') { throw 'Rejected Cities draft changed saved preferences.' }
             }
             'fallback' {
                 $boundary = Require-Event $events 'replacement_before_reopen'

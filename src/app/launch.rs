@@ -2,11 +2,18 @@ use std::{ffi::OsString, io, path::PathBuf};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
+    /// The person starts NetMap, and so sees its window.
     Window,
+    /// Windows starts NetMap, which goes behind the icons without a window.
+    SignIn,
     ScreenSaver,
     Preview(usize),
     Configure(Option<usize>),
     Collector,
+    /// Setup's question: whether the map is the desktop background.
+    ReadDesktop,
+    /// Setup's answer from the person.
+    SaveDesktop(bool),
 }
 
 pub(crate) struct Launch {
@@ -29,6 +36,16 @@ impl Launch {
         };
         if first == "--collector" {
             launch.mode = Mode::Collector;
+        } else if first == "--sign-in" {
+            launch.mode = Mode::SignIn;
+        } else if first == "--read-desktop" {
+            launch.mode = Mode::ReadDesktop;
+        } else if first == "--save-desktop" {
+            launch.mode = Mode::SaveDesktop(match arguments.next().as_deref() {
+                Some(choice) if choice == "on" => true,
+                Some(choice) if choice == "off" => false,
+                _ => return Err(io::Error::other("--save-desktop requires on or off")),
+            });
         } else if first == "--assets" {
             launch.assets = arguments
                 .next()
@@ -97,7 +114,14 @@ mod tests {
         assert_eq!(parse(&["/c"]).unwrap().mode, Mode::Configure(None));
         assert_eq!(parse(&["/c:0"]).unwrap().mode, Mode::Configure(None));
         assert_eq!(parse(&["--collector"]).unwrap().mode, Mode::Collector);
+        assert_eq!(parse(&["--sign-in"]).unwrap().mode, Mode::SignIn);
+        assert_eq!(parse(&["--read-desktop"]).unwrap().mode, Mode::ReadDesktop);
+        let save = |choice| parse(&["--save-desktop", choice]).unwrap().mode;
+        assert_eq!(save("on"), Mode::SaveDesktop(true));
+        assert_eq!(save("off"), Mode::SaveDesktop(false));
         for invalid in [
+            vec!["--save-desktop"],
+            vec!["--save-desktop", "1"],
             vec!["/p"],
             vec!["/p", "0"],
             vec!["/s:123"],

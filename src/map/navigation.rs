@@ -1,4 +1,4 @@
-// Ported from TinyTorrent2 PeerMap/Navigation.cs at 95be5335eff5261d4f94b2e77a4bc0db0dcbf151.
+// Ported from TinyTorrent2 PeerMap/Navigation.cs at a04fa9c4ffb40922b1932cc07ad4e02eb43ff3ef.
 // This Source Code Form is subject to the Mozilla Public License, v. 2.0.
 // If a copy was not distributed with this file, obtain one at https://mozilla.org/MPL/2.0/.
 
@@ -23,14 +23,27 @@ pub enum Command {
 }
 
 pub enum Input {
-    Press(Vector2),
-    Move { position: Vector2, left_down: bool },
-    Captured { id: u64, success: bool },
+    Press {
+        position: Vector2,
+        /// How far the pointer moves along either axis before it drags.
+        drag: Vector2,
+    },
+    Move {
+        position: Vector2,
+        left_down: bool,
+    },
+    Captured {
+        id: u64,
+        success: bool,
+    },
     Release(Vector2),
     Cancel,
     Rebase(f32),
     Reveal(Point),
-    Zoom { steps: f64, anchor: Vector2 },
+    Zoom {
+        steps: f64,
+        anchor: Vector2,
+    },
     Command(Command),
 }
 
@@ -62,9 +75,21 @@ enum Drag {
 
 struct Grip {
     start: Vector2,
+    drag: Vector2,
     point: Vector2,
     center: Vector2,
     ratio: f32,
+}
+
+impl Grip {
+    fn drags(&self, position: Vector2) -> bool {
+        let moved = position - self.start;
+        moved.X.abs() >= self.drag.X || moved.Y.abs() >= self.drag.Y
+    }
+
+    fn pull(&self, view: &mut Viewport, position: Vector2) {
+        view.hold_from(self.center, view.zoom, self.point, position);
+    }
 }
 
 impl Navigation {
@@ -97,9 +122,13 @@ impl Navigation {
 
     pub fn input(&mut self, view: &mut Viewport, input: Input) -> Capture {
         match input {
-            Input::Press(start) if matches!(self.drag, Drag::Idle) && view.scale > 0.0 => {
+            Input::Press {
+                position: start,
+                drag,
+            } if matches!(self.drag, Drag::Idle) && view.scale > 0.0 => {
                 self.drag = Drag::Pressed(Grip {
                     start,
+                    drag,
                     point: view.to_map(start),
                     center: view.center,
                     ratio: view.ratio,
@@ -113,7 +142,7 @@ impl Navigation {
                     return self.end(view, true);
                 }
                 match &mut self.drag {
-                    Drag::Pressed(grip) if (position - grip.start).length_squared() >= 16.0 => {
+                    Drag::Pressed(grip) if grip.drags(position) => {
                         let Drag::Pressed(grip) = std::mem::take(&mut self.drag) else {
                             unreachable!()
                         };
@@ -128,7 +157,7 @@ impl Navigation {
                     Drag::Capturing {
                         position: latest, ..
                     } => *latest = position,
-                    Drag::Panning(grip) => view.hold(view.zoom, grip.point, position),
+                    Drag::Panning(grip) => grip.pull(view, position),
                     _ => {}
                 }
             }
@@ -144,12 +173,12 @@ impl Navigation {
                 if !success {
                     return Capture::Release;
                 }
-                view.hold(view.zoom, grip.point, position);
+                grip.pull(view, position);
                 self.drag = Drag::Panning(grip);
             }
             Input::Release(position) => {
                 if let Drag::Panning(grip) = &self.drag {
-                    view.hold(view.zoom, grip.point, position);
+                    grip.pull(view, position);
                 }
                 return self.end(view, false);
             }
@@ -212,17 +241,24 @@ mod tests {
         view
     }
 
+    fn press(position: Vector2) -> Input {
+        Input::Press {
+            position,
+            drag: Vector2::new(4.0, 6.0),
+        }
+    }
+
     #[test]
-    fn drag_waits_for_four_dips_and_successful_capture_before_panning() {
+    fn drag_waits_for_the_windows_distance_and_successful_capture_before_panning() {
         let mut view = view();
         let original = view;
         let mut navigation = Navigation::default();
-        navigation.input(&mut view, Input::Press(Vector2::new(600.0, 300.0)));
+        navigation.input(&mut view, press(Vector2::new(600.0, 300.0)));
         assert!(
             navigation.input(
                 &mut view,
                 Input::Move {
-                    position: Vector2::new(603.0, 300.0),
+                    position: Vector2::new(603.0, 305.0),
                     left_down: true
                 }
             ) == Capture::Keep
@@ -255,7 +291,7 @@ mod tests {
         let mut navigation = Navigation::default();
         let start = Vector2::new(600.0, 300.0);
         let grip = view.to_map(start);
-        navigation.input(&mut view, Input::Press(start));
+        navigation.input(&mut view, press(start));
         navigation.input(
             &mut view,
             Input::Move {
@@ -288,7 +324,7 @@ mod tests {
         let original = view;
         let mut navigation = Navigation::default();
         let start = view.offset;
-        navigation.input(&mut view, Input::Press(start));
+        navigation.input(&mut view, press(start));
         navigation.input(
             &mut view,
             Input::Move {
@@ -306,7 +342,7 @@ mod tests {
         assert!(view != original);
         navigation.input(&mut view, Input::Cancel);
         assert!(view == original);
-        navigation.input(&mut view, Input::Press(start));
+        navigation.input(&mut view, press(start));
         navigation.input(
             &mut view,
             Input::Move {
@@ -335,7 +371,7 @@ mod tests {
         let mut navigation = Navigation::default();
         let start = view.offset;
         for id in [1, 2] {
-            navigation.input(&mut view, Input::Press(start));
+            navigation.input(&mut view, press(start));
             assert!(
                 navigation.input(
                     &mut view,
@@ -394,7 +430,7 @@ mod tests {
         let mut view = view();
         let mut navigation = Navigation::default();
         let start = view.offset;
-        navigation.input(&mut view, Input::Press(start));
+        navigation.input(&mut view, press(start));
         navigation.input(
             &mut view,
             Input::Move {

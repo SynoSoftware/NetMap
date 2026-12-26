@@ -1,8 +1,5 @@
-use super::{ConnectionCommand, ConnectionUpdate, Reporter};
-use crate::{
-    app::exploration::Rows,
-    connections::{Collector, Highlight, etw, pipe},
-};
+use super::{ConnectionCommand, ConnectionUpdate, Reporter, usage::Meter};
+use crate::connections::{Collector, Highlight, etw, pipe};
 use std::{
     sync::{
         Arc, Mutex,
@@ -33,15 +30,16 @@ pub(super) fn run(
 ) {
     let mut collector: Option<Collector> = None;
     let mut client: Option<pipe::Client> = None;
+    let mut meter = Meter::default();
     let mut generation = 0u64;
     let mut source = None;
     let mut last_broker = None;
-    let mut rows: Option<Arc<Rows>> = None;
     let mut next_probe = Instant::now();
     let mut next_sample = Instant::now();
+    let mut next_accumulate = Instant::now();
     while !retired.load(Ordering::Acquire) {
         while let Ok(command) = requests.try_recv() {
-            command.apply(&mut highlight, &mut rows, source, collector.as_mut());
+            command.apply(&mut highlight, source, collector.as_mut());
         }
         if client.is_none() && Instant::now() >= next_probe {
             next_probe = Instant::now() + Duration::from_secs(5);
@@ -50,7 +48,7 @@ pub(super) fn run(
                 // source. Its consumer can finish on its registered worker.
                 collector.take();
                 client = Some(connected);
-                rows = None;
+                meter = Meter::default();
             }
         }
         if let Some(connected) = client.as_mut() {
@@ -65,16 +63,17 @@ pub(super) fn run(
                     }
                     last_broker = Some((received.epoch, received.sequence));
                     let current = Source::Broker(received.epoch);
-                    if source != Some(current) {
-                        rows = None;
-                    }
                     source = Some(current);
-                    let update =
-                        ConnectionUpdate::prepare(received.publication, current, rows.as_deref());
+                    let update = ConnectionUpdate {
+                        publication: received.publication,
+                        source: current,
+                        usage: meter.sample(Some(connected.server())),
+                    };
                     publish(&latest, &reporter, Ok(update));
                 }
                 Err(error) => {
                     client.take();
+                    meter = Meter::default();
                     publish(
                         &latest,
                         &reporter,
@@ -90,7 +89,6 @@ pub(super) fn run(
                 Ok((value, consumer)) => {
                     generation = generation.wrapping_add(1);
                     source = Some(Source::Local(generation));
-                    rows = None;
                     collector = Some(value);
                     if let Some(consumer) = consumer
                         && consumers.send((generation, consumer)).is_err()
@@ -106,20 +104,32 @@ pub(super) fn run(
         }
         if let Some(collector) = collector.as_mut() {
             collector.poll();
+            if Instant::now() >= next_accumulate {
+                if let Err(error) = collector.accumulate() {
+                    publish(
+                        &latest,
+                        &reporter,
+                        Err(format!("Traffic collection update failed: {error}")),
+                    );
+                }
+                next_accumulate = Instant::now() + Collector::ACCUMULATE_INTERVAL;
+            }
             if Instant::now() >= next_sample {
                 let current = Source::Local(generation);
                 let result = collector
                     .sample(highlight)
-                    .map(|publication| {
-                        ConnectionUpdate::prepare(publication, current, rows.as_deref())
+                    .map(|publication| ConnectionUpdate {
+                        publication,
+                        source: current,
+                        usage: meter.sample(None),
                     })
                     .map_err(|error| error.to_string());
                 publish(&latest, &reporter, result);
                 next_sample = Instant::now() + Duration::from_secs(2);
             }
         }
-        match requests.recv_timeout(Duration::from_millis(50)) {
-            Ok(command) => command.apply(&mut highlight, &mut rows, source, collector.as_mut()),
+        match requests.recv_timeout(Collector::POLL_INTERVAL) {
+            Ok(command) => command.apply(&mut highlight, source, collector.as_mut()),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -130,13 +140,11 @@ impl ConnectionCommand {
     fn apply(
         self,
         highlight: &mut Highlight,
-        rows: &mut Option<Arc<Rows>>,
         source: Option<Source>,
         collector: Option<&mut Collector>,
     ) {
         match self {
             Self::Configure(value) => *highlight = value,
-            Self::Rows(owner, value) if source == Some(owner) => *rows = Some(value),
             Self::Failed(generation, error) if source == Some(Source::Local(generation)) => {
                 if let Some(collector) = collector {
                     collector.source_failed(error);

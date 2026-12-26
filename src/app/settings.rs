@@ -1,9 +1,10 @@
-use crate::geography::Point;
+use super::Problem;
+use crate::map::{DotSpeed, Dots};
 
-mod dialog;
+mod shortcut;
 pub(super) mod storage;
 
-pub use dialog::{REFRESH, show};
+pub use shortcut::Shortcut;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Detail {
@@ -11,438 +12,128 @@ pub enum Detail {
     Cities,
 }
 
-pub use crate::map::SpeedCorner;
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Origin {
-    Automatic,
-    Manual(Point),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SaverAction {
-    Preview,
-    Install,
-    WindowsSettings,
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Theme {
+    #[default]
+    System,
+    Light,
+    Dark,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Preferences {
     pub detail: Detail,
-    pub speeds: SpeedCorner,
+    pub theme: Theme,
     pub bright_seconds: u64,
     pub fade_seconds: u64,
-    pub origin: Origin,
     pub desktop: bool,
-    // Empty follows the current primary monitor; a name selects that display.
-    pub monitor: String,
+    // The displays that show the map. Empty follows the current primary one.
+    pub monitors: Vec<String>,
+    pub move_key: Shortcut,
+    pub dots: Dots,
+    pub dot_speed: DotSpeed,
+    /// Whether the corner of the map shows how busy the processor is.
+    pub stats: bool,
 }
 
 impl Default for Preferences {
     fn default() -> Self {
         Self {
-            detail: Detail::Countries,
-            // TinyTorrent2 InspectorPane.MapView, revision 95be5335.
-            speeds: SpeedCorner::BottomRight,
+            detail: Detail::Cities,
+            theme: Theme::System,
             bright_seconds: 10,
             fade_seconds: 20,
-            origin: Origin::Automatic,
             desktop: false,
-            monitor: String::new(),
+            monitors: Vec::new(),
+            move_key: Shortcut::default(),
+            dots: Dots::default(),
+            dot_speed: DotSpeed::default(),
+            stats: false,
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Page {
-    Map,
-    Connections,
-    Location,
-    Desktop,
-    ScreenSaver,
-}
-
-impl Page {
-    pub const ALL: [Self; 5] = [
-        Self::Map,
-        Self::Connections,
-        Self::Location,
-        Self::Desktop,
-        Self::ScreenSaver,
-    ];
-
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Map => "Map",
-            Self::Connections => "Connections",
-            Self::Location => "Location",
-            Self::Desktop => "Desktop",
-            Self::ScreenSaver => "Screen saver",
-        }
-    }
-
-    pub fn captions(self) -> &'static [(&'static str, &'static str)] {
-        match self {
-            Self::Map => &[
-                ("display", "Display"),
-                ("detail", "&Detail:"),
-                ("countries", "Countries"),
-                ("cities", "Cities"),
-                ("speeds", "&Speeds:"),
-                ("top_left", "Top-left"),
-                ("bottom_left", "Bottom-left"),
-                ("bottom_right", "Bottom-right"),
-                (
-                    "appearance",
-                    "Windows appearance and motion settings apply.",
-                ),
-                (
-                    "cities_unavailable",
-                    "Cities requires usable city data. Open Location to download it.",
-                ),
-                ("location", "&Location…"),
-            ],
-            Self::Connections => &[
-                ("new_connections", "New connections"),
-                ("bright", "&Bright for (seconds):"),
-                ("fade", "&Fade out (seconds):"),
-                ("traffic", "Traffic"),
-                (
-                    "activity",
-                    "Measured send moves toward the destination; receive moves toward the origin. Traffic does not restart establishment brightness.",
-                ),
-            ],
-            Self::Location => &[
-                ("map_origin", "Map origin"),
-                ("automatic", "&Automatic"),
-                ("manual", "&Manual"),
-                ("latitude", "&Latitude (north +):"),
-                ("longitude", "L&ongitude (east +):"),
-                (
-                    "disclosure",
-                    "Automatic requests the public egress address from api64.ipify.org and locates it locally. One overview origin may differ from individual VPN/proxy paths.",
-                ),
-                ("location_data", "Location data"),
-                ("get_city", "&Get city data"),
-                ("update_city", "&Update city data"),
-                ("cancel_city", "Cancel &download"),
-                (
-                    "immediate",
-                    "Data actions take effect immediately and continue if Settings closes.",
-                ),
-            ],
-            Self::Desktop => &[
-                ("background", "Desktop background"),
-                ("enable", "&Enable desktop background"),
-                ("monitor", "&Monitor:"),
-                ("primary", "Primary monitor (automatic)"),
-                (
-                    "behavior",
-                    "Closing the map keeps NetMap behind desktop icons while this option is enabled. Use the notification-area icon to reopen the map or Exit to stop NetMap.",
-                ),
-            ],
-            Self::ScreenSaver => &[
-                ("installation", "Installation and preview"),
-                ("install", "&Install or update…"),
-                ("windows", "Open &Windows screen saver settings…"),
-                ("preview", "&Preview"),
-                (
-                    "immediate",
-                    "These actions take effect immediately. Cancel does not undo installation or Windows settings. Installation may ask for administrator permission.",
-                ),
-            ],
-        }
-    }
-
-    pub fn caption(self, key: &str) -> &'static str {
-        self.captions().iter().find(|(id, _)| *id == key).unwrap().1
-    }
-}
-
-// Word-prefix matching follows Goz's Settings catalogue, without its
-// localization or unrelated application settings infrastructure.
-fn words(text: &str) -> Vec<String> {
-    text.replace('&', "")
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_lowercase)
-        .collect()
-}
-
-pub fn caption_matches(caption: &str, search: &str) -> bool {
-    let caption = words(caption);
-    words(search)
-        .iter()
-        .any(|term| caption.iter().any(|word| word.starts_with(term)))
-}
-
-pub fn matching_pages(search: &str) -> Vec<Page> {
-    let terms = words(search);
-    Page::ALL
-        .into_iter()
-        .filter(|page| {
-            let synonyms = match page {
-                Page::Map => "",
-                Page::Connections => "dim brightness",
-                Page::Location => "country dataset city dataset",
-                Page::Desktop => "wallpaper background tray display",
-                Page::ScreenSaver => "screensaver installation preview",
-            };
-            let vocabulary: Vec<_> = [page.title(), synonyms]
-                .into_iter()
-                .chain(page.captions().iter().map(|(_, caption)| *caption))
-                .flat_map(words)
-                .collect();
-            terms
-                .iter()
-                .all(|term| vocabulary.iter().any(|word| word.starts_with(term)))
-        })
-        .collect()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Field {
-    Detail,
-    Bright,
-    Fade,
-    Latitude,
-    Longitude,
-    Monitor,
-}
-
-impl Field {
-    pub fn page(self) -> Page {
-        match self {
-            Self::Detail => Page::Map,
-            Self::Bright | Self::Fade => Page::Connections,
-            Self::Latitude | Self::Longitude => Page::Location,
-            Self::Monitor => Page::Desktop,
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub struct Invalid {
-    pub field: Field,
-    pub reason: &'static str,
-}
-
+/// One choice that a person made in the menu.
 #[derive(Clone, Debug, PartialEq)]
-pub struct Draft {
-    pub detail: Detail,
-    pub speeds: SpeedCorner,
-    pub bright: String,
-    pub fade: String,
-    pub manual: bool,
-    pub latitude: String,
-    pub longitude: String,
-    pub desktop: bool,
-    pub monitor: String,
+pub enum Change {
+    Desktop(bool),
+    Displays(Vec<String>),
+    MoveKey(Shortcut),
+    Dots(Dots),
+    DotSpeed(DotSpeed),
+    Stats(bool),
+    Theme(Theme),
 }
 
-impl From<&Preferences> for Draft {
-    fn from(value: &Preferences) -> Self {
-        let point = match value.origin {
-            Origin::Automatic => Point {
-                latitude: 0.0,
-                longitude: 0.0,
-            },
-            Origin::Manual(point) => point,
-        };
-        Self {
-            detail: value.detail,
-            speeds: value.speeds,
-            bright: value.bright_seconds.to_string(),
-            fade: value.fade_seconds.to_string(),
-            manual: matches!(value.origin, Origin::Manual(_)),
-            latitude: point.latitude.to_string(),
-            longitude: point.longitude.to_string(),
-            desktop: value.desktop,
-            monitor: value.monitor.clone(),
+impl Preferences {
+    pub fn apply(&mut self, changes: &[Change]) {
+        for change in changes.iter().cloned() {
+            match change {
+                Change::Desktop(desktop) => self.desktop = desktop,
+                Change::Displays(monitors) => self.monitors = monitors,
+                Change::MoveKey(key) => self.move_key = key,
+                Change::Dots(dots) => self.dots = dots,
+                Change::DotSpeed(speed) => self.dot_speed = speed,
+                Change::Stats(stats) => self.stats = stats,
+                Change::Theme(theme) => self.theme = theme,
+            }
         }
     }
 }
 
-impl Draft {
-    pub fn reset(&mut self, page: Page) {
-        let defaults = Self::from(&Preferences::default());
-        match page {
-            Page::Map => {
-                self.detail = defaults.detail;
-                self.speeds = defaults.speeds;
-            }
-            Page::Connections => {
-                self.bright = defaults.bright;
-                self.fade = defaults.fade;
-            }
-            Page::Location => {
-                self.manual = defaults.manual;
-                self.latitude = defaults.latitude;
-                self.longitude = defaults.longitude;
-            }
-            Page::Desktop => {
-                self.desktop = defaults.desktop;
-                self.monitor = defaults.monitor;
-            }
-            Page::ScreenSaver => {}
-        }
-    }
-
-    pub fn differs_from_defaults(&self, page: Page) -> bool {
-        let mut reset = self.clone();
-        reset.reset(page);
-        *self != reset
-    }
-
-    pub fn validate(
-        &self,
-        city_available: bool,
-        committed: &Preferences,
-    ) -> Result<Preferences, Invalid> {
-        if self.detail == Detail::Cities && committed.detail != Detail::Cities && !city_available {
-            return Err(Invalid {
-                field: Field::Detail,
-                reason: "Get city data on the Location page before choosing Cities.",
-            });
-        }
-        let seconds = |text: &str, field, positive: bool| {
-            let text = text.trim();
-            text.parse::<u64>()
-                .ok()
-                .filter(|value| !positive || *value != 0)
-                .filter(|_| !text.is_empty() && text.bytes().all(|c| c.is_ascii_digit()))
-                .ok_or(Invalid {
-                    field,
-                    reason: if positive {
-                        "Enter a positive whole number of seconds."
-                    } else {
-                        "Enter a whole number of seconds, or zero for immediate removal."
-                    },
-                })
-        };
-        let bright_seconds = seconds(&self.bright, Field::Bright, true)?;
-        let fade_seconds = seconds(&self.fade, Field::Fade, false)?;
-        // The shared frame clock represents elapsed time in u64 milliseconds.
-        if bright_seconds
-            .checked_add(fade_seconds)
-            .and_then(|s| s.checked_mul(1000))
-            .is_none()
-        {
-            return Err(Invalid {
-                field: Field::Fade,
-                reason: "The combined visibility duration is too large.",
-            });
-        }
-        let coordinate = |text: &str, field, limit: f64| {
-            text.trim()
-                .parse::<f64>()
-                .ok()
-                .filter(|value| value.is_finite() && (-limit..=limit).contains(value))
-                .ok_or(Invalid {
-                    field,
-                    reason: if field == Field::Latitude {
-                        "Enter a finite latitude from -90 through 90."
-                    } else {
-                        "Enter a finite longitude from -180 through 180."
-                    },
-                })
-        };
-        let origin = if self.manual {
-            Origin::Manual(Point {
-                latitude: coordinate(&self.latitude, Field::Latitude, 90.0)?,
-                longitude: coordinate(&self.longitude, Field::Longitude, 180.0)?,
-            })
-        } else {
-            Origin::Automatic
-        };
-        if self.monitor.len() > 256 || self.monitor.chars().any(char::is_control) {
-            return Err(Invalid {
-                field: Field::Monitor,
-                reason: "Choose a monitor from the available displays.",
-            });
-        }
-        Ok(Preferences {
-            detail: self.detail,
-            speeds: self.speeds,
-            bright_seconds,
-            fade_seconds,
-            origin,
-            desktop: self.desktop,
-            monitor: self.monitor.clone(),
-        })
-    }
-}
-
-#[derive(Clone, Debug)]
-pub enum Phase {
-    Loading,
-    Ready,
-    Saving { id: u64, preferences: Preferences },
-}
-
-#[derive(Clone)]
+/// The saved choices, and the changes on their way to them. One save runs at a
+/// time; changes made meanwhile go together into the next one.
+#[derive(Clone, Default)]
 pub struct Settings {
     pub committed: Preferences,
-    pub phase: Phase,
-    pub error: Option<String>,
-    generation: u64,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            committed: Preferences::default(),
-            phase: Phase::Loading,
-            error: None,
-            generation: 0,
-        }
-    }
+    loaded: bool,
+    saving: Vec<Change>,
+    waiting: Vec<Change>,
 }
 
 impl Settings {
-    pub fn last_save(&self) -> Option<(u64, bool)> {
-        (matches!(self.phase, Phase::Ready) && self.generation != 0)
-            .then_some((self.generation, self.error.is_none()))
+    pub fn is_loaded(&self) -> bool {
+        self.loaded
     }
 
-    pub fn loaded(&mut self, result: std::io::Result<Preferences>) {
-        if !matches!(self.phase, Phase::Loading) {
-            return;
-        }
-        match result {
-            Ok(preferences) => self.committed = preferences,
-            Err(error) => self.error = Some(format!("Could not read preferences: {error}")),
-        }
-        self.phase = Phase::Ready;
+    /// The choices with every change that is still on its way.
+    pub fn chosen(&self) -> Preferences {
+        let mut chosen = self.committed.clone();
+        chosen.apply(&self.saving);
+        chosen.apply(&self.waiting);
+        chosen
     }
 
-    pub fn begin_save(&mut self, preferences: Preferences) -> Option<u64> {
-        if !matches!(self.phase, Phase::Ready) {
+    pub fn loaded(&mut self, result: std::io::Result<Preferences>) -> Result<(), Problem> {
+        self.loaded = true;
+        self.committed = result.map_err(|error| Problem {
+            title: "Your settings couldn't be read",
+            text: error.to_string(),
+        })?;
+        Ok(())
+    }
+
+    pub fn change(&mut self, changes: impl IntoIterator<Item = Change>) {
+        self.waiting.extend(changes);
+    }
+
+    /// The changes to save now, if there are any and no save runs.
+    pub fn begin_save(&mut self) -> Option<Vec<Change>> {
+        if !self.loaded || !self.saving.is_empty() || self.waiting.is_empty() {
             return None;
         }
-        self.generation += 1;
-        let id = self.generation;
-        self.phase = Phase::Saving { id, preferences };
-        self.error = None;
-        Some(id)
+        self.saving = std::mem::take(&mut self.waiting);
+        Some(self.saving.clone())
     }
 
-    pub fn saved(&mut self, id: u64, result: std::io::Result<()>) -> bool {
-        if !matches!(self.phase, Phase::Saving { id: current, .. } if current == id) {
-            return false;
-        }
-        let Phase::Saving { preferences, .. } = std::mem::replace(&mut self.phase, Phase::Ready)
-        else {
-            unreachable!()
-        };
-        match result {
-            Ok(()) => {
-                self.committed = preferences;
-                self.error = None;
-            }
-            Err(error) => self.error = Some(format!("Could not save preferences: {error}")),
-        }
-        true
+    /// Ends the save. `result` holds the choices as the file has them now.
+    pub fn saved(&mut self, result: std::io::Result<Preferences>) -> Result<(), Problem> {
+        self.saving.clear();
+        self.committed = result.map_err(|error| Problem {
+            title: "Your settings couldn't be saved",
+            text: error.to_string(),
+        })?;
+        Ok(())
     }
 }
 
@@ -451,79 +142,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn search_requires_every_word_at_a_word_start() {
-        assert_eq!(matching_pages("FADE bri"), [Page::Connections]);
-        assert!(matching_pages("ade").is_empty());
-        assert_eq!(matching_pages("  "), Page::ALL);
-        assert!(caption_matches("L&ongitude (east +)", "long"));
-    }
-
-    #[test]
-    fn reset_is_page_scoped_and_inactive_manual_text_survives() {
-        let preferences = Preferences::default();
-        let mut draft = Draft::from(&preferences);
-        draft.latitude = "unfinished".into();
-        draft.desktop = true;
-        draft.monitor = r"\\.\DISPLAY8".into();
-        draft.bright = "".into();
-        draft.reset(Page::Connections);
-        assert_eq!(draft.latitude, "unfinished");
-        assert!(draft.desktop);
-        assert_eq!(draft.monitor, r"\\.\DISPLAY8");
-        draft.reset(Page::ScreenSaver);
-        assert!(draft.desktop);
-        draft.reset(Page::Desktop);
-        assert_eq!(draft.monitor, "");
-        assert_eq!(draft.validate(false, &preferences).unwrap(), preferences);
-        draft.manual = true;
-        assert_eq!(
-            draft.validate(false, &preferences).unwrap_err().field,
-            Field::Latitude
-        );
-        draft.reset(Page::Location);
-        assert_eq!(draft, Draft::from(&preferences));
-    }
-
-    #[test]
-    fn invalid_fields_are_ordered_and_duration_overflow_is_rejected() {
-        let preferences = Preferences::default();
-        let mut draft = Draft::from(&preferences);
-        draft.bright = "0".into();
-        draft.fade = "NaN".into();
-        assert_eq!(
-            draft.validate(false, &preferences).unwrap_err().field,
-            Field::Bright
-        );
-        draft.bright = "1".into();
-        draft.fade = u64::MAX.to_string();
-        assert_eq!(
-            draft.validate(false, &preferences).unwrap_err().field,
-            Field::Fade
-        );
-        draft.fade = "0".into();
-        draft.manual = true;
-        draft.latitude = "NaN".into();
-        assert_eq!(
-            draft.validate(false, &preferences).unwrap_err().field,
-            Field::Latitude
-        );
-    }
-
-    #[test]
-    fn failed_or_stale_save_cannot_publish_a_snapshot() {
+    fn a_change_made_during_a_save_goes_into_the_next_one() {
         let mut settings = Settings::default();
-        settings.loaded(Ok(Preferences::default()));
-        let desired = Preferences {
-            bright_seconds: 30,
-            ..Preferences::default()
-        };
-        let id = settings.begin_save(desired.clone()).unwrap();
-        assert!(settings.begin_save(desired.clone()).is_none());
-        assert!(!settings.saved(id + 1, Ok(())));
-        settings.saved(id, Err(std::io::Error::other("write failed")));
-        assert_eq!(settings.committed, Preferences::default());
-        let id = settings.begin_save(desired.clone()).unwrap();
-        settings.saved(id, Ok(()));
-        assert_eq!(settings.committed, desired);
+        settings.change([Change::Desktop(true)]);
+        assert_eq!(settings.begin_save(), None);
+        settings.loaded(Ok(Preferences::default())).unwrap();
+        let first = settings.begin_save().unwrap();
+        assert_eq!(first, [Change::Desktop(true)]);
+        let displays = vec!["Second".to_owned()];
+        settings.change([Change::Displays(displays.clone())]);
+        assert_eq!(settings.begin_save(), None);
+        assert!(!settings.committed.desktop);
+        let chosen = settings.chosen();
+        assert!(chosen.desktop && chosen.monitors == displays);
+
+        let mut file = Preferences::default();
+        file.apply(&first);
+        settings.saved(Ok(file)).unwrap();
+        assert!(settings.committed.desktop);
+        assert_eq!(
+            settings.begin_save(),
+            Some(vec![Change::Displays(displays)])
+        );
+    }
+
+    #[test]
+    fn a_failed_save_keeps_the_saved_choices() {
+        let mut settings = Settings::default();
+        settings.loaded(Ok(Preferences::default())).unwrap();
+        settings.change([Change::Desktop(true)]);
+        settings.begin_save().unwrap();
+        assert!(
+            settings
+                .saved(Err(std::io::Error::other("write failed")))
+                .is_err()
+        );
+        assert_eq!(settings.chosen(), Preferences::default());
+        assert_eq!(settings.begin_save(), None);
     }
 }
