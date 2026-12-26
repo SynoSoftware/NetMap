@@ -191,8 +191,6 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
             } else {
                 Bytes::default()
             },
-            total_bytes: Bytes::default(),
-            process_bytes: Bytes::default(),
             rates: Some(Rates {
                 received: if index == 0 { 500_000.0 } else { 0.0 },
                 sent: if index == 0 { 200_000.0 } else { 0.0 },

@@ -18,16 +18,6 @@ pub struct ProcessId {
     pub generation: u64,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Process {
-    pub name: Option<Box<str>>,
-    pub path: Option<Box<str>>,
-    /// Native GetProcessTimes creation FILETIME; unrelated to ProcessId generation.
-    pub created: Option<u64>,
-    /// A verified parent instance; absence does not establish a root process.
-    pub parent: Option<ProcessId>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Endpoint {
     address: IpAddr,
@@ -192,12 +182,13 @@ pub struct Table {
     pub rows: Vec<TcpRow>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// From best to worst, so the coverage of an interval is its greatest one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Coverage {
-    WarmingUp,
     Complete,
+    WarmingUp,
     Restricted,
-    Lost { events: u64, buffers: u64 },
+    Lost,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -247,32 +238,18 @@ pub struct Observation {
     pub life: Life,
     pub introduced: Duration,
     pub bytes: Bytes,
-    pub total_bytes: Bytes,
-    pub process_bytes: Bytes,
     pub rates: Option<Rates>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Snapshot {
-    pub counts: Counts,
     pub observations: Arc<[Observation]>,
     pub interval: Window,
     pub coverage: Coverage,
     pub bytes: Bytes,
-    pub unattributed: Bytes,
-    pub total_bytes: Bytes,
     pub rates: Option<Rates>,
-    pub ambiguous_events: u64,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-pub struct Counts {
-    pub tcp: usize,
-    pub ended_tcp: usize,
-    pub udp: usize,
-    pub inactive_udp: usize,
+    /// How many observations have a measured rate above zero.
     pub transferring: usize,
-    pub unattributed: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -333,7 +310,6 @@ struct Record {
     state: State,
     introduced: Option<Duration>,
     pending: Bytes,
-    total: Bytes,
     uncertain: bool,
     /// Through when lost evidence can hide that another connection replaced
     /// this one. Until a later capture shows the connection, none of its
@@ -342,11 +318,6 @@ struct Record {
 }
 
 impl Record {
-    fn transfer(&mut self, bytes: Bytes) {
-        self.pending.add(bytes);
-        self.total.add(bytes);
-    }
-
     fn contains(&self, at: Duration) -> bool {
         self.gap.is_none() && at > self.birth.upper() && self.end.is_none_or(|end| at <= end.begin)
     }
@@ -397,6 +368,16 @@ struct History {
     retired_through: Option<Duration>,
 }
 
+impl History {
+    /// Evidence at this tuple can belong to more than one record, so none of
+    /// them has a rate in this interval.
+    fn mark_uncertain(&mut self) {
+        for record in &mut self.records {
+            record.uncertain = true;
+        }
+    }
+}
+
 /// Owns observation identity, measured-byte intervals and publication retention.
 /// Source timestamps and publication times share the collector's monotonic epoch.
 pub struct Model {
@@ -406,23 +387,9 @@ pub struct Model {
     next_id: u64,
     published: Duration,
     pending: Bytes,
-    unattributed: Bytes,
-    total: Bytes,
-    process_totals: HashMap<ProcessId, Bytes>,
-    ambiguous: u64,
 }
 
 impl Model {
-    pub(super) fn retain_processes(&mut self, current: impl Fn(ProcessId) -> bool) {
-        let retained: HashSet<_> = self
-            .histories
-            .keys()
-            .filter_map(|(_, tuple)| tuple.process)
-            .collect();
-        self.process_totals
-            .retain(|&process, _| retained.contains(&process) || current(process));
-    }
-
     pub fn new(at: Duration) -> Self {
         Self {
             histories: HashMap::new(),
@@ -431,10 +398,6 @@ impl Model {
             next_id: 0,
             published: at,
             pending: Bytes::default(),
-            unattributed: Bytes::default(),
-            total: Bytes::default(),
-            process_totals: HashMap::new(),
-            ambiguous: 0,
         }
     }
 
@@ -468,7 +431,6 @@ impl Model {
             state,
             introduced: None,
             pending: Bytes::default(),
-            total: Bytes::default(),
             uncertain: false,
             gap: None,
         };
@@ -479,16 +441,6 @@ impl Model {
             });
         }
         record
-    }
-
-    fn record_ambiguity(&mut self, affected: Option<(Protocol, Tuple)>, bytes: Bytes) {
-        self.unattributed.add(bytes);
-        self.ambiguous += 1;
-        if let Some(history) = affected.and_then(|key| self.histories.get_mut(&key)) {
-            for record in &mut history.records {
-                record.uncertain = true;
-            }
-        }
     }
 
     pub fn event(&mut self, event: Event) {
@@ -631,7 +583,7 @@ impl Model {
             return;
         }
         if !provisional.is_empty() {
-            self.record_ambiguity(Some(key), Bytes::default());
+            history.mark_uncertain();
             return;
         }
         for record in records.iter_mut() {
@@ -683,7 +635,7 @@ impl Model {
                 .iter()
                 .any(|record| record.gap.is_some() && record.overlaps(Window::point(at)))
         {
-            self.record_ambiguity(None, Bytes::default());
+            // The gap can hide which connection this one closes.
             return;
         }
         if !boundary && matching.len() == 1 {
@@ -702,7 +654,7 @@ impl Model {
             self.histories.entry(key).or_default().records.push(record);
             return;
         }
-        self.record_ambiguity(Some(key), Bytes::default());
+        history.mark_uncertain();
     }
 
     fn transfer(&mut self, tuple: Tuple, protocol: Protocol, at: Duration, bytes: Bytes) {
@@ -710,17 +662,13 @@ impl Model {
             return;
         }
         self.pending.add(bytes);
-        self.total.add(bytes);
         let key = (protocol, tuple);
-        let Some(process) = tuple.process else {
-            self.record_ambiguity(None, bytes);
+        if tuple.process.is_none() {
             self.traffic(tuple, protocol, at, bytes);
             return;
-        };
+        }
         if protocol == Protocol::Udp {
-            if self.udp(tuple, at, bytes) {
-                self.process_totals.entry(process).or_default().add(bytes);
-            }
+            self.udp(tuple, at, bytes);
             return;
         }
         if !self.histories.contains_key(&key) {
@@ -731,14 +679,13 @@ impl Model {
                 Birth::observed(Window::point(at)),
                 State::Tcp(TcpState::Established),
             );
-            record.transfer(bytes);
+            record.pending.add(bytes);
             self.histories.entry(key).or_default().records.push(record);
-            self.process_totals.entry(process).or_default().add(bytes);
             return;
         }
         let history = self.histories.get_mut(&key).unwrap();
         if history.retired_through.is_some_and(|end| at <= end) {
-            self.unowned(key, at, bytes, None);
+            self.unowned(key, at, bytes);
             return;
         }
         let records = &mut history.records;
@@ -756,27 +703,20 @@ impl Model {
                 .iter()
                 .any(|record| record.gap.is_some() && record.overlaps(Window::point(at)))
         {
-            self.unowned(key, at, bytes, None);
+            self.unowned(key, at, bytes);
             return;
         }
         if !boundary && matching.len() == 1 {
             let record = &mut records[matching[0]];
-            record.transfer(bytes);
+            record.pending.add(bytes);
             record.evidence = record.evidence.max(at);
-            self.process_totals.entry(process).or_default().add(bytes);
         } else {
-            self.unowned(key, at, bytes, Some(key));
+            history.mark_uncertain();
+            self.unowned(key, at, bytes);
         }
     }
 
-    fn unowned(
-        &mut self,
-        key: (Protocol, Tuple),
-        at: Duration,
-        bytes: Bytes,
-        affected: Option<(Protocol, Tuple)>,
-    ) {
-        self.record_ambiguity(affected, bytes);
+    fn unowned(&mut self, key: (Protocol, Tuple), at: Duration, bytes: Bytes) {
         self.traffic(
             Tuple {
                 process: None,
@@ -796,7 +736,7 @@ impl Model {
                 .iter_mut()
                 .find(|record| matches!(record.state, State::ObservedTraffic(_)))
         }) {
-            record.transfer(bytes);
+            record.pending.add(bytes);
             record.evidence = record.evidence.max(at);
             return;
         }
@@ -805,16 +745,16 @@ impl Model {
             Birth::observed(Window::point(at)),
             State::ObservedTraffic(protocol),
         );
-        record.transfer(bytes);
+        record.pending.add(bytes);
         self.histories.entry(key).or_default().records.push(record);
     }
 
-    fn udp(&mut self, tuple: Tuple, at: Duration, bytes: Bytes) -> bool {
+    fn udp(&mut self, tuple: Tuple, at: Duration, bytes: Bytes) {
         let key = (Protocol::Udp, tuple);
         let history = self.histories.entry(key).or_default();
         if history.retired_through.is_some_and(|end| at <= end) {
-            self.unowned(key, at, bytes, None);
-            return false;
+            self.unowned(key, at, bytes);
+            return;
         }
         let records = &mut history.records;
         let matching: Vec<_> = records
@@ -829,7 +769,7 @@ impl Model {
             .collect();
         if matching.len() == 1 {
             let record = &mut records[matching[0]];
-            record.transfer(bytes);
+            record.pending.add(bytes);
             record.evidence = record.evidence.max(at);
             if record
                 .end
@@ -838,21 +778,21 @@ impl Model {
                 // Late evidence bridges what previously looked like inactivity.
                 // Keep published identities, but leave the overlap unattributed.
                 record.end = None;
-                self.record_ambiguity(Some(key), Bytes::default());
+                history.mark_uncertain();
             }
-            return true;
+            return;
         }
         if matching.len() > 1 || records.iter().any(|record| at < record.birth.upper()) {
-            self.unowned(key, at, bytes, Some(key));
-            return false;
+            history.mark_uncertain();
+            self.unowned(key, at, bytes);
+            return;
         }
         for record in records.iter_mut().filter(|record| record.end.is_none()) {
             record.end = Some(Window::point(at));
         }
         let mut record = self.record(key, Birth::observed(Window::point(at)), State::Udp);
-        record.transfer(bytes);
+        record.pending.add(bytes);
         self.histories.entry(key).or_default().records.push(record);
-        true
     }
 
     pub fn reconcile(&mut self, table: Table) {
@@ -860,7 +800,8 @@ impl Model {
         for row in table.rows {
             let key = (Protocol::Tcp, row.tuple);
             present.insert(key);
-            let records = &mut self.histories.entry(key).or_default().records;
+            let history = self.histories.entry(key).or_default();
+            let records = &mut history.records;
             let matching: Vec<_> = records
                 .iter()
                 .enumerate()
@@ -890,7 +831,7 @@ impl Model {
                     self.record(key, Birth::observed(table.capture), State::Tcp(row.state));
                 self.histories.entry(key).or_default().records.push(record);
             } else {
-                self.record_ambiguity(Some(key), Bytes::default());
+                history.mark_uncertain();
             }
         }
         if !table.complete {
@@ -930,9 +871,9 @@ impl Model {
             end: now,
         };
         let elapsed = now.saturating_sub(self.published);
-        let complete = coverage == Coverage::Complete && !elapsed.is_zero();
+        let complete = coverage == Coverage::Complete;
         let mut observations = Vec::new();
-        let mut counts = Counts::default();
+        let mut transferring = 0;
         self.histories.retain(|&(protocol, tuple), history| {
             history.records.retain_mut(|record| {
                 let life = record.life(now);
@@ -958,24 +899,13 @@ impl Model {
                     return false;
                 }
                 let introduced = *record.introduced.get_or_insert(now);
-                match life {
-                    Life::Tcp(_) => counts.tcp += 1,
-                    Life::EndedTcp => counts.ended_tcp += 1,
-                    Life::Udp { .. } => counts.udp += 1,
-                    Life::ExpiredUdp { .. } => counts.inactive_udp += 1,
-                    Life::ObservedTraffic { .. } => counts.unattributed += 1,
-                }
-                let bytes = if elapsed.is_zero() {
-                    Bytes::default()
-                } else {
-                    std::mem::take(&mut record.pending)
-                };
+                let bytes = std::mem::take(&mut record.pending);
                 let rates =
                     ((complete || bytes.active()) && !record.uncertain && record.gap.is_none())
                         .then(|| bytes.rates(elapsed))
                         .flatten();
                 if rates.is_some_and(|rates| rates.received > 0.0 || rates.sent > 0.0) {
-                    counts.transferring += 1;
+                    transferring += 1;
                 }
                 observations.push(Observation {
                     id: record.id,
@@ -983,17 +913,9 @@ impl Model {
                     life,
                     introduced,
                     bytes,
-                    total_bytes: record.total,
-                    process_bytes: tuple
-                        .process
-                        .and_then(|process| self.process_totals.get(&process))
-                        .copied()
-                        .unwrap_or_default(),
                     rates,
                 });
-                if !elapsed.is_zero() {
-                    record.uncertain = false;
-                }
+                record.uncertain = false;
                 true
             });
             if history.records.is_empty() {
@@ -1013,32 +935,31 @@ impl Model {
         });
         observations.sort_unstable_by_key(|observation| observation.id);
         self.published = now;
-        let bytes = if elapsed.is_zero() {
-            Bytes::default()
-        } else {
-            std::mem::take(&mut self.pending)
-        };
+        let bytes = std::mem::take(&mut self.pending);
         Snapshot {
-            counts,
             observations: observations.into(),
             interval,
             coverage,
             bytes,
-            unattributed: if elapsed.is_zero() {
-                Bytes::default()
-            } else {
-                std::mem::take(&mut self.unattributed)
-            },
-            total_bytes: self.total,
             rates: (complete || bytes.active())
                 .then(|| bytes.rates(elapsed))
                 .flatten(),
-            ambiguous_events: if elapsed.is_zero() {
-                0
-            } else {
-                std::mem::take(&mut self.ambiguous)
-            },
+            transferring,
         }
+    }
+}
+
+#[cfg(test)]
+impl Snapshot {
+    /// The bytes of the rows without a process.
+    pub(crate) fn unattributed(&self) -> Bytes {
+        let mut bytes = Bytes::default();
+        for row in self.observations.iter() {
+            if row.tuple.process.is_none() {
+                bytes.add(row.bytes);
+            }
+        }
+        bytes
     }
 }
 

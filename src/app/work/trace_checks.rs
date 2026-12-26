@@ -499,11 +499,9 @@ fn native_collector_preserves_short_processes_directional_bytes_and_rates() -> i
                 sample_resources("publication", baseline, &mut peak, started)?;
                 coverage = snapshot.coverage;
                 eprintln!(
-                    "CollectorSample={coverage:?}; bytes={:?}; unattributed={:?}; ambiguous={}; limitation={:?}",
+                    "CollectorSample={coverage:?}; bytes={:?}; unattributed={:?}",
                     snapshot.bytes,
-                    snapshot.unattributed,
-                    snapshot.ambiguous_events,
-                    publication.limitation
+                    snapshot.unattributed()
                 );
                 let mut traffic = HashMap::<u32, Bytes>::new();
                 for row in snapshot.observations.iter() {

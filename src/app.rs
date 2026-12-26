@@ -397,13 +397,13 @@ impl Application {
                     None => "Measuring speeds…".into(),
                 };
                 match snapshot.coverage {
-                    Coverage::Lost { .. } => status += " Some traffic isn't measured.",
+                    Coverage::Lost => status += " Some traffic isn't measured.",
                     Coverage::Restricted => {
                         status += " The traffic of each connection isn't measured."
                     }
                     Coverage::WarmingUp | Coverage::Complete => {}
                 }
-                status += &format!(" {} active.", snapshot.counts.transferring);
+                status += &format!(" {} active.", snapshot.transferring);
                 *self.status.borrow_mut() = status;
                 if let Some(previous) = self.connections.replace(Some(publication)) {
                     self.work.borrow().retire_publication(previous);
@@ -1114,8 +1114,6 @@ mod tests {
             life: Life::Tcp(TcpState::Established),
             introduced: Duration::ZERO,
             bytes: Bytes::default(),
-            total_bytes: Bytes::default(),
-            process_bytes: Bytes::default(),
             rates: None,
         };
         let model = Model::arrange(

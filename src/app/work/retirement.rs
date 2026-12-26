@@ -1,6 +1,6 @@
 use super::{ConnectionUpdate, Reply, scene};
 use crate::{
-    connections::{Process, ProcessId, Publication, Snapshot},
+    connections::{Publication, Snapshot},
     geography::World,
     map::model::Model,
 };
@@ -30,7 +30,6 @@ enum Guard {
     Model(Arc<Model>),
     World(Arc<World>),
     Snapshot(Arc<Snapshot>),
-    Processes(Arc<HashMap<ProcessId, Process>>),
     Latest(Latest),
 }
 
@@ -40,7 +39,6 @@ impl Guard {
             Self::Model(value) => Arc::as_ptr(value) as usize,
             Self::World(value) => Arc::as_ptr(value) as usize,
             Self::Snapshot(value) => Arc::as_ptr(value) as usize,
-            Self::Processes(value) => Arc::as_ptr(value) as usize,
             Self::Latest(value) => Arc::as_ptr(value) as usize,
         };
         (discriminant(self), pointer)
@@ -51,7 +49,6 @@ impl Guard {
             Self::Model(value) => Arc::strong_count(value) == 1,
             Self::World(value) => Arc::strong_count(value) == 1,
             Self::Snapshot(value) => Arc::strong_count(value) == 1,
-            Self::Processes(value) => Arc::strong_count(value) == 1,
             Self::Latest(value) => Arc::strong_count(value) == 1,
         }
     }
@@ -69,7 +66,6 @@ impl Pending {
 
     fn publication(&mut self, value: Publication) {
         self.hold(Guard::Snapshot(value.snapshot));
-        self.hold(Guard::Processes(value.processes));
     }
 
     fn reply(&mut self, reply: Reply) {

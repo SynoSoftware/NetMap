@@ -27,23 +27,20 @@ pub(super) fn count(snapshot: &Snapshot, locations: &HashMap<IpAddr, Option<Loca
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connections::{Bytes, Counts, Coverage, Window};
+    use crate::connections::{Bytes, Coverage, Window};
 
     #[test]
     fn the_counts_leave_out_this_pc() {
         let snapshot = Snapshot {
             observations: crate::app::native_checks::observations().into(),
-            counts: Counts::default(),
             interval: Window {
                 begin: std::time::Duration::ZERO,
                 end: std::time::Duration::from_secs(2),
             },
             coverage: Coverage::Complete,
             bytes: Bytes::default(),
-            unattributed: Bytes::default(),
-            total_bytes: Bytes::default(),
             rates: None,
-            ambiguous_events: 0,
+            transferring: 0,
         };
         let place = |code: &str| {
             Some(Location {

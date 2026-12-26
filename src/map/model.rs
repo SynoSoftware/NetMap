@@ -678,8 +678,6 @@ mod tests {
                     life: Life::Tcp(TcpState::Established),
                     introduced: Duration::ZERO,
                     bytes: Bytes::default(),
-                    total_bytes: Bytes::default(),
-                    process_bytes: Bytes::default(),
                     rates,
                 },
                 &location,

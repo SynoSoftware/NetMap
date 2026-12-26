@@ -145,22 +145,12 @@ fn journey(host: &Host) -> Result<()> {
                     && row.life == Life::Tcp(TcpState::Established)
                     && row.bytes.received > 0
                     && row.bytes.sent > 0
-                    && row.total_bytes.received >= row.bytes.received
-                    && row.total_bytes.sent >= row.bytes.sent
                     && row
                         .rates
                         .is_some_and(|rates| rates.received > 0.0 && rates.sent > 0.0)
             }) else {
                 return Ok(false);
             };
-            require(
-                publication
-                    .processes
-                    .get(&row.tuple.process.unwrap())
-                    .and_then(|process| process.name.as_deref())
-                    .is_some_and(|name| !name.is_empty()),
-                "Broker process instance name unavailable",
-            )?;
             println!(
                 "NETMAP_BROKER_CASE {{\"phase\":\"measured\",\"epoch\":\"{epoch:?}\",\"id\":{},\"pid\":{},\"rx\":{},\"tx\":{},\"rates\":true}}",
                 row.id.0,

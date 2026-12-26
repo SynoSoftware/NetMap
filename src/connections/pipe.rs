@@ -707,8 +707,6 @@ impl Client {
             publication: Publication {
                 snapshot: Arc::new(decoded.snapshot),
                 sampled,
-                limitation: decoded.limitation,
-                processes: Arc::new(decoded.processes),
             },
         })
     }

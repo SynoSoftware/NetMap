@@ -1,13 +1,12 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::VecDeque,
     io,
     sync::{Arc, mpsc::Receiver},
     time::Instant,
 };
 
 use super::{
-    Bytes, Coverage, Event, Highlight, Model, Process, ProcessId, Protocol, Snapshot, Table,
-    TcpRow, Tuple,
+    Bytes, Coverage, Event, Highlight, Model, Protocol, Snapshot, Table, TcpRow, Tuple,
     adapters::Adapters,
     etw::{self, Clock, Kind},
     processes::{Census, Processes},
@@ -18,8 +17,6 @@ use super::{
 pub(crate) struct Publication {
     pub snapshot: Arc<Snapshot>,
     pub sampled: Instant,
-    pub limitation: Option<Arc<str>>,
-    pub processes: Arc<HashMap<ProcessId, Process>>,
 }
 
 /// One native source coordinator. Work launches its consumer separately; this
@@ -33,15 +30,13 @@ pub(crate) struct Collector {
     events: Option<Receiver<etw::Record>>,
     control: Option<Arc<etw::Control>>,
     limitation: Option<Arc<str>>,
-    last_losses: (u64, u64),
+    last_losses: u64,
     discarded: u64,
     loss_boundary: std::time::Duration,
-    unresolved_system: Bytes,
-    census: Option<Census>,
+    /// The worst coverage since the last publication.
     coverage: Coverage,
-    interval_limitation: Option<Arc<str>>,
-    malformed: u64,
-    native_losses: (u64, u64),
+    /// Events and buffers that Windows lost, from the last statistics.
+    native_losses: u64,
     /// Measures the total while there is no trace.
     adapters: Adapters,
 }
@@ -71,15 +66,11 @@ impl Collector {
             events: None,
             control: None,
             limitation: None,
-            last_losses: (0, 0),
+            last_losses: 0,
             discarded: 0,
             loss_boundary: std::time::Duration::ZERO,
-            unresolved_system: Bytes::default(),
-            census: None,
             coverage: Coverage::Complete,
-            interval_limitation: None,
-            malformed: 0,
-            native_losses: (0, 0),
+            native_losses: 0,
             adapters: Adapters::default(),
         };
         let consumer = match etw::Session::start().and_then(|session| {
@@ -137,9 +128,11 @@ impl Collector {
         }
         self.poll();
         let now = self.clock.now()?;
-        let (losses, malformed, trace_limitation) = self.losses();
+        let statistics_failed = self.read_statistics().is_err();
+        let losses = self.losses();
         let lost = losses != self.last_losses;
-        let continuity_uncertain = lost || trace_limitation.is_some();
+        self.last_losses = losses;
+        let continuity_uncertain = lost || statistics_failed;
         if continuity_uncertain {
             self.loss_boundary = now;
             self.processes.invalidate_trace(now);
@@ -173,66 +166,19 @@ impl Collector {
             self.model.gap(self.loss_boundary);
         }
         let coverage = if lost {
-            Coverage::Lost {
-                events: losses.0.saturating_sub(self.last_losses.0),
-                buffers: losses.1.saturating_sub(self.last_losses.1),
-            }
+            Coverage::Lost
         } else if self.session.is_none()
             || self.limitation.is_some()
             || !complete_table
-            || malformed != 0
-            || trace_limitation.is_some()
+            || statistics_failed
         {
             Coverage::Restricted
+        } else if self.processes.has_rundown() {
+            Coverage::Complete
         } else {
-            if self.processes.has_rundown() {
-                Coverage::Complete
-            } else {
-                Coverage::WarmingUp
-            }
+            Coverage::WarmingUp
         };
-        self.last_losses = losses;
-        let census_error = before
-            .as_ref()
-            .err()
-            .or_else(|| after.as_ref().err())
-            .map(|error| Arc::<str>::from(format!("Process identity unavailable: {error}")));
-        let table_limitation = capture
-            .failures
-            .first()
-            .map(|(family, error)| {
-                Arc::<str>::from(format!("TCP table capture incomplete (family {family}): {error}"))
-            })
-            .or_else(|| {
-                (!identities_complete).then(|| {
-                    "TCP table process identities changed or were unavailable during capture; unmatched rows remain uncertain.".into()
-                })
-            });
-        let attribution = self.take_attribution_limitation();
-        let limitation = census_error
-            .or_else(|| self.limitation.clone())
-            .or(table_limitation)
-            .or(trace_limitation)
-            .or_else(|| {
-                if malformed != 0 {
-                    Some(
-                        "Unsupported or malformed trace records; traffic coverage is incomplete."
-                            .into(),
-                    )
-                } else if self.session.is_some() && !self.processes.has_rundown() {
-                    Some(
-                        "Waiting for process lifecycle rundown; traffic coverage is warming up."
-                            .into(),
-                    )
-                } else {
-                    attribution
-                }
-            });
-        self.coverage = interval_coverage(self.coverage, coverage);
-        if self.interval_limitation.is_none() {
-            self.interval_limitation = limitation;
-        }
-        self.census = after.ok();
+        self.coverage = self.coverage.max(coverage);
         Ok(())
     }
 
@@ -280,17 +226,9 @@ impl Collector {
             // There is no trace. The connections stay useful without the total.
             snapshot.rates = self.adapters.sample(now).unwrap_or_default();
         }
-        let snapshot = Arc::new(snapshot);
-        self.model
-            .retain_processes(|process| self.processes.is_current(process));
-        let processes =
-            self.processes
-                .metadata(&snapshot.observations, self.census.as_ref(), self.clock);
         Ok(Publication {
-            snapshot,
+            snapshot: Arc::new(snapshot),
             sampled,
-            processes,
-            limitation: self.interval_limitation.take(),
         })
     }
 
@@ -318,30 +256,22 @@ impl Collector {
         }
     }
 
-    fn losses(&mut self) -> ((u64, u64), u64, Option<Arc<str>>) {
-        let mut losses = (self.discarded, 0);
-        let mut malformed = 0;
-        let mut limitation = None;
-        if let Some(control) = &self.control {
-            let (dropped, invalid) = control.losses();
-            losses.0 += dropped + invalid;
-            malformed = invalid.saturating_sub(self.malformed);
-            self.malformed = invalid;
-        }
+    fn read_statistics(&mut self) -> io::Result<()> {
         if let Some(session) = &mut self.session {
-            match session.statistics() {
-                Ok(stats) => {
-                    self.native_losses =
-                        (u64::from(stats.events_lost), u64::from(stats.buffers_lost));
-                }
-                Err(error) => {
-                    limitation = Some(format!("Trace coverage unavailable: {error}").into())
-                }
-            }
+            let statistics = session.statistics()?;
+            self.native_losses =
+                u64::from(statistics.events_lost) + u64::from(statistics.buffers_lost);
         }
-        losses.0 += self.native_losses.0;
-        losses.1 = self.native_losses.1;
-        (losses, malformed, limitation)
+        Ok(())
+    }
+
+    /// Everything lost so far: by NetMap, in the consumer and in Windows.
+    fn losses(&self) -> u64 {
+        let consumer = self.control.as_ref().map_or(0, |control| {
+            let (dropped, invalid) = control.losses();
+            dropped + invalid
+        });
+        self.discarded + consumer + self.native_losses
     }
 
     fn accept(&mut self, fact: etw::Fact) {
@@ -395,42 +325,8 @@ impl Collector {
     }
 
     fn unattributed(&mut self, fact: etw::Fact, bytes: Bytes) {
-        if fact.pid == 4 && fact.protocol == Protocol::Tcp {
-            self.unresolved_system.received += bytes.received;
-            self.unresolved_system.sent += bytes.sent;
-        }
         self.model
             .unattributed(fact.protocol, fact.local, fact.remote, fact.at, bytes);
-    }
-
-    fn take_attribution_limitation(&mut self) -> Option<Arc<str>> {
-        let bytes = std::mem::take(&mut self.unresolved_system);
-        bytes.active().then(|| {
-            format!(
-                "System-context traffic has no verified socket owner ({} received / {} sent bytes this interval); it remains in measured totals.",
-                bytes.received, bytes.sent
-            )
-            .into()
-        })
-    }
-}
-
-fn interval_coverage(previous: Coverage, next: Coverage) -> Coverage {
-    match (previous, next) {
-        (
-            Coverage::Lost { events, buffers },
-            Coverage::Lost {
-                events: more_events,
-                buffers: more_buffers,
-            },
-        ) => Coverage::Lost {
-            events: events + more_events,
-            buffers: buffers + more_buffers,
-        },
-        (lost @ Coverage::Lost { .. }, _) | (_, lost @ Coverage::Lost { .. }) => lost,
-        (Coverage::Restricted, _) | (_, Coverage::Restricted) => Coverage::Restricted,
-        (Coverage::WarmingUp, _) | (_, Coverage::WarmingUp) => Coverage::WarmingUp,
-        _ => Coverage::Complete,
     }
 }
 
@@ -463,15 +359,11 @@ mod tests {
             events: None,
             control: None,
             limitation: None,
-            last_losses: (0, 0),
+            last_losses: 0,
             discarded: 0,
             loss_boundary: Duration::ZERO,
-            unresolved_system: Bytes::default(),
-            census: None,
             coverage: Coverage::Complete,
-            interval_limitation: None,
-            malformed: 0,
-            native_losses: (0, 0),
+            native_losses: 0,
             adapters: Adapters::default(),
         }
     }
@@ -485,7 +377,6 @@ mod tests {
                 end: Duration::from_secs(2),
             },
             sequences: HashMap::from([(42, 100)]),
-            parents: HashMap::new(),
         };
         source.processes.observe(&census);
         let row = |pid| tables::Row {
@@ -515,7 +406,6 @@ mod tests {
                     end: moment,
                 },
                 sequences: HashMap::from([(42, 100)]),
-                parents: HashMap::new(),
             });
         }
         let fact = |at, kind| etw::Fact {
@@ -546,17 +436,11 @@ mod tests {
             }
             let pending = source.pending.drain(..).collect();
             source.accept_network(pending, Duration::from_secs(3));
-            source.coverage = interval_coverage(
-                source.coverage,
-                if pass == 2 {
-                    Coverage::Lost {
-                        events: 1,
-                        buffers: 0,
-                    }
-                } else {
-                    Coverage::Complete
-                },
-            );
+            source.coverage = source.coverage.max(if pass == 2 {
+                Coverage::Lost
+            } else {
+                Coverage::Complete
+            });
         }
         assert_eq!(source.discarded, 0);
         assert!(source.pending.is_empty());
@@ -568,13 +452,7 @@ mod tests {
             },
             source.coverage,
         );
-        assert_eq!(
-            publication.coverage,
-            Coverage::Lost {
-                events: 1,
-                buffers: 0
-            }
-        );
+        assert_eq!(publication.coverage, Coverage::Lost);
         assert_eq!(
             publication.bytes,
             Bytes {
@@ -582,7 +460,6 @@ mod tests {
                 sent: 131072
             }
         );
-        assert_eq!(publication.total_bytes, publication.bytes);
         assert_eq!(publication.observations[0].bytes, publication.bytes);
         assert_eq!(
             publication.observations[0].rates,
@@ -601,7 +478,6 @@ mod tests {
                     end: at(end),
                 },
                 sequences: HashMap::from([(42, 100)]),
-                parents: HashMap::new(),
             });
         }
         source.model.reconcile(Table {
@@ -660,7 +536,7 @@ mod tests {
                 sent: 60
             }
         );
-        assert_eq!(snapshot.unattributed, Bytes::default());
+        assert_eq!(snapshot.unattributed(), Bytes::default());
         let mut assigned: Vec<_> = snapshot
             .observations
             .iter()
@@ -685,7 +561,6 @@ mod tests {
                     end: at(end),
                 },
                 sequences: HashMap::from([(4, 1), (42, 100), (43, 101)]),
-                parents: HashMap::new(),
             });
         }
         let fact = |pid, time, kind| etw::Fact {
@@ -703,8 +578,6 @@ mod tests {
             })
         };
         source.accept(fact(4, 3, received(7))); // No ownership evidence.
-        assert!(source.take_attribution_limitation().is_some());
-        assert!(source.take_attribution_limitation().is_none());
         source.accept(fact(42, 4, Kind::Opened));
         source.accept(fact(4, 5, received(100)));
         source.accept(fact(4, 6, Kind::Closed));
@@ -728,9 +601,7 @@ mod tests {
             Coverage::Complete,
         );
         assert_eq!(snapshot.bytes.received, 747);
-        assert_eq!(snapshot.unattributed.received, 77);
-        assert!(source.take_attribution_limitation().is_some());
-        assert!(source.take_attribution_limitation().is_none());
+        assert_eq!(snapshot.unattributed().received, 77);
         let mut assigned: Vec<_> = snapshot
             .observations
             .iter()
@@ -744,7 +615,7 @@ mod tests {
         assert_eq!(assigned, [(4, 20), (42, 150), (43, 200), (43, 300)]);
         assert_eq!(
             snapshot.bytes.received,
-            snapshot.unattributed.received + assigned.iter().map(|(_, bytes)| bytes).sum::<u64>()
+            snapshot.unattributed().received + assigned.iter().map(|(_, bytes)| bytes).sum::<u64>()
         );
     }
 
@@ -760,7 +631,6 @@ mod tests {
                     end: at(end),
                 },
                 sequences: HashMap::from([(42, 100)]),
-                parents: HashMap::new(),
             });
         }
         let fact = |time, kind| etw::Fact {
@@ -794,7 +664,7 @@ mod tests {
         };
         let missing = source.model.publish(at(7), highlight, Coverage::Complete);
         assert_eq!(
-            missing.unattributed,
+            missing.unattributed(),
             Bytes {
                 received: 130,
                 sent: 30
@@ -820,10 +690,10 @@ mod tests {
         ));
         let next = source.model.publish(at(10), highlight, Coverage::Complete);
         assert_eq!(
-            next.total_bytes,
+            next.bytes,
             Bytes {
-                received: 630,
-                sent: 130
+                received: 500,
+                sent: 100
             }
         );
         assert!(next.observations.iter().any(|row| row.bytes

@@ -3,8 +3,8 @@
 use super::*;
 use crate::{
     connections::{
-        Bytes, Counts, Endpoint, Life, Observation, ObservationId, Process, ProcessId, Snapshot,
-        TcpState, Tuple, Window,
+        Bytes, Endpoint, Life, Observation, ObservationId, ProcessId, Snapshot, TcpState, Tuple,
+        Window,
     },
     geography::Point,
     geolocation::Location,
@@ -211,8 +211,6 @@ pub(crate) fn observations() -> Vec<Observation> {
         life,
         introduced: Duration::from_secs(100),
         bytes: Bytes::default(),
-        total_bytes: Bytes::default(),
-        process_bytes: Bytes::default(),
         rates: None,
     })
     .collect()
@@ -224,43 +222,15 @@ pub(crate) fn facts(
     at: u64,
     source: u64,
 ) -> Arc<Snapshot> {
-    let processes: Arc<HashMap<_, _>> = Arc::new(
-        observations
-            .iter()
-            .filter_map(|observation| {
-                let process = observation.tuple.process?;
-                Some((
-                    process,
-                    Process {
-                        name: Some(format!("fixture-{}.exe", process.pid).into_boxed_str()),
-                        created: None,
-                        path: None,
-                        parent: None,
-                    },
-                ))
-            })
-            .collect(),
-    );
     let snapshot = Arc::new(Snapshot {
-        counts: Counts {
-            tcp: observations
-                .iter()
-                .filter(|observation| matches!(observation.life, Life::Tcp(_)))
-                .count(),
-            ended_tcp: observations
-                .iter()
-                .filter(|observation| matches!(observation.life, Life::EndedTcp))
-                .count(),
-            transferring: observations
-                .iter()
-                .filter(|observation| {
-                    observation
-                        .rates
-                        .is_some_and(|rates| rates.received + rates.sent > 0.0)
-                })
-                .count(),
-            ..Default::default()
-        },
+        transferring: observations
+            .iter()
+            .filter(|observation| {
+                observation
+                    .rates
+                    .is_some_and(|rates| rates.received + rates.sent > 0.0)
+            })
+            .count(),
         observations: observations.into(),
         interval: Window {
             begin: Duration::from_secs(at.saturating_sub(2)),
@@ -268,20 +238,13 @@ pub(crate) fn facts(
         },
         coverage: Coverage::Restricted,
         bytes: Bytes::default(),
-        unattributed: Bytes::default(),
-        total_bytes: Bytes::default(),
         rates: None,
-        ambiguous_events: 0,
     });
     app.accept_reply(
         work::Reply::Connections(Ok(work::ConnectionUpdate {
             publication: Publication {
                 snapshot: Arc::clone(&snapshot),
                 sampled: Instant::now(),
-                limitation: Some(
-                    "Deterministic native-control fixture; no network collection".into(),
-                ),
-                processes,
             },
             source: work::Source::Local(source),
             usage: None,

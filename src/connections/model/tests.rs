@@ -75,11 +75,8 @@ fn unassigned_traffic_preserves_its_remote_endpoint_bytes_and_partial_rate_witho
     };
     model.unattributed(Protocol::Tcp, tuple.local, tuple.remote, time(1), bytes);
     let first = model.publish(time(2), HIGHLIGHT, Coverage::Restricted);
-    assert_eq!(first.counts.unattributed, 1);
-    assert_eq!(first.counts.tcp, 0);
+    assert_eq!(first.observations.len(), 1);
     assert_eq!(first.bytes, bytes);
-    assert_eq!(first.total_bytes, bytes);
-    assert_eq!(first.unattributed, bytes);
     let row = &first.observations[0];
     assert_eq!(row.tuple.remote, tuple.remote);
     assert_eq!(row.tuple.process, None);
@@ -91,8 +88,6 @@ fn unassigned_traffic_preserves_its_remote_endpoint_bytes_and_partial_rate_witho
         }
     );
     assert_eq!(row.bytes, bytes);
-    assert_eq!(row.total_bytes, bytes);
-    assert_eq!(row.process_bytes, Bytes::default());
     assert_eq!(row.rates, bytes.rates(time(2)));
     model.gap(time(2));
     let idle = model.publish(time(4), HIGHLIGHT, Coverage::Restricted);
@@ -105,96 +100,6 @@ fn unassigned_traffic_preserves_its_remote_endpoint_bytes_and_partial_rate_witho
             .observations
             .is_empty()
     );
-}
-
-#[test]
-fn cumulative_bytes_survive_publication_and_retirement_without_crossing_process_instances() {
-    let mut model = Model::new(time(0));
-    open(&mut model, 1);
-    transfer(&mut model, Protocol::Tcp, 2, 10, 4);
-    let first = publish(&mut model, 3);
-    assert_eq!(
-        first.observations[0].total_bytes,
-        Bytes {
-            received: 10,
-            sent: 4
-        }
-    );
-    let idle = publish(&mut model, 4);
-    assert_eq!(idle.observations[0].bytes, Bytes::default());
-    assert_eq!(
-        idle.observations[0].total_bytes,
-        first.observations[0].total_bytes
-    );
-    close(&mut model, 5);
-    assert!(publish(&mut model, 34).observations.is_empty());
-    model.retain_processes(|process| Some(process) == tuple().process);
-    open(&mut model, 35);
-    transfer(&mut model, Protocol::Tcp, 36, 20, 8);
-    let second = publish(&mut model, 37);
-    assert_eq!(
-        second.observations[0].total_bytes,
-        Bytes {
-            received: 20,
-            sent: 8
-        }
-    );
-    assert_eq!(
-        second.observations[0].process_bytes,
-        Bytes {
-            received: 30,
-            sent: 12
-        }
-    );
-
-    // Traffic on the exact opening boundary cannot be assigned to this lifetime.
-    transfer(&mut model, Protocol::Tcp, 35, 90, 90);
-    let ambiguous = publish(&mut model, 38);
-    assert_eq!(
-        ambiguous.unattributed,
-        Bytes {
-            received: 90,
-            sent: 90
-        }
-    );
-    assert_eq!(
-        ambiguous.observations[0].process_bytes,
-        second.observations[0].process_bytes
-    );
-
-    let successor = Tuple {
-        process: Some(ProcessId {
-            generation: 2,
-            ..tuple().process.unwrap()
-        }),
-        ..tuple()
-    };
-    model.event(Event::Transfer {
-        tuple: successor,
-        protocol: Protocol::Udp,
-        at: time(39),
-        bytes: Bytes {
-            received: 7,
-            sent: 3,
-        },
-    });
-    let reused = publish(&mut model, 40);
-    let row = reused
-        .observations
-        .iter()
-        .find(|row| row.tuple.process == successor.process)
-        .unwrap();
-    assert_eq!(
-        row.process_bytes,
-        Bytes {
-            received: 7,
-            sent: 3
-        }
-    );
-    close(&mut model, 41);
-    assert!(publish(&mut model, 72).observations.is_empty());
-    model.retain_processes(|_| false);
-    assert!(model.process_totals.is_empty());
 }
 
 #[test]
@@ -250,15 +155,14 @@ fn transferring_counts_positive_measured_observations_once_including_unplottable
     );
     let active = publish(&mut model, 4);
     assert_eq!(active.observations.len(), 6);
-    assert_eq!(active.counts.transferring, 4);
-    assert_eq!(active.counts.unattributed, 1);
+    assert_eq!(active.transferring, 4);
     let unavailable = active
         .observations
         .iter()
         .find(|observation| observation.tuple == unavailable)
         .unwrap();
     assert!(unavailable.bytes.active() && unavailable.rates.is_none());
-    assert_eq!(publish(&mut model, 5).counts.transferring, 0);
+    assert_eq!(publish(&mut model, 5).transferring, 0);
     model.event(Event::Transfer {
         tuple: flows[1],
         protocol: Protocol::Tcp,
@@ -270,7 +174,7 @@ fn transferring_counts_positive_measured_observations_once_including_unplottable
     });
     let restricted = model.publish(time(7), HIGHLIGHT, Coverage::Restricted);
     assert!(restricted.bytes.active());
-    assert_eq!(restricted.counts.transferring, 1);
+    assert_eq!(restricted.transferring, 1);
     assert!(
         restricted
             .observations
@@ -330,7 +234,7 @@ fn a_trace_gap_never_assigns_unseen_tcp_replacements_to_the_previous_incarnation
     transfer(&mut model, Protocol::Tcp, 3, 90, 10);
     let missing = publish(&mut model, 4);
     assert_eq!(
-        missing.unattributed,
+        missing.unattributed(),
         Bytes {
             received: 90,
             sent: 10
@@ -357,17 +261,17 @@ fn a_trace_gap_never_assigns_unseen_tcp_replacements_to_the_previous_incarnation
     );
     assert!(successor.rates.is_some());
     assert_eq!(
-        next.unattributed,
+        next.unattributed(),
         Bytes {
             received: 70,
             sent: 30
         }
     );
     assert_eq!(
-        next.total_bytes,
+        next.bytes,
         Bytes {
-            received: 660,
-            sent: 140
+            received: 570,
+            sent: 130
         }
     );
 }
@@ -381,12 +285,12 @@ fn a_connection_that_a_later_capture_lists_gets_its_traffic_again_after_a_gap() 
     model.gap(time(5));
     model.reconcile(scan(3, 4, true, true));
     transfer(&mut model, Protocol::Tcp, 6, 90, 10);
-    assert_eq!(publish(&mut model, 7).unattributed.received, 90);
+    assert_eq!(publish(&mut model, 7).unattributed().received, 90);
     model.reconcile(scan(8, 9, true, true));
     // Traffic from the gap that arrives late stays without an owner.
     transfer(&mut model, Protocol::Tcp, 4, 70, 30);
     let healed = publish(&mut model, 10);
-    assert_eq!(healed.unattributed.received, 70);
+    assert_eq!(healed.unattributed().received, 70);
     transfer(&mut model, Protocol::Tcp, 11, 500, 100);
     let next = publish(&mut model, 12);
     let row = next
@@ -396,7 +300,7 @@ fn a_connection_that_a_later_capture_lists_gets_its_traffic_again_after_a_gap() 
         .unwrap();
     assert_eq!((row.id, row.bytes.received), (id, 500));
     assert!(row.rates.is_some());
-    assert_eq!(next.unattributed, Bytes::default());
+    assert_eq!(next.unattributed(), Bytes::default());
 }
 
 #[test]
@@ -438,7 +342,6 @@ fn a_connection_ended_before_sampling_gets_one_first_publication_and_no_replayed
     );
     let expired = publish(&mut model, 34);
     assert!(expired.observations.is_empty());
-    assert_eq!(expired.total_bytes, first.total_bytes);
     let longer = Highlight {
         bright: time(60),
         fade: time(60),
@@ -515,7 +418,7 @@ fn same_tuple_reconnect_keeps_ended_and_live_identities_and_routes_late_old_even
             sent: 200
         }
     );
-    assert_eq!(snapshot.unattributed, Bytes::default());
+    assert_eq!(snapshot.unattributed(), Bytes::default());
     let current = publish(&mut model, 34);
     assert_eq!(current.observations.len(), 1);
     assert_eq!(current.observations[0].id, snapshot.observations[1].id);
@@ -535,7 +438,7 @@ fn equal_birth_timestamps_keep_measured_totals_but_cannot_claim_connection_rates
             sent: 20
         }
     );
-    assert_eq!(snapshot.unattributed, snapshot.bytes);
+    assert_eq!(snapshot.unattributed(), snapshot.bytes);
     assert_eq!(
         snapshot.rates,
         Some(Rates {
@@ -544,7 +447,6 @@ fn equal_birth_timestamps_keep_measured_totals_but_cannot_claim_connection_rates
         })
     );
     assert!(snapshot.observations[0].rates.is_none());
-    assert_eq!(snapshot.ambiguous_events, 2);
     assert_eq!(
         snapshot.observations[0].life,
         Life::Tcp(TcpState::Established)
@@ -594,7 +496,7 @@ fn table_seed_reconnect_does_not_assign_ambiguous_old_bytes_to_the_successor() {
         }
     );
     assert_eq!(
-        snapshot.unattributed,
+        snapshot.unattributed(),
         Bytes {
             received: 90,
             sent: 0
@@ -693,40 +595,23 @@ fn udp_inactivity_creates_a_successor_without_claiming_a_tcp_socket_closed() {
 }
 
 #[test]
-fn coalescing_snapshots_preserves_cumulative_bytes_and_unavailable_rates_stay_missing() {
+fn each_snapshot_has_only_its_own_bytes_and_unavailable_rates_stay_missing() {
     let mut model = Model::new(time(0));
     open(&mut model, 1);
     transfer(&mut model, Protocol::Tcp, 2, 100, 200);
-    let first = publish(&mut model, 3);
-    transfer(&mut model, Protocol::Tcp, 4, 50, 70);
-    let skipped = publish(&mut model, 5);
-    transfer(&mut model, Protocol::Tcp, 6, 20, 30);
-    let latest = model.publish(
-        time(7),
-        HIGHLIGHT,
-        Coverage::Lost {
-            events: 1,
-            buffers: 0,
-        },
-    );
+    publish(&mut model, 3);
+    transfer(&mut model, Protocol::Tcp, 4, 20, 30);
+    let latest = model.publish(time(5), HIGHLIGHT, Coverage::Lost);
     assert_eq!(
-        latest.total_bytes,
+        latest.bytes,
         Bytes {
-            received: 170,
-            sent: 300
+            received: 20,
+            sent: 30
         }
-    );
-    assert_eq!(
-        latest.total_bytes.received - first.total_bytes.received,
-        skipped.bytes.received + latest.bytes.received
-    );
-    assert_eq!(
-        latest.total_bytes.sent - first.total_bytes.sent,
-        skipped.bytes.sent + latest.bytes.sent
     );
     assert_eq!(latest.rates, latest.bytes.rates(time(2)));
     assert_eq!(latest.observations[0].rates, latest.bytes.rates(time(2)));
-    let next = model.publish(time(9), HIGHLIGHT, Coverage::Restricted);
+    let next = model.publish(time(7), HIGHLIGHT, Coverage::Restricted);
     assert_eq!(next.bytes, Bytes::default());
     assert!(next.rates.is_none());
     assert!(next.observations[0].rates.is_none());
@@ -817,7 +702,7 @@ fn delayed_open_after_table_absence_cannot_create_a_phantom_live_incarnation() {
     transfer(&mut model, Protocol::Tcp, 0, 100, 0);
     let later = publish(&mut model, 8);
     assert_eq!(later.observations[1].bytes, Bytes::default());
-    assert_eq!(later.unattributed.received, 100);
+    assert_eq!(later.unattributed().received, 100);
 }
 
 #[test]
@@ -878,35 +763,6 @@ fn late_udp_evidence_updates_last_seen_and_expiry_from_one_timestamp() {
 }
 
 #[test]
-fn zero_elapsed_publication_keeps_pending_bytes_for_a_measurable_interval() {
-    let mut model = Model::new(time(0));
-    open(&mut model, 0);
-    transfer(&mut model, Protocol::Tcp, 1, 40, 60);
-    let zero = publish(&mut model, 0);
-    assert_eq!(zero.interval, Window::point(time(0)));
-    assert_eq!(zero.bytes, Bytes::default());
-    assert_eq!(zero.observations[0].bytes, Bytes::default());
-    assert!(zero.rates.is_none());
-    let measured = publish(&mut model, 2);
-    assert_eq!(
-        measured.bytes,
-        Bytes {
-            received: 40,
-            sent: 60
-        }
-    );
-    assert_eq!(
-        measured.observations[0].rates,
-        Some(Rates {
-            received: 20.0,
-            sent: 30.0
-        })
-    );
-    assert_eq!(measured.total_bytes, zero.total_bytes);
-    assert_eq!(measured.coverage, Coverage::Complete);
-}
-
-#[test]
 fn retired_old_source_bounds_cannot_recreate_or_change_a_live_successor() {
     let mut model = Model::new(time(0));
     open(&mut model, 1);
@@ -920,7 +776,6 @@ fn retired_old_source_bounds_cannot_recreate_or_change_a_live_successor() {
     transfer(&mut model, Protocol::Tcp, 1, 100, 200);
     let next = publish(&mut model, 36);
     assert_eq!(next.observations.len(), 2);
-    assert_eq!(next.counts.unattributed, 1);
     assert_eq!(next.observations[0].id, successor);
     assert_eq!(next.observations[0].life, Life::Tcp(TcpState::Established));
     assert_eq!(
@@ -938,7 +793,7 @@ fn retired_old_source_bounds_cannot_recreate_or_change_a_live_successor() {
         })
     );
     assert_eq!(
-        next.unattributed,
+        next.unattributed(),
         Bytes {
             received: 100,
             sent: 200
@@ -963,7 +818,7 @@ fn a_late_udp_bridge_preserves_identities_and_reports_overlap_without_guessing()
     assert_eq!(ambiguous.observations.len(), 3);
     assert_eq!(ambiguous.observations[0].id, first.observations[0].id);
     assert_eq!(ambiguous.observations[1].id, successor.observations[1].id);
-    assert_eq!(ambiguous.unattributed.received, 40);
+    assert_eq!(ambiguous.unattributed().received, 40);
     assert_eq!(ambiguous.bytes.received, 70);
     assert!(
         ambiguous
@@ -1002,10 +857,8 @@ fn udp_overlap_marks_rates_unavailable_in_each_affected_interval() {
     transfer(&mut model, Protocol::Udp, 45, 40, 0);
     let ambiguous = model.publish(time(46), long, Coverage::Complete);
     assert_eq!(ambiguous.observations.len(), 3);
-    assert_eq!(ambiguous.unattributed.received, 40);
+    assert_eq!(ambiguous.unattributed().received, 40);
     assert_eq!(ambiguous.bytes.received, 40);
-    assert_eq!(ambiguous.total_bytes.received, 100);
-    assert_eq!(ambiguous.ambiguous_events, 1);
     assert!(
         ambiguous
             .observations
@@ -1043,8 +896,8 @@ fn a_delayed_close_refines_an_inferred_end_without_changing_identity_or_age() {
         Life::Tcp(TcpState::Established)
     );
     assert_eq!(refined.observations[1].bytes, Bytes::default());
-    assert_eq!(refined.unattributed, Bytes::default());
-    assert_eq!(refined.ambiguous_events, 0);
+    assert_eq!(refined.unattributed(), Bytes::default());
+    assert!(refined.observations.iter().all(|row| row.rates.is_some()));
 }
 
 #[test]
@@ -1064,7 +917,6 @@ fn contradictory_closes_do_not_overwrite_an_explicit_end() {
             sent: 60
         }
     );
-    assert_eq!(snapshot.unattributed, Bytes::default());
+    assert_eq!(snapshot.unattributed(), Bytes::default());
     assert!(snapshot.observations[0].rates.is_none());
-    assert_eq!(snapshot.ambiguous_events, 1);
 }
