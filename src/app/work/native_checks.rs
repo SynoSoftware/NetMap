@@ -3,6 +3,23 @@
 use super::*;
 use std::cell::Cell;
 
+impl Work {
+    pub(crate) fn native_broker_restart(&mut self) {
+        let mut next = Self::new();
+        next.endpoint = self.endpoint;
+        let mut previous = std::mem::replace(self, next);
+        previous.finish(Duration::from_secs(5));
+    }
+
+    pub(crate) fn native_broker_traffic(
+        &mut self,
+        body: impl FnOnce(Arc<AtomicBool>) + Send + 'static,
+    ) -> io::Result<()> {
+        let cancelled = Arc::clone(&self.cancelled);
+        self.spawn("NetMap broker loopback check", move || body(cancelled))
+    }
+}
+
 thread_local! { static LOCAL_ORIGIN_ONLY: Cell<bool> = const { Cell::new(false) }; }
 
 pub(crate) fn local_origin_only() -> bool {

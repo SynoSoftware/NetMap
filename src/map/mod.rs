@@ -497,29 +497,21 @@ impl Map {
         self.state.borrow().world.clone()
     }
 
-    pub fn take_world(&self) -> Option<Arc<World>> {
-        self.state.borrow_mut().world.take()
-    }
-
     pub fn unlocated(&self) -> usize {
         self.state.borrow().model.unlocated
     }
 
-    pub fn set_model(
-        &self,
-        model: Arc<model::Model>,
-        sampled: Instant,
-    ) -> (bool, Arc<model::Model>) {
+    pub fn set_model(&self, model: Arc<model::Model>, sampled: Instant) -> bool {
         let mut state = self.state.borrow_mut();
         let changed = !Arc::ptr_eq(&state.model, &model);
-        let previous = std::mem::replace(&mut state.model, model);
+        state.model = model;
         // Keep the collection clock anchor through lookup and UI delivery.
         // Accepting a delayed prepared scene must not replay its highlight.
         state.sampled = Some(sampled);
         if changed {
             state.revision += 1;
         }
-        (changed, previous)
+        changed
     }
 
     pub fn set_highlight(&self, highlight: Highlight) -> bool {

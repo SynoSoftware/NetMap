@@ -22,6 +22,34 @@ pub(crate) struct SceneCounts {
     pub last_discarded: Option<u64>,
 }
 
+impl Application {
+    pub(crate) fn native_broker_publication(&self) -> Option<(work::Source, Publication)> {
+        self.connections.borrow().clone()
+    }
+
+    pub(crate) fn native_broker_resume(&self) -> std::io::Result<()> {
+        self.collection_allowed.set(true);
+        let settings = self.settings.borrow();
+        self.work
+            .borrow_mut()
+            .start_connections(settings.committed.highlight())
+    }
+
+    pub(crate) fn native_broker_pause(&self) {
+        // The native check calls this outside callbacks and retains the same
+        // accepted facts, selection and Endpoint across source replacement.
+        self.collection_allowed.set(false);
+        self.work.borrow_mut().native_broker_restart()
+    }
+
+    pub(crate) fn native_broker_traffic(
+        &self,
+        body: impl FnOnce(Arc<std::sync::atomic::AtomicBool>) + Send + 'static,
+    ) -> std::io::Result<()> {
+        self.work.borrow_mut().native_broker_traffic(body)
+    }
+}
+
 thread_local! { static SCENES: Cell<Option<SceneCounts>> = const { Cell::new(None) }; }
 
 pub(crate) struct SceneObserver;
@@ -158,10 +186,6 @@ pub(crate) fn run() -> Result<()> {
             World::decode(&bytes).map_err(|error| Error::new(E_FAIL, error.to_string()))?,
         ));
     }
-    app.work
-        .borrow_mut()
-        .start_retirement()
-        .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
     let endpoint = work::Endpoint::new(&app)?;
     app.work.borrow_mut().set_endpoint(endpoint.window());
     let result = host::run(Rc::clone(&app), false);

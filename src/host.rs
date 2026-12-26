@@ -809,8 +809,6 @@ unsafe extern "system" fn main_proc(
                 // Windows would show the icon of an ended process until the
                 // pointer comes over it.
                 host.tray.take();
-                // The drawing holds facts that the workers wait to free.
-                host.app.map.detach();
                 host.app.finish();
                 std::process::exit(0);
             }

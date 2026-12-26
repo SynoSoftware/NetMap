@@ -169,7 +169,6 @@ fn run_window(assets: PathBuf, opens: bool) -> Result<()> {
 /// Runs the map in the windows that `show` makes, then ends its work.
 fn run_map(assets: PathBuf, show: impl FnOnce(Rc<Application>) -> Result<()>) -> Result<()> {
     let app = Rc::new(Application::new(assets));
-    app.work.borrow_mut().start_retirement().map_err(failed)?;
     let endpoint = work::Endpoint::new(&app)?;
     app.work.borrow_mut().set_endpoint(endpoint.window());
     let result = show(Rc::clone(&app));
@@ -183,44 +182,7 @@ fn failed(error: std::io::Error) -> Error {
 }
 
 impl Application {
-    #[cfg(test)]
-    pub(crate) fn native_broker_publication(&self) -> Option<(work::Source, Publication)> {
-        self.connections.borrow().clone()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn native_broker_resume(&self) -> std::io::Result<()> {
-        self.collection_allowed.set(true);
-        let settings = self.settings.borrow();
-        self.work
-            .borrow_mut()
-            .start_connections(settings.committed.highlight())
-    }
-
-    #[cfg(test)]
-    pub(crate) fn native_broker_pause(&self) {
-        // The native check calls this outside callbacks and retains the same
-        // accepted facts, selection and Endpoint across source replacement.
-        self.collection_allowed.set(false);
-        self.work.borrow_mut().native_broker_restart()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn native_broker_traffic(
-        &self,
-        body: impl FnOnce(Arc<std::sync::atomic::AtomicBool>) + Send + 'static,
-    ) -> std::io::Result<()> {
-        self.work.borrow_mut().native_broker_traffic(body)
-    }
-
     pub fn finish(&self) {
-        if let Some((_, publication)) = self.connections.take() {
-            self.work.borrow().retire_publication(publication);
-        }
-        self.present_model(Arc::default(), Instant::now());
-        if let Some(world) = self.map.take_world() {
-            self.work.borrow().retire_world(world);
-        }
         self.work.borrow_mut().finish(Duration::from_secs(5));
     }
 
@@ -323,13 +285,11 @@ impl Application {
                         sampled: publication.snapshot.interval.end,
                         ..Model::default()
                     };
-                    redraw |= self.present_model(Arc::new(empty), publication.sampled);
+                    redraw |= self.map.set_model(Arc::new(empty), publication.sampled);
                     redraw |= self.map.set_traffic(None);
                 }
                 self.usage.set(usage.or(self.usage.get()));
-                if let Some((_, previous)) = self.connections.replace(Some((source, publication))) {
-                    self.work.borrow().retire_publication(previous);
-                }
+                self.connections.replace(Some((source, publication)));
                 self.collection_error.take();
                 if self.capturing() {
                     self.capture.set(CaptureRequest::Idle);
@@ -348,15 +308,13 @@ impl Application {
                 #[cfg(test)]
                 native_checks::observed_scene(id, current.is_some(), Arc::as_ptr(&model) as usize);
                 if let Some(scene) = current {
-                    redraw |= self.present_model(model, sampled);
+                    redraw |= self.map.set_model(model, sampled);
                     redraw |= self.map.set_traffic(Some(traffic));
                     self.scene.set(Some(Scene {
                         presented: true,
                         ..scene
                     }));
                     self.reconcile_pointed();
-                } else {
-                    self.work.borrow().retire_model(model);
                 }
             }
             work::Reply::Preferences(result) => {
@@ -625,12 +583,6 @@ impl Application {
         }
         self.pointed.replace(pointed);
         self.refresh_presentation(true);
-    }
-
-    fn present_model(&self, model: Arc<Model>, sampled: Instant) -> bool {
-        let (changed, previous) = self.map.set_model(model, sampled);
-        self.work.borrow().retire_model(previous);
-        changed
     }
 
     pub fn discover_desktop(&self) {

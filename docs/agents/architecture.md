@@ -252,14 +252,6 @@ collector, projection implementation or application model. Transport source in
 `connections/pipe.rs` is the same-collector process seam; its startup/lifetime
 integration and native acceptance must be verified before claiming shared capture.
 
-`app/work/retirement.rs` owns destruction of replaced/stale plain collections on
-one registered Work role. It holds one Arc guard per retired allocation until
-other owners (including render caches) release it, then performs the final drop
-there. Requests, publications and queued replies use that same path, including
-shutdown. No window/GPU resource crosses to this worker; native cleanup remains
-on the owning UI thread. Work's existing cooperative/fallback deadline covers
-this role as well.
-
 ## Dependencies
 
 Keep the dependency set small: `windows` with only the native features used,
@@ -323,9 +315,9 @@ effects when the window is destroyed.
 Application's `receive_work` polls the work owner and routes each typed reply
 through `accept_reply`, which owns acceptance and its ordered refresh/effects.
 Native fixture inputs use that same acceptance method; they do not introduce a
-parallel model update path. `Application::finish` owns the final plain collection,
-Model and World retirement before Work's existing cleanup deadline, after native
-hosts have released their presentation resources.
+parallel model update path. A replaced snapshot or model is freed when its last
+owner drops it. `Application::finish` waits for the workers, after native hosts
+have released their presentation resources.
 
 `app/status.rs` builds the spoken status from the facts that Application holds. No
 event stores a finished sentence. An error in collection comes first, then an

@@ -57,7 +57,6 @@ pub(crate) mod native_desktop;
 #[cfg(test)]
 pub(crate) mod native_shutdown;
 mod network;
-mod retirement;
 pub(crate) mod scene;
 mod task;
 #[cfg(test)]
@@ -120,8 +119,6 @@ pub struct Work {
     endpoint: HWND,
     scene: Option<mpsc::SyncSender<scene::Request>>,
     pending_scene: Option<scene::Request>,
-    retirement: Option<mpsc::Sender<retirement::Payload>>,
-    retirement_receiver: Option<mpsc::Receiver<retirement::Payload>>,
 }
 
 #[derive(Debug)]
@@ -197,7 +194,6 @@ impl Work {
 
     pub fn run_collector(data: PathBuf) -> io::Result<()> {
         let mut work = Self::new();
-        work.start_retirement()?;
         let retired = Arc::clone(&work.cancelled);
         let latest: broker::Latest = Arc::new(Mutex::new(None));
         // The first message ends the collection, normally or with an error.
@@ -267,7 +263,6 @@ impl Work {
 
     pub fn new() -> Self {
         let (sender, replies) = mpsc::sync_channel(8);
-        let (retirement, retirement_receiver) = mpsc::channel();
         Self {
             sender,
             replies,
@@ -283,8 +278,6 @@ impl Work {
             endpoint: HWND::default(),
             scene: None,
             pending_scene: None,
-            retirement: Some(retirement),
-            retirement_receiver: Some(retirement_receiver),
         }
     }
 
@@ -295,37 +288,6 @@ impl Work {
     /// Workers started before this can't wake the application.
     pub fn set_endpoint(&mut self, endpoint: HWND) {
         self.endpoint = endpoint;
-    }
-
-    pub fn start_retirement(&mut self) -> io::Result<()> {
-        if let Some(receiver) = self.retirement_receiver.take() {
-            self.spawn("NetMap retired collections", move || {
-                retirement::run(receiver)
-            })?;
-        }
-        Ok(())
-    }
-
-    fn retire(&self, payload: retirement::Payload) {
-        // The receiver lives through finish, including cancelled/stale replies.
-        // This non-capacity-limited send never waits for destruction to finish.
-        self.retirement
-            .as_ref()
-            .expect("Work is live")
-            .send(payload)
-            .unwrap_or_else(|_| panic!("Collection retirement stopped unexpectedly"));
-    }
-
-    pub fn retire_model(&self, model: Arc<crate::map::model::Model>) {
-        self.retire(retirement::Payload::Model(model));
-    }
-
-    pub fn retire_world(&self, world: Arc<World>) {
-        self.retire(retirement::Payload::World(world));
-    }
-
-    pub fn retire_publication(&self, publication: Publication) {
-        self.retire(retirement::Payload::Publication(publication));
     }
 
     pub fn start_connections(&mut self, highlight: Highlight) -> io::Result<()> {
@@ -388,7 +350,6 @@ impl Work {
 
     pub fn prepare_scene(&mut self, request: scene::Request) -> io::Result<()> {
         if self.retired() {
-            self.retire(retirement::Payload::Scene(request));
             return Ok(());
         }
         if self.scene.is_none() {
@@ -401,26 +362,17 @@ impl Work {
             })?;
             self.scene = Some(sender);
         }
-        if let Some(previous) = self.pending_scene.replace(request) {
-            self.retire(retirement::Payload::Scene(previous));
-        }
+        self.pending_scene = Some(request);
         self.pump_scene();
         Ok(())
     }
 
     fn pump_scene(&mut self) {
-        if let Some(request) = self.pending_scene.take() {
-            if let Some(sender) = &self.scene {
-                match sender.try_send(request) {
-                    Ok(()) => {}
-                    Err(mpsc::TrySendError::Full(request)) => self.pending_scene = Some(request),
-                    Err(mpsc::TrySendError::Disconnected(request)) => {
-                        self.retire(retirement::Payload::Scene(request))
-                    }
-                }
-            } else {
-                self.retire(retirement::Payload::Scene(request));
-            }
+        if let Some(sender) = &self.scene
+            && let Some(request) = self.pending_scene.take()
+            && let Err(mpsc::TrySendError::Full(request)) = sender.try_send(request)
+        {
+            self.pending_scene = Some(request);
         }
     }
 
@@ -713,41 +665,11 @@ impl Work {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) fn native_broker_restart(&mut self) {
-        let mut next = Self::new();
-        next.endpoint = self.endpoint;
-        // Accepted UI facts survive this source restart. Keep one retirement
-        // queue: separate queues could each pin a guard for the same allocation.
-        // Its registered thread transfers to the continuing Work owner while
-        // the old source workers finish through their existing deadline.
-        next.retirement = self.retirement.clone();
-        next.retirement_receiver = self.retirement_receiver.take();
-        let (retirements, workers): (Vec<_>, Vec<_>) = self
-            .workers
-            .drain(..)
-            .partition(|worker| worker.thread().name() == Some("NetMap retired collections"));
-        self.workers = workers;
-        next.workers.extend(retirements);
-        let mut previous = std::mem::replace(self, next);
-        previous.finish(Duration::from_secs(5));
-    }
-
-    #[cfg(test)]
-    pub(crate) fn native_broker_traffic(
-        &mut self,
-        body: impl FnOnce(Arc<AtomicBool>) + Send + 'static,
-    ) -> io::Result<()> {
-        let cancelled = Arc::clone(&self.cancelled);
-        self.spawn("NetMap broker loopback check", move || body(cancelled))
-    }
-
     fn spawn(&mut self, name: &str, body: impl FnOnce() + Send + 'static) -> io::Result<()> {
         self.workers.retain(|worker| !worker.is_finished());
         // Five persistent roles (startup/appearance, origin/watch, collector,
-        // trace and scene) can overlap city, preferences, final placement and
-        // bounded Explorer discovery, explicit capture launch and plain
-        // collection retirement.
+        // trace and scene) can overlap city, preferences, final placement,
+        // bounded Explorer discovery and explicit capture launch.
         if self.workers.len() >= 12 {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -783,14 +705,7 @@ impl Work {
         {
             origin.current = None;
         }
-        if self.cancelled.load(Ordering::Acquire) {
-            if let Some(reply) = reply {
-                self.retire(retirement::Payload::Reply(Box::new(reply)));
-            }
-            None
-        } else {
-            reply
-        }
+        reply.filter(|_| !self.retired())
     }
 
     pub fn cancel(&self) {
@@ -808,18 +723,8 @@ impl Work {
         // Workers wait for their next request until these senders are gone.
         self.origin.take();
         self.appearance.take();
-        if let Some(request) = self.pending_scene.take() {
-            self.retire(retirement::Payload::Scene(request));
-        }
-        let latest = std::mem::replace(&mut self.latest_connections, Arc::new(Mutex::new(None)));
-        self.retire(retirement::Payload::Latest(latest));
         self.connections.take();
         self.scene.take();
-        let (empty_sender, empty_replies) = mpsc::sync_channel(0);
-        let replies = std::mem::replace(&mut self.replies, empty_replies);
-        self.sender = empty_sender;
-        self.retire(retirement::Payload::Replies(replies));
-        self.retirement.take();
         let deadline = Instant::now() + allowance;
         #[cfg(test)]
         native_shutdown::finish_started(allowance, deadline);
