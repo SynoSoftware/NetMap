@@ -220,14 +220,14 @@ if ($VisualFamilies) {
 }
 if ($ColdArm) {
     $provenance.measurement_scope = 'Cold map contribution schema 1; one fresh arm, primary checkpoints at common-setup ages 30/40/50 seconds; no baseline matrix, GPU execution queries, images or navigation'
-    $provenance.process_scope = 'Whole Release Rust test process; identical imported facts/native host in all arms; control has no device; presentation holds device/target after two blank Presents; text adds production Speeds with empty Prepared and two text Presents; world/arranged model/map renderer only in treatment; no collector or MMDB'
+    $provenance.process_scope = 'Whole Release Rust test process; identical imported facts/native host in all arms; control has no device; presentation holds device/target after two blank Presents; text adds production Texts with empty Prepared and two text Presents; world/arranged model/map renderer only in treatment; no collector or MMDB'
     $provenance['cold_arm'] = $ColdArm
     $provenance['checkpoint_seconds'] = @(30, 40, 50)
     $provenance['scene_clock_policy'] = 'Existing Scene.prepare: now = 60 seconds + elapsed since preparation; bright = 86400 seconds; fade = 0; active native directional pulses. This is the accepted fixture hold, not default product steady state.'
     $provenance['arm_content'] = switch ($ColdArm) {
         control { 'Imported facts and common host only; no device or arranged scene' }
         presentation { 'Production Device::new/attach/select/begin/end; two blank Presents; live device/target retained; no world/model/renderer/routes/outlines/DirectWrite' }
-        text { 'Production Device and speeds::Speeds new/prepare/draw; default Speed and Traffic unavailable overlay in two Presents; empty-world/model Map::prepared input; no map arrangement/geometry/routes/effects' }
+        text { 'Production Device and texts::Texts new/draw; default Speed and Traffic unavailable overlay in two Presents; empty-world/model Map::prepared input; no map arrangement/geometry/routes/effects' }
         treatment { 'Production map through Renderer; includes world/model, map caches, directional pulses and default Speeds/DirectWrite initialization' }
     }
     if ($ColdArm -eq 'presentation') { $provenance.scene_clock_policy = 'Not applicable; no scene prepared, no map clock/highlight/text; only two blank Presents' }

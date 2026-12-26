@@ -22,33 +22,18 @@ use viewport::Viewport;
 use windows_numerics::Vector2;
 
 pub(crate) mod model;
+#[cfg(test)]
+mod native_checks;
 mod navigation;
 pub(crate) mod palette;
 mod renderer;
 pub mod viewport;
+#[cfg(test)]
+pub(crate) use native_checks::{Presentations, PresentedFrame};
 pub use navigation::{Capture, Command, Direction, Input};
 pub use palette::Palette;
 #[cfg(test)]
 pub(crate) use renderer::NativeRendering;
-
-#[cfg(test)]
-#[derive(Default)]
-pub(crate) struct Presentations {
-    pub returned: Cell<Option<Instant>>,
-    pub attempts: Cell<u64>,
-    pub latest: Cell<Option<PresentedFrame>>,
-    pub capture: RefCell<Option<std::path::PathBuf>>,
-    pub captured: Cell<Option<PresentedFrame>>,
-}
-
-#[cfg(test)]
-#[derive(Clone, Copy)]
-pub(crate) struct PresentedFrame {
-    pub target: HWND,
-    pub revision: u64,
-    pub at: Duration,
-    pub model: usize,
-}
 
 pub struct Map {
     state: RefCell<State>,
@@ -354,46 +339,6 @@ pub(crate) fn icon_font() -> Result<PCWSTR> {
 }
 
 impl Map {
-    #[cfg(test)]
-    pub(crate) fn native_revision(&self) -> u64 {
-        self.state.borrow().revision
-    }
-
-    #[cfg(test)]
-    pub(crate) fn native_rendering(&self) -> Option<NativeRendering> {
-        self.renderer.borrow().as_ref()?.native_rendering()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn native_image(&self, path: &std::path::Path) -> Result<()> {
-        let renderer = self.renderer.borrow();
-        let renderer = renderer.as_ref().ok_or_else(|| {
-            windows::core::Error::new(
-                windows::Win32::Foundation::E_FAIL,
-                "Native check requires an attached map renderer",
-            )
-        })?;
-        renderer.native_image(path)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn observe_presentations(&self) -> Result<std::rc::Rc<Presentations>> {
-        let unattached = || {
-            windows::core::Error::new(
-                windows::Win32::Foundation::E_FAIL,
-                "Native check requires an attached map renderer",
-            )
-        };
-        let target = self.target.get().ok_or_else(unattached)?;
-        let observations = std::rc::Rc::new(Presentations::default());
-        self.with_renderer(|renderer| {
-            renderer.attach(target)?;
-            renderer.observe_presentations(std::rc::Rc::clone(&observations))
-        })?
-        .ok_or_else(unattached)?;
-        Ok(observations)
-    }
-
     /// Gives a part of the state a new value. Returns whether it differs from
     /// the old one, so the map must be drawn again.
     fn change<T: PartialEq>(&self, part: fn(&mut State) -> &mut T, value: T) -> bool {
@@ -484,11 +429,6 @@ impl Map {
     /// device.
     pub fn attach(&self, target: HWND) {
         self.target.set(Some(target));
-    }
-
-    #[cfg(test)]
-    pub fn attached(&self) -> bool {
-        self.target.get().is_some() && self.renderer.borrow().is_some()
     }
 
     pub fn detach(&self) {

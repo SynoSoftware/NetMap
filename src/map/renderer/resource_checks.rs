@@ -1382,7 +1382,7 @@ fn check_target(device: &device::Device, width: u32, height: u32) {
 enum Arm<'a> {
     Control,
     Presentation(Box<device::Device>),
-    Text(Box<(device::Device, speeds::Speeds, Prepared)>),
+    Text(Box<(device::Device, texts::Texts, Prepared)>),
     Treatment(Box<(Run<'a>, Renderer, Option<Instant>)>),
 }
 
@@ -1505,7 +1505,7 @@ fn cold_contribution(directory: &Path, fixture: &Fixture, dpi: u32, arm: &str) {
                     map.set_appearance(appearance);
                     map.prepared(None)
                 };
-                let mut text = speeds::Speeds::new(&device).unwrap();
+                let mut text = texts::Texts::new(&device).unwrap();
                 for _ in 0..2 {
                     device.begin(appearance);
                     text.draw(&device, &prepared).unwrap();

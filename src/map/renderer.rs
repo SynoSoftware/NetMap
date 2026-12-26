@@ -34,7 +34,9 @@ mod marks;
 mod outlines;
 mod picture;
 mod routes;
-mod speeds;
+mod texts;
+#[cfg(test)]
+pub(crate) use native_checks::NativeRendering;
 
 /// How long the map takes to show a new sample while it glides.
 const GLIDE: Duration = Duration::from_secs(1);
@@ -60,91 +62,10 @@ struct Target {
     routes: routes::Routes,
     /// Draws the origin, the pointed arcs and the High Contrast arcs.
     ink: ID2D1SolidColorBrush,
-    speeds: speeds::Speeds,
-}
-
-// Identities are observed only while these resources remain owned by a live
-// renderer. They establish reuse, not lifetime-wide allocation counts.
-#[cfg(test)]
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct NativeRendering {
-    pub targets: usize,
-    pub shapes: Vec<usize>,
-    pub fills: Vec<usize>,
-    pub strokes: Vec<usize>,
-    pub fill_window: [f32; 4],
-    pub detail: f32,
-    pub guides: Vec<(DestinationKey, usize)>,
-    pub route_strokes: Vec<usize>,
-    pub glow: usize,
-    pub lights: usize,
+    texts: texts::Texts,
 }
 
 impl Renderer {
-    #[cfg(test)]
-    pub(super) fn native_rendering(&self) -> Option<NativeRendering> {
-        let target = self.targets.values().next()?;
-        let mut value = NativeRendering {
-            targets: self.targets.len(),
-            shapes: Vec::new(),
-            fills: Vec::new(),
-            strokes: Vec::new(),
-            fill_window: [0.0; 4],
-            detail: 0.0,
-            guides: Vec::new(),
-            route_strokes: Vec::new(),
-            glow: 0,
-            lights: 0,
-        };
-        target.outlines.native_rendering(&mut value);
-        target.routes.native_rendering(&mut value);
-        Some(value)
-    }
-
-    #[cfg(test)]
-    pub(super) fn native_image(&self, path: &std::path::Path) -> Result<()> {
-        let observations = self
-            .device
-            .as_ref()
-            .and_then(|device| device.observations.as_ref())
-            .ok_or_else(|| {
-                windows::core::Error::new(
-                    windows::Win32::Foundation::E_FAIL,
-                    "Native image requires an observed live map target",
-                )
-            })?;
-        let mut capture = observations.capture.borrow_mut();
-        if capture.is_some() {
-            return Err(windows::core::Error::new(
-                windows::Win32::Foundation::E_FAIL,
-                "Native image request is already armed",
-            ));
-        }
-        observations.captured.set(None);
-        *capture = Some(path.to_path_buf());
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub(super) fn observe_presentations(
-        &mut self,
-        observations: std::rc::Rc<super::Presentations>,
-    ) -> Result<()> {
-        let device = self.device.as_mut().ok_or_else(|| {
-            windows::core::Error::new(
-                windows::Win32::Foundation::E_FAIL,
-                "Native check requires an attached map device",
-            )
-        })?;
-        device.observations = Some(observations);
-        Ok(())
-    }
-
-    #[cfg(test)]
-    pub fn hit(&self, view: &Viewport, position: Vector2) -> Option<DestinationKey> {
-        self.hit_target(self.window, view, position)
-    }
-
     pub fn hit_target(
         &self,
         window: HWND,
@@ -155,16 +76,6 @@ impl Renderer {
             .get(&(window.0 as isize))?
             .routes
             .hit(view, position)
-    }
-
-    #[cfg(test)]
-    pub fn new(window: HWND) -> Result<Self> {
-        let mut renderer = Self {
-            window,
-            ..Self::default()
-        };
-        renderer.attach(window)?;
-        Ok(renderer)
     }
 
     pub fn attach(&mut self, window: HWND) -> Result<()> {
@@ -207,17 +118,6 @@ impl Renderer {
         if let Some(device) = &self.device {
             device.trim();
         }
-    }
-
-    #[cfg(test)]
-    pub fn paint(
-        &mut self,
-        prepared: &Prepared,
-        width: u32,
-        height: u32,
-        dpi: u32,
-    ) -> Result<Frame> {
-        self.paint_target(self.window, prepared, PixelSize { width, height, dpi })
     }
 
     pub fn paint_target(
@@ -300,7 +200,7 @@ impl Renderer {
                 let dots = dots.unwrap_or_default();
                 target.draw_map(device, paths, &self.activity, prepared, redraw, &dots)?;
             }
-            target.speeds.draw(device, prepared)
+            target.texts.draw(device, prepared)
         })();
         let ended = device.end();
         #[cfg(test)]
@@ -486,7 +386,7 @@ impl Target {
             routes: routes::Routes::default(),
             // SAFETY: The brush stays on this render thread, with its device.
             ink: unsafe { device.context.CreateSolidColorBrush(&color, None)? },
-            speeds: speeds::Speeds::new(device)?,
+            texts: texts::Texts::new(device)?,
         })
     }
 
@@ -646,6 +546,8 @@ impl Budget {
     }
 }
 
+#[cfg(test)]
+mod native_checks;
 #[cfg(test)]
 mod resource_checks;
 #[cfg(test)]

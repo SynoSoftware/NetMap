@@ -45,7 +45,7 @@ const EDGE: f32 = 4.0;
 /// The texts on the map: the PC's numbers in a corner, the help in another, and
 /// a hint at the bottom. The numbers and the help cover none of the map, so an
 /// edge in the background's color keeps their letters apart from its lines.
-pub(super) struct Speeds {
+pub(super) struct Texts {
     factory: IDWriteFactory,
     large: Formats,
     small: Formats,
@@ -196,7 +196,7 @@ impl Subject {
     }
 }
 
-impl Speeds {
+impl Texts {
     pub fn new(device: &Device) -> Result<Self> {
         // SAFETY: Text resources and brushes remain on their creating UI thread.
         // The stream keeps its own copy of the icon.
