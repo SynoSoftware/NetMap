@@ -17,6 +17,7 @@ use windows::{
 
 use crate::connections::{Highlight, Rates};
 use crate::geography::{Point, World};
+use crate::units;
 use navigation::Navigation;
 use viewport::Viewport;
 use windows_numerics::Vector2;
@@ -219,10 +220,9 @@ pub struct Traffic {
 impl Traffic {
     /// The words that follow the two numbers.
     fn words(self) -> (&'static str, &'static str) {
-        let word = |count, one, more| if count == 1 { one } else { more };
         (
-            word(self.connections, "connection", "connections"),
-            word(self.countries, "country", "countries"),
+            units::noun(self.connections, "connection", "connections"),
+            units::noun(self.countries, "country", "countries"),
         )
     }
 }
@@ -230,9 +230,9 @@ impl Traffic {
 impl std::fmt::Display for Traffic {
     fn fmt(&self, text: &mut std::fmt::Formatter) -> std::fmt::Result {
         let (connections, countries) = self.words();
-        write!(text, "{} {connections}", self.connections)?;
+        write!(text, "{} {connections}", units::count(self.connections))?;
         if self.countries > 0 {
-            write!(text, " · {} {countries}", self.countries)?;
+            write!(text, " · {} {countries}", units::count(self.countries))?;
         }
         Ok(())
     }

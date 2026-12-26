@@ -7,6 +7,7 @@ use crate::{
     connections::{Observation, Rates},
     geography::{Area, Point, World},
     geolocation::Location,
+    units,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -27,12 +28,12 @@ pub struct Facts {
 
 impl Facts {
     pub fn counts(&self) -> String {
-        let noun = if self.connections == 1 {
-            "connection"
-        } else {
-            "connections"
-        };
-        format!("{} {noun}, {} active", self.connections, self.active)
+        let connections = units::noun(self.connections, "connection", "connections");
+        format!(
+            "{} {connections}, {} active",
+            units::count(self.connections),
+            units::count(self.active)
+        )
     }
 }
 
@@ -413,8 +414,8 @@ impl Model {
                 };
                 format!(
                     "Receiving {}\nSending {}{partial}",
-                    crate::units::rate(rates.received),
-                    crate::units::rate(rates.sent)
+                    units::rate(rates.received),
+                    units::rate(rates.sent)
                 )
             },
         );
@@ -578,6 +579,18 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn counts_have_commas_between_their_thousands() {
+        let facts = Facts {
+            name: "United States".into(),
+            connections: 1234,
+            active: 1000,
+            rates: None,
+            partial: false,
+        };
+        assert_eq!(facts.counts(), "1,234 connections, 1,000 active");
     }
 
     #[test]

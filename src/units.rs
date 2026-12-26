@@ -13,6 +13,11 @@ pub(crate) fn count(value: usize) -> String {
     text
 }
 
+/// The word for a number of things.
+pub(crate) fn noun(value: usize, one: &'static str, more: &'static str) -> &'static str {
+    if value == 1 { one } else { more }
+}
+
 /// Bytes per second in binary units, with at most four digits.
 pub(crate) fn rate(mut value: f64) -> String {
     for unit in ["B", "KiB", "MiB", "GiB", "TiB", "PiB"] {
