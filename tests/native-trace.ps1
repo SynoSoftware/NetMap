@@ -12,7 +12,7 @@ $Executable = (Resolve-Path -LiteralPath $Executable).Path
 $EvidenceDirectory = New-EvidenceDirectory $EvidenceDirectory
 $checks = [ordered]@{
     Raw = 'native_trace_preserves_loopback_bytes_raw_qpc_and_callback_lifetime'
-    Collector = 'native_collector_preserves_short_processes_directional_bytes_and_rates'
+    Collector = 'native_collector_preserves_short_connections_directional_bytes_and_rates'
 }
 $results = @()
 foreach ($entry in $checks.GetEnumerator()) {

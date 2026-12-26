@@ -523,7 +523,7 @@ impl Server {
     pub(crate) fn publish(&mut self, publication: &Publication) -> io::Result<()> {
         let last = self.latest.as_ref().map_or(0, |(sequence, _)| *sequence);
         let sequence = last.checked_add(1).ok_or_else(wire::invalid)?;
-        let now = Clock::new()?;
+        let now = Clock::new();
         let age = publication
             .sampled
             .elapsed()
@@ -669,7 +669,7 @@ impl Client {
         {
             return Err(wire::invalid());
         }
-        let now = Clock::new()?;
+        let now = Clock::new();
         if now.frequency != decoded.frequency {
             return Err(wire::invalid());
         }

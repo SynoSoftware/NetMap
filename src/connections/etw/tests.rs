@@ -5,37 +5,6 @@ const CLOCK: Clock = Clock {
     frequency: 10_000_000,
 };
 
-#[test]
-fn process_prefix_uses_payload_pid_and_header_pointer_width_without_inventing_birth_from_rundown() {
-    for (width, flags) in [
-        (4, EVENT_HEADER_FLAG_32_BIT_HEADER),
-        (8, EVENT_HEADER_FLAG_64_BIT_HEADER),
-    ] {
-        let mut bytes = 123_u64.to_le_bytes()[..width].to_vec();
-        bytes.extend(42_u32.to_le_bytes());
-        let existing = decode_process(4, 3, flags as u16, 110, &bytes, CLOCK)
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            (existing.pid, existing.key, existing.kind),
-            (42, Some(123), ProcessKind::Existing)
-        );
-        for length in 0..bytes.len() {
-            assert!(decode_process(4, 1, flags as u16, 110, &bytes[..length], CLOCK).is_err());
-        }
-        assert!(decode_process(1, 1, flags as u16, 110, &bytes, CLOCK).is_err());
-        assert!(decode_process(6, 1, flags as u16, 110, &bytes, CLOCK).is_err());
-        for version in 2..=5 {
-            assert!(decode_process(version, 1, flags as u16, 110, &bytes, CLOCK).is_ok());
-        }
-        assert!(decode_process(4, 1, 0, 110, &bytes, CLOCK).is_err());
-        assert_eq!(
-            decode_process(4, 4, flags as u16, 110, &[], CLOCK),
-            Ok(None)
-        );
-    }
-}
-
 fn payload(ipv6: bool) -> Vec<u8> {
     let mut bytes = 42_u32.to_le_bytes().to_vec();
     bytes.extend(777_u32.to_le_bytes());
@@ -62,9 +31,8 @@ fn tcp_receive_keeps_source_local_while_udp_receive_uses_destination_local() {
         let udp = decode(UDP, 2, receive, 110, &bytes, CLOCK)
             .unwrap()
             .unwrap();
-        assert_eq!(tcp.pid, 42);
-        assert_eq!(tcp.local.port(), 50000);
-        assert_eq!(tcp.remote.port(), 443);
+        assert_eq!(tcp.tuple.local.port(), 50000);
+        assert_eq!(tcp.tuple.remote.port(), 443);
         assert_eq!(
             tcp.kind,
             Kind::Transfer(Bytes {
@@ -72,11 +40,11 @@ fn tcp_receive_keeps_source_local_while_udp_receive_uses_destination_local() {
                 sent: 0
             })
         );
-        assert_eq!(udp.local, tcp.remote);
-        assert_eq!(udp.remote, tcp.local);
+        assert_eq!(udp.tuple.local, tcp.tuple.remote);
+        assert_eq!(udp.tuple.remote, tcp.tuple.local);
         let sent = decode(TCP, 2, send, 110, &bytes, CLOCK).unwrap().unwrap();
-        assert_eq!(sent.local, tcp.local);
-        assert_eq!(sent.remote, tcp.remote);
+        assert_eq!(sent.tuple.local, tcp.tuple.local);
+        assert_eq!(sent.tuple.remote, tcp.tuple.remote);
         assert_eq!(
             sent.kind,
             Kind::Transfer(Bytes {
@@ -86,7 +54,7 @@ fn tcp_receive_keeps_source_local_while_udp_receive_uses_destination_local() {
         );
         assert_eq!(tcp.at, Duration::from_micros(1));
         let sent = decode(UDP, 2, send, 110, &bytes, CLOCK).unwrap().unwrap();
-        assert_eq!(sent.local, tcp.local);
+        assert_eq!(sent.tuple.local, tcp.tuple.local);
         assert_eq!(
             sent.kind,
             Kind::Transfer(Bytes {
@@ -107,7 +75,7 @@ fn lifecycle_records_do_not_count_payload_sizes_as_transfers_or_read_the_pointer
                 .unwrap()
                 .unwrap();
             assert_eq!(fact.kind, expected);
-            assert_eq!(fact.local.port(), 50000);
+            assert_eq!(fact.tuple.local.port(), 50000);
             bytes.extend([0xff; 4]);
             assert_eq!(
                 decode(TCP, 2, opcode + base, 110, &bytes, CLOCK),
@@ -136,16 +104,10 @@ fn unsupported_relevant_schemas_and_short_payloads_are_errors_but_unrelated_even
 }
 
 #[test]
-fn callback_copies_payload_pid_and_reports_queue_overflow_and_malformed_events() {
-    let (sender, receiver) = mpsc::sync_channel(1);
-    let control = Arc::new(Control {
-        handle: AtomicU64::new(INVALID_TRACE),
-        dropped: AtomicU64::new(0),
-        malformed: AtomicU64::new(0),
-    });
+fn the_callback_copies_events_and_counts_what_it_can_not_keep_or_read() {
+    let control = Arc::<Control>::default();
     let mut context = Context {
         clock: CLOCK,
-        sender,
         control: Arc::clone(&control),
     };
     let mut bytes = payload(false);
@@ -159,24 +121,29 @@ fn callback_copies_payload_pid_and_reports_queue_overflow_and_malformed_events()
     record.EventHeader.EventDescriptor.Version = 2;
     record.EventHeader.EventDescriptor.Opcode = 10;
     record.EventHeader.TimeStamp = 110;
-    record.EventHeader.ProcessId = u32::MAX;
-    // SAFETY: Record, payload and Context remain live throughout these direct
-    // callbacks; their native layout matches the callback's ETW obligations.
+    for _ in 0..=QUEUED_EVENTS {
+        // SAFETY: Record, payload and Context remain live throughout these direct
+        // callbacks; their native layout matches the callback's ETW obligations.
+        unsafe {
+            on_record(&mut record);
+        }
+    }
+    let events = control.take();
+    assert_eq!(events.len(), QUEUED_EVENTS);
+    assert_eq!(events[0].at, Duration::from_micros(1));
+    assert_eq!(control.lost(), 1);
+    // The collector has made room again.
+    // SAFETY: All callback inputs still refer to live allocations above.
     unsafe {
         on_record(&mut record);
-        on_record(&mut record);
     }
-    assert!(matches!(
-        receiver.try_recv().unwrap(),
-        Record::Network(Fact { pid: 42, .. })
-    ));
-    assert_eq!(control.losses(), (1, 0));
+    assert_eq!((control.take().len(), control.lost()), (1, 1));
     record.EventHeader.EventDescriptor.Version = 1;
     // SAFETY: All callback inputs still refer to live allocations above.
     unsafe {
         on_record(&mut record);
     }
-    assert_eq!(control.losses(), (1, 1));
+    assert_eq!(control.lost(), 2);
     record.EventHeader.EventDescriptor.Opcode = 14;
     record.UserData = std::ptr::null_mut();
     record.UserDataLength = 0;
@@ -184,5 +151,5 @@ fn callback_copies_payload_pid_and_reports_queue_overflow_and_malformed_events()
     unsafe {
         on_record(&mut record);
     }
-    assert_eq!(control.losses(), (1, 1));
+    assert_eq!((control.take().len(), control.lost()), (0, 2));
 }

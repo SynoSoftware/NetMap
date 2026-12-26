@@ -8,27 +8,14 @@ use std::{
 use windows::core::GUID;
 
 use super::super::{
-    Bytes, Coverage, Endpoint, Life, Observation, ObservationId, ProcessId, Publication, Rates,
-    Snapshot, TcpState, Tuple, Window,
+    Bytes, Coverage, Endpoint, Life, Observation, ObservationId, Publication, Rates, Snapshot,
+    Tuple, Window,
 };
 
 pub(super) const MAX_FRAME: usize = 16 * 1024 * 1024;
 const MAX_OBSERVATIONS: usize = 100_000;
 const MAGIC: &[u8; 8] = b"NMAPPIPE";
-pub(super) const VERSION: u32 = 6;
-const TCP_STATES: [TcpState; 11] = [
-    TcpState::Closed,
-    TcpState::SynSent,
-    TcpState::SynReceived,
-    TcpState::Established,
-    TcpState::FinWait1,
-    TcpState::FinWait2,
-    TcpState::CloseWait,
-    TcpState::Closing,
-    TcpState::LastAck,
-    TcpState::TimeWait,
-    TcpState::DeleteTcb,
-];
+pub(super) const VERSION: u32 = 7;
 
 pub(super) fn invalid() -> io::Error {
     io::Error::new(
@@ -46,14 +33,6 @@ pub(super) struct Decoded {
 }
 
 struct Writer(Vec<u8>);
-
-fn valid_owner(life: Life, process: Option<ProcessId>) -> bool {
-    match life {
-        Life::Tcp(_) | Life::EndedTcp => true,
-        Life::Udp { .. } | Life::ExpiredUdp { .. } => process.is_some(),
-        Life::ObservedTraffic { .. } => process.is_none(),
-    }
-}
 
 impl Writer {
     fn byte(&mut self, value: u8) {
@@ -133,22 +112,11 @@ pub(super) fn encode(
     out.u32(u32::try_from(snapshot.transferring).map_err(|_| invalid())?);
     out.u32(snapshot.observations.len() as u32);
     for row in snapshot.observations.iter() {
-        if !valid_owner(row.life, row.tuple.process) {
-            return Err(invalid());
-        }
         out.u64(row.id.0);
-        out.byte(u8::from(row.tuple.process.is_some()));
-        if let Some(process) = row.tuple.process {
-            out.u32(process.pid);
-            out.u64(process.generation);
-        }
         out.endpoint(row.tuple.local);
         out.endpoint(row.tuple.remote);
         match row.life {
-            Life::Tcp(state) => {
-                out.byte(0);
-                out.byte(TCP_STATES.iter().position(|value| *value == state).unwrap() as u8);
-            }
+            Life::Tcp => out.byte(0),
             Life::EndedTcp => out.byte(1),
             Life::Udp { last_seen } => {
                 out.byte(2);
@@ -287,27 +255,12 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Decoded> {
         if id.0 == 0 || !identities.insert(id) {
             return Err(invalid());
         }
-        let process = match input.byte()? {
-            0 => None,
-            1 => {
-                let process = ProcessId {
-                    pid: input.u32()?,
-                    generation: input.u64()?,
-                };
-                if process.pid == 0 || process.generation == 0 {
-                    return Err(invalid());
-                }
-                Some(process)
-            }
-            _ => return Err(invalid()),
-        };
         let tuple = Tuple {
-            process,
             local: input.endpoint()?,
             remote: input.endpoint()?,
         };
         let life = match input.byte()? {
-            0 => Life::Tcp(*TCP_STATES.get(input.byte()? as usize).ok_or_else(invalid)?),
+            0 => Life::Tcp,
             1 => Life::EndedTcp,
             2 => Life::Udp {
                 last_seen: input.duration()?,
@@ -328,7 +281,6 @@ pub(super) fn decode(bytes: &[u8]) -> io::Result<Decoded> {
         let introduced = input.duration()?;
         if introduced > interval.end
             || matches!(life, Life::Udp { last_seen } | Life::ExpiredUdp { last_seen } | Life::ObservedTraffic { last_seen, .. } if last_seen > interval.end)
-            || !valid_owner(life, process)
         {
             return Err(invalid());
         }
@@ -370,10 +322,6 @@ mod tests {
         let row = Observation {
             id: ObservationId(7),
             tuple: Tuple {
-                process: Some(ProcessId {
-                    pid: 42,
-                    generation: 9,
-                }),
                 local: Endpoint::new("[fe80::1%12]:50000".parse().unwrap()),
                 remote: Endpoint::new("[fe80::2%12]:443".parse().unwrap()),
             },
@@ -417,19 +365,6 @@ mod tests {
         assert_eq!(decoded.snapshot.coverage, publication.snapshot.coverage);
         assert_eq!(decoded.snapshot.interval, publication.snapshot.interval);
         assert_eq!(decoded.snapshot.bytes, publication.snapshot.bytes);
-        // The process of a row must stay an exact, nonzero identity.
-        let process = publication.snapshot.observations[0].tuple.process.unwrap();
-        let mut identity = process.pid.to_le_bytes().to_vec();
-        identity.extend(process.generation.to_le_bytes());
-        let offset = frame
-            .windows(identity.len())
-            .position(|bytes| bytes == identity)
-            .unwrap();
-        for (start, length) in [(offset, 4), (offset + 4, 8)] {
-            let mut malformed = frame.to_vec();
-            malformed[start..start + length].fill(0);
-            assert!(decode(&malformed[4..]).is_err());
-        }
         assert!(decoded.snapshot.rates.is_none());
         for length in 0..frame.len() - 4 {
             assert!(decode(&frame[4..4 + length]).is_err());
@@ -454,8 +389,9 @@ mod tests {
     }
 
     #[test]
-    fn wire_lifetimes_keep_tcp_state_and_available_zero_distinct_from_missing_rates() {
-        let lives = TCP_STATES.into_iter().map(Life::Tcp).chain([
+    fn wire_lifetimes_stay_distinct_and_so_does_an_available_zero_from_a_missing_rate() {
+        let lives = [
+            Life::Tcp,
             Life::EndedTcp,
             Life::Udp {
                 last_seen: Duration::ZERO,
@@ -471,16 +407,13 @@ mod tests {
                 protocol: super::super::super::Protocol::Udp,
                 last_seen: Duration::ZERO,
             },
-        ]);
+        ];
         let mut rows: Vec<_> = lives
+            .into_iter()
             .enumerate()
             .map(|(index, life)| Observation {
                 id: ObservationId(index as u64 + 1),
                 tuple: Tuple {
-                    process: (!matches!(life, Life::ObservedTraffic { .. })).then_some(ProcessId {
-                        pid: 42,
-                        generation: 1,
-                    }),
                     local: Endpoint::new("127.0.0.1:50000".parse().unwrap()),
                     remote: Endpoint::new("192.168.1.2:443".parse().unwrap()),
                 },
@@ -493,14 +426,7 @@ mod tests {
                 }),
             })
             .collect();
-        for life in [Life::Tcp(TcpState::TimeWait), Life::EndedTcp] {
-            let mut row = rows[0].clone();
-            row.id = ObservationId(rows.len() as u64 + 1);
-            row.tuple.process = None;
-            row.life = life;
-            row.rates = None;
-            rows.push(row);
-        }
+        rows[1].rates = None;
         let publication = Publication {
             snapshot: Arc::new(Snapshot {
                 observations: rows.clone().into(),
@@ -522,14 +448,6 @@ mod tests {
         let decoded = decode(&frame[4..]).unwrap();
         assert_eq!(decoded.snapshot.observations.as_ref(), rows.as_slice());
         assert_eq!(decoded.snapshot.rates, publication.snapshot.rates);
-        let mut malformed = publication.clone();
-        let snapshot = Arc::make_mut(&mut malformed.snapshot);
-        let mut rows = snapshot.observations.to_vec();
-        rows.last_mut().unwrap().life = Life::Udp {
-            last_seen: Duration::ZERO,
-        };
-        snapshot.observations = rows.into();
-        assert!(encode(&malformed, GUID::from_u128(1), 1, 0, 1).is_err());
     }
 
     #[test]

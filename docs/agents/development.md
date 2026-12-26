@@ -219,8 +219,8 @@ complete those checks before stage 1 acceptance.
 
 Verify: IPv4/IPv6 endpoint identity against an independent Windows connection
 listing; controlled TCP and UDP send/receive workloads; connection creation and
-removal between table polls; existing idle TCP; UDP retention; PID/port reuse;
-restricted process metadata; event-loss detection; location misses; absent or
+removal between table polls; existing idle TCP; UDP retention; port reuse;
+event-loss detection; location misses; absent or
 corrupt city data; and network/VPN changes. Check byte conservation before and
 after visual grouping. Check private/LAN endpoints remain counted without false
 geographic placement. There is no synthetic activity in the product path.

@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     app::work::Source,
-    connections::{Coverage, Life, TcpState},
+    connections::{Coverage, Life},
 };
 use std::{
     io::{Read, Write},
@@ -133,12 +133,9 @@ fn journey(host: &Host) -> Result<()> {
                 return Ok(false);
             }
             let Some(row) = publication.snapshot.observations.iter().find(|row| {
-                row.tuple
-                    .process
-                    .is_some_and(|process| process.pid == std::process::id())
-                    && row.tuple.local == local
+                row.tuple.local == local
                     && row.tuple.remote == remote
-                    && row.life == Life::Tcp(TcpState::Established)
+                    && row.life == Life::Tcp
                     && row.bytes.received > 0
                     && row.bytes.sent > 0
                     && row

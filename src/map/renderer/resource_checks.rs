@@ -3,10 +3,7 @@
 
 use super::*;
 use crate::{
-    connections::{
-        Bytes, Endpoint, Highlight, Life, Observation, ObservationId, ProcessId, Rates, TcpState,
-        Tuple,
-    },
+    connections::{Bytes, Endpoint, Highlight, Life, Observation, ObservationId, Rates, Tuple},
     geography::{Point, World},
     geolocation::Location,
     map::{
@@ -475,14 +472,10 @@ impl Fixture {
                     scene.observations.push(Observation {
                         id: ObservationId(scene.observations.len() as u64 + 1),
                         tuple: Tuple {
-                            process: Some(ProcessId {
-                                pid: std::process::id(),
-                                generation: 1,
-                            }),
                             local: Endpoint::new("127.0.0.1:40000".parse().unwrap()),
                             remote: Endpoint::new(fields[1].parse().unwrap()),
                         },
-                        life: Life::Tcp(TcpState::Established),
+                        life: Life::Tcp,
                         introduced: Duration::ZERO,
                         bytes: Bytes::default(),
                         rates: Some(Rates {

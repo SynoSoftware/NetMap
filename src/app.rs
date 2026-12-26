@@ -291,7 +291,7 @@ impl Application {
                 self.usage.set(usage.or(self.usage.get()));
                 self.connections.replace(Some((source, publication)));
                 self.collection_error.take();
-                if self.capturing() {
+                if self.traced() == Some(true) {
                     self.capture.set(CaptureRequest::Idle);
                 }
             }
@@ -521,29 +521,17 @@ impl Application {
         self.map.pointed(self.pointed.borrow().as_ref()?)
     }
 
-    /// Whether the elevated collector measures the whole PC.
-    pub fn capturing(&self) -> bool {
-        self.connections
-            .borrow()
-            .as_ref()
-            .is_some_and(|(source, publication)| {
-                matches!(source, work::Source::Broker(_))
-                    || publication.snapshot.coverage == Coverage::Complete
-            })
+    /// Whether a trace measures the traffic of each connection. Without one, an
+    /// administrator must allow it. None until the first connections arrive.
+    pub fn traced(&self) -> Option<bool> {
+        let connections = self.connections.borrow();
+        let (_, publication) = connections.as_ref()?;
+        Some(publication.snapshot.coverage != Coverage::Restricted)
     }
 
     /// Whether the capture neither runs nor starts now.
     pub fn can_capture(&self) -> bool {
-        self.capture.get() == CaptureRequest::Idle && !self.capturing()
-    }
-
-    /// Whether Windows keeps the traffic of each connection from NetMap until an
-    /// administrator allows the capture.
-    pub fn restricted(&self) -> bool {
-        self.connections
-            .borrow()
-            .as_ref()
-            .is_some_and(|(_, publication)| publication.snapshot.coverage == Coverage::Restricted)
+        self.capture.get() == CaptureRequest::Idle && self.traced() != Some(true)
     }
 
     /// What went wrong since the last call, oldest first.
@@ -869,7 +857,7 @@ mod tests {
         geolocation::{Availability, dataset::Phase},
     };
 
-    fn connections(source: work::Source) -> work::Reply {
+    fn connections(source: work::Source, coverage: Coverage) -> work::Reply {
         work::Reply::Connections(Ok(work::ConnectionUpdate {
             publication: Publication {
                 snapshot: Arc::new(Snapshot {
@@ -878,7 +866,7 @@ mod tests {
                         begin: Duration::ZERO,
                         end: Duration::from_secs(2),
                     },
-                    coverage: Coverage::Restricted,
+                    coverage,
                     bytes: Bytes::default(),
                     rates: Some(Rates {
                         received: 1024.0,
@@ -898,8 +886,9 @@ mod tests {
         const RATES: &str = "Receiving 1 KiB/s, sending 0 B/s.";
         let app = Application::new(PathBuf::new());
         let accept = |reply| app.accept_reply(reply, Instant::now());
+        let local = || connections(work::Source::Local(1), Coverage::Restricted);
         assert!(app.status().starts_with("Loading the map…"));
-        accept(connections(work::Source::Local(1)));
+        accept(local());
         assert!(app.status().starts_with(RATES));
         let world = World::decode(&[0; 8]).unwrap();
         accept(work::Reply::World(Ok(Arc::new(world))));
@@ -910,7 +899,7 @@ mod tests {
             app.status()
                 .starts_with("The connections couldn't be read: Access is denied.")
         );
-        accept(connections(work::Source::Local(1)));
+        accept(local());
         assert!(app.status().starts_with(RATES));
     }
 
@@ -945,9 +934,11 @@ mod tests {
         // The collector that NetMap reached ends the request.
         app.capture
             .set(CaptureRequest::Requesting { id: 3, ask: true });
-        accept(connections(work::Source::Broker(
-            windows::core::GUID::zeroed(),
-        )));
+        accept(connections(
+            work::Source::Broker(windows::core::GUID::zeroed()),
+            Coverage::Complete,
+        ));
+        assert!(!app.can_capture());
         started(3);
         stopped(3);
         assert_eq!(app.capture.get(), CaptureRequest::Idle);
@@ -1004,14 +995,10 @@ mod tests {
         let observation = Observation {
             id: ObservationId(1),
             tuple: Tuple {
-                process: Some(ProcessId {
-                    pid: 1,
-                    generation: 1,
-                }),
                 local: Endpoint::new("127.0.0.1:1".parse().unwrap()),
                 remote: Endpoint::new("8.8.8.8:443".parse().unwrap()),
             },
-            life: Life::Tcp(TcpState::Established),
+            life: Life::Tcp,
             introduced: Duration::ZERO,
             bytes: Bytes::default(),
             rates: None,

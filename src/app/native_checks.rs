@@ -2,10 +2,7 @@
 
 use super::*;
 use crate::{
-    connections::{
-        Bytes, Endpoint, Life, Observation, ObservationId, ProcessId, Snapshot, TcpState, Tuple,
-        Window,
-    },
+    connections::{Bytes, Endpoint, Life, Observation, ObservationId, Snapshot, Tuple, Window},
     geography::{Point, World},
     geolocation::Location,
     map::model::{Located, Model},
@@ -196,41 +193,16 @@ pub(crate) fn run() -> Result<()> {
 
 pub(crate) fn observations() -> Vec<Observation> {
     [
-        (10, 101, 40000, "8.8.8.8:443", Life::EndedTcp),
-        (
-            11,
-            101,
-            40000,
-            "8.8.8.8:443",
-            Life::Tcp(TcpState::Established),
-        ),
-        (
-            12,
-            202,
-            40001,
-            "1.1.1.1:443",
-            Life::Tcp(TcpState::Established),
-        ),
-        (
-            13,
-            303,
-            40002,
-            "127.0.0.1:9000",
-            Life::Tcp(TcpState::Established),
-        ),
-        (
-            14,
-            202,
-            40003,
-            "9.9.9.9:443",
-            Life::Tcp(TcpState::Established),
-        ),
+        (10, 40000, "8.8.8.8:443", Life::EndedTcp),
+        (11, 40000, "8.8.8.8:443", Life::Tcp),
+        (12, 40001, "1.1.1.1:443", Life::Tcp),
+        (13, 40002, "127.0.0.1:9000", Life::Tcp),
+        (14, 40003, "9.9.9.9:443", Life::Tcp),
     ]
     .into_iter()
-    .map(|(id, pid, port, remote, life)| Observation {
+    .map(|(id, port, remote, life)| Observation {
         id: ObservationId(id),
         tuple: Tuple {
-            process: Some(ProcessId { pid, generation: 1 }),
             local: Endpoint::new(format!("192.0.2.1:{port}").parse().unwrap()),
             remote: Endpoint::new(remote.parse().unwrap()),
         },

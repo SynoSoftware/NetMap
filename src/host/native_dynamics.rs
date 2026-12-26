@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{
     app::native_checks as facts,
-    connections::{Highlight, Life, Observation, ObservationId, Rates, Snapshot, TcpState},
+    connections::{Highlight, Life, Observation, ObservationId, Rates, Snapshot},
     geography::Point,
     geolocation::Location,
     map::{Command, Frame, Input, NativeRendering, Presentations, Update, model::Model},
@@ -237,7 +237,7 @@ fn supplied(
                 .parse()
                 .unwrap(),
         );
-        observation.life = Life::Tcp(TcpState::Established);
+        observation.life = Life::Tcp;
         observation.introduced = Duration::from_secs(at);
         observation.rates = if active {
             Some(Rates {

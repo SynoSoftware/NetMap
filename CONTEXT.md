@@ -5,21 +5,17 @@ locations. This glossary names the connection facts and what the map represents.
 
 ## Language
 
-**Process instance**:
-One running occurrence of a program. A PID may refer to different process
-instances at different times.
-
 **Endpoint**:
 A network address and port, including an IPv6 scope where applicable. Local and
 remote identify its relationship to this PC.
 
 **TCP connection**:
 One TCP lifetime between local and remote endpoints. A later connection can
-reuse the same endpoints in the same process without being the same connection.
+reuse the same endpoints without being the same connection.
 
 **Observed UDP flow**:
-Datagrams observed between one process's local and remote endpoints. It does not
-establish the lifetime of a UDP socket or imply a TCP-style connection.
+Datagrams observed between local and remote endpoints. It does not establish the
+lifetime of a UDP socket or imply a TCP-style connection.
 
 **Observation**:
 The facts NetMap has captured about a TCP connection, observed UDP flow or
@@ -28,9 +24,9 @@ including available activity and location information. An observation can
 describe a recently ended connection as well as a current one.
 
 **Endpoint traffic**:
-Captured traffic between local and remote endpoints whose process or connection
-lifetime cannot be established. Its address, direction and observed bytes remain
-useful facts. It does not identify an application or prove a TCP connection lifetime.
+Captured traffic between local and remote endpoints for which NetMap knows no
+connection. Its address, direction and observed bytes remain useful facts. It does
+not prove a TCP connection lifetime.
 
 **Establishment highlight**:
 The initial bright appearance of a newly observed connection, followed by its

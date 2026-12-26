@@ -1,8 +1,11 @@
 //! The performance counter, which orders trace events and dates the samples
 //! that cross the pipe.
 
-use std::{io, time::Duration};
+use std::time::Duration;
 use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
+
+/// Windows documents that both calls succeed on every version that NetMap runs on.
+const COUNTS: &str = "Windows has a performance counter";
 
 /// Measures from its epoch, a raw value of the counter. The frequency is the
 /// counter's ticks in one second. Every process of this PC reads the same
@@ -15,28 +18,18 @@ pub(crate) struct Clock {
 
 impl Clock {
     /// Starts now.
-    pub(crate) fn new() -> io::Result<Self> {
-        let (mut epoch, mut frequency) = (0, 0);
-        // SAFETY: Both native outputs point to live exclusively borrowed i64s.
-        unsafe {
-            QueryPerformanceFrequency(&mut frequency)
-                .map_err(|error| io::Error::other(error.to_string()))?;
-            QueryPerformanceCounter(&mut epoch)
-                .map_err(|error| io::Error::other(error.to_string()))?;
+    pub(crate) fn new() -> Self {
+        let mut frequency = 0;
+        // SAFETY: Native output points to a live exclusively borrowed i64.
+        unsafe { QueryPerformanceFrequency(&mut frequency) }.expect(COUNTS);
+        Self {
+            epoch: ticks(),
+            frequency,
         }
-        if frequency <= 0 {
-            return Err(io::Error::other("Invalid performance-counter frequency"));
-        }
-        Ok(Self { epoch, frequency })
     }
 
-    pub(crate) fn now(self) -> io::Result<Duration> {
-        let mut ticks = 0;
-        // SAFETY: Native output points to a live exclusively borrowed i64.
-        unsafe { QueryPerformanceCounter(&mut ticks) }
-            .map_err(|error| io::Error::other(error.to_string()))?;
-        self.at(ticks)
-            .ok_or_else(|| io::Error::other("Performance counter preceded its epoch"))
+    pub(crate) fn now(self) -> Duration {
+        self.at(ticks()).expect("The counter never runs back")
     }
 
     /// None for ticks before the epoch.
@@ -48,6 +41,13 @@ impl Clock {
             ((u128::from(ticks % frequency) * 1_000_000_000) / u128::from(frequency)) as u32,
         ))
     }
+}
+
+fn ticks() -> i64 {
+    let mut ticks = 0;
+    // SAFETY: Native output points to a live exclusively borrowed i64.
+    unsafe { QueryPerformanceCounter(&mut ticks) }.expect(COUNTS);
+    ticks
 }
 
 #[cfg(test)]
@@ -69,8 +69,8 @@ mod tests {
             frequency: 1,
         };
         assert_eq!(extreme.at(i64::MAX), Some(Duration::from_secs(u64::MAX)));
-        let clock = Clock::new().unwrap();
-        let first = clock.now().unwrap();
-        assert!(clock.now().unwrap() >= first);
+        let clock = Clock::new();
+        let first = clock.now();
+        assert!(clock.now() >= first);
     }
 }

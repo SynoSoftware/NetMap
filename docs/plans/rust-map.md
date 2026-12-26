@@ -1154,11 +1154,11 @@ The geographic map shows locatable remote destinations. Loopback, LAN,
 link-local and unknown-location connections remain in the observation model
 and summary counts, with their reason for not being plotted. A listener is a
 local endpoint, not a remote connection. Stage 2's connection list exposes these
-facts even when there is no geographic marker. Access to a process name may be
-restricted; that does not remove its PID or an otherwise observable connection.
+facts even when there is no geographic marker. NetMap does not record which
+program owns a connection.
 
-Each observation has a stable identity. Process instance, protocol and full
-local/remote endpoints describe its traffic; successive TCP connections can
+Each observation has a stable identity. Protocol and full local/remote
+endpoints describe its traffic; successive TCP connections can
 reuse those endpoints and still remain distinct, including while an ended
 observation is retained. Multiple observations at one destination aggregate
 visually without losing their identities or double-counting bidirectional
@@ -1169,8 +1169,7 @@ not zero traffic. VPN and proxy endpoints are the observable endpoints; the map
 does not claim to reveal destinations hidden beyond them.
 The scope is host-visible TCP/UDP networking, not named pipes, arbitrary IP
 protocols or connections hidden inside a virtual machine's separate network
-stack. Show host-visible virtual-adapter traffic without claiming guest process
-attribution that Windows did not supply.
+stack. Host-visible virtual-adapter traffic counts.
 
 ### Product and technical constraints
 
@@ -1481,20 +1480,24 @@ lock/sign-in behavior.
 
 ### Traffic facts
 
-Captured traffic remains useful when its process or connection is unknown.
-Retain remote/local endpoints and observed bytes as explicit endpoint-traffic
-observations, with no invented process or TCP lifetime. It has bounded idle
+Captured traffic remains useful when its connection is unknown. While NetMap has
+a connection with the same endpoints, the traffic shows there. Otherwise the
+endpoints and observed bytes are an endpoint-traffic observation of their own,
+with no invented TCP lifetime. It has bounded idle
 retention and reuses the normal map and geolocation pipeline. Missing
 measurements must not suppress other known activity in a shared destination.
 Under partial coverage, positive captured rates are lower bounds; absent
-measurements remain unavailable. Byte conservation includes unknown-owner activity
-exactly once. Avoid double-counting country and coordinate representations.
+measurements remain unavailable. Byte conservation includes activity without a
+known connection exactly once. Avoid double-counting country and coordinate
+representations.
 
 Event ingestion and identity settlement must keep pace independently of the
 two-second presentation cadence. Draining native events or resolving a partial
 batch must not reset the pending byte interval. Publication retains the worst
 coverage across its accumulation passes; a later clean pass cannot erase a gap.
 A connection that a later table still lists gets its traffic again from then on.
+A table that Windows couldn't read ends no connection and leaves the measured
+traffic complete.
 Transient trace-statistics failures and old malformed records must not
 permanently poison later clean measurement intervals.
 
@@ -1641,14 +1644,18 @@ two seconds, independently of rendering and input.
   Local socket ownership alone does not establish a destination. Preserve IPv6
   scopes; IPv4-mapped addresses have one consistent identity.
 - Each observation has an identity independent of its endpoint tuple. Distinct
-  TCP lifetimes (incarnations) remain distinct even when the same process reuses
-  a tuple while the ended observation is retained. This also applies to a
+  TCP lifetimes (incarnations) remain distinct even when a tuple is reused while
+  the ended observation is retained. This also applies to a
   connection first discovered in the startup table. Repeated evidence about one
-  incarnation does not create duplicate observations, and late events for an
-  ended incarnation must not change its live successor.
-- PID alone is not a durable process-instance identity. When loss or missing evidence
-  prevents reliable correlation, expose that uncertainty rather than inheriting
-  a prior observation's counters or selection. UDP identity describes the
+  incarnation does not create duplicate observations. Late events for an ended
+  incarnation must not change the identity, age or end of its live successor;
+  their bytes show there. An ended TCP observation stays for two seconds after
+  its end, because Windows delivers its last events late.
+- Windows lists a connection for minutes after this PC has closed it. Such a row
+  keeps a known connection, but it never starts a new one.
+- When events were lost, a connection can have been replaced unseen. Its traffic
+  from then on shows at its place, but its zero is unknown, until a later table
+  lists it. UDP identity describes the
   observed endpoint flow within its inactivity window, not a proven socket
   lifetime; traffic after that inactivity expiry starts a new observation even
   if the preceding flow's establishment highlight has not finished.

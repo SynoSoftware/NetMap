@@ -534,7 +534,7 @@ fn reach(regions: &[Region], connections: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connections::{Bytes, Endpoint, Life, ProcessId, TcpState, Tuple};
+    use crate::connections::{Bytes, Endpoint, Life, Tuple};
 
     // One place per longitude, holding the given number of connections.
     fn places(counts: &[(f64, usize)]) -> Model {
@@ -653,14 +653,10 @@ mod tests {
                 &Observation {
                     id: ObservationId(index as u64),
                     tuple: Tuple {
-                        process: Some(ProcessId {
-                            pid: 1,
-                            generation: 1,
-                        }),
                         local: Endpoint::new("127.0.0.1:1".parse().unwrap()),
                         remote: Endpoint::new("8.8.8.8:443".parse().unwrap()),
                     },
-                    life: Life::Tcp(TcpState::Established),
+                    life: Life::Tcp,
                     introduced: Duration::ZERO,
                     bytes: Bytes::default(),
                     rates,

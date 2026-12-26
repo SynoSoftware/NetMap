@@ -21,7 +21,7 @@ pub(super) fn collect(
     retired: Arc<AtomicBool>,
     consumers: std::sync::mpsc::SyncSender<crate::connections::etw::Consumer>,
 ) -> Result<(), String> {
-    let (mut collector, consumer) = Collector::new().map_err(|error| error.to_string())?;
+    let (mut collector, consumer) = Collector::new();
     let consumer = consumer.ok_or("Whole-PC collection requires tracing rights")?;
     consumers
         .send(consumer)
@@ -34,14 +34,14 @@ pub(super) fn collect(
             highlight = refresh_highlight(&data, highlight);
             highlight
         });
-        if let Some(publication) = sample.map_err(|error| error.to_string())? {
+        if let Some(publication) = sample {
             let previous = latest
                 .lock()
                 .map_err(|_| "Collector publication unavailable")?
                 .replace(publication);
             drop(previous);
         }
-        thread::sleep(Collector::POLL_INTERVAL);
+        thread::sleep(collector.wait());
     }
     Ok(())
 }
@@ -79,19 +79,15 @@ fn run_server(
     // Five cadences for initial subscription, three for reconnect. The helper
     // never becomes an unattended logon-wide service after viewers exit.
     let mut deadline = Instant::now() + Duration::from_secs(10);
-    let mut last_sample = None;
     while !retired.load(Ordering::Acquire) {
         let publication = latest
             .lock()
             .map_err(|_| "Collector publication unavailable")?
-            .clone();
-        if let Some(publication) = publication
-            && last_sample != Some(publication.sampled)
-        {
+            .take();
+        if let Some(publication) = publication {
             server
                 .publish(&publication)
                 .map_err(|error| error.to_string())?;
-            last_sample = Some(publication.sampled);
         }
         server.poll().map_err(|error| error.to_string())?;
         if server.has_clients() {

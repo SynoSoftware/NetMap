@@ -602,8 +602,7 @@ impl Host {
     /// never shows the administrator prompt by itself: people who left it off
     /// would see the prompt at each start.
     pub(super) fn measure_speeds(&self) {
-        // The elevated collector also reports gaps as restricted coverage.
-        if self.may_measure.get() && self.app.restricted() && !self.app.capturing() {
+        if self.may_measure.get() && self.app.traced() == Some(false) {
             self.may_measure.set(false);
             self.app.start_capture(false);
         }

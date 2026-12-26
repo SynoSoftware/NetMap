@@ -1,9 +1,6 @@
 use super::*;
 use crate::{
-    connections::{
-        Bytes, Endpoint, Highlight, Life, Observation, ObservationId, ProcessId, Rates, TcpState,
-        Tuple,
-    },
+    connections::{Bytes, Endpoint, Highlight, Life, Observation, ObservationId, Rates, Tuple},
     geography::{Point, World},
     geolocation::Location,
     map::{
@@ -173,14 +170,10 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         .map(|(index, address)| Observation {
             id: ObservationId(index as u64 + 1),
             tuple: Tuple {
-                process: Some(ProcessId {
-                    pid: std::process::id(),
-                    generation: 1,
-                }),
                 local: Endpoint::new("127.0.0.1:40000".parse().unwrap()),
                 remote: Endpoint::new(address.parse().unwrap()),
             },
-            life: Life::Tcp(TcpState::Established),
+            life: Life::Tcp,
             introduced: Duration::from_secs(10),
             bytes: if index == 0 {
                 Bytes {

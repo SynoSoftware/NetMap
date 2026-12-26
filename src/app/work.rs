@@ -112,8 +112,7 @@ pub struct Work {
     geolocation: Arc<Mutex<Geolocation>>,
     origin: Option<OriginWork>,
     network_changed: Arc<AtomicBool>,
-    connections: Option<mpsc::SyncSender<ConnectionCommand>>,
-    pending_highlight: Option<Highlight>,
+    connections: Option<mpsc::Sender<ConnectionCommand>>,
     latest_connections: LatestConnections,
     /// The window that hears of each reply; none until `set_endpoint`.
     endpoint: HWND,
@@ -135,6 +134,19 @@ type LatestConnections = Arc<Mutex<Option<std::result::Result<ConnectionUpdate, 
 enum ConnectionCommand {
     Configure(Highlight),
     Failed(u64, String),
+    /// Only wakes the worker, which then finds that NetMap ends.
+    End,
+}
+
+/// Consumes a trace until it ends. An end that nobody asked for is a failure,
+/// also when Windows reports no error.
+fn trace_failure(consumer: etw::Consumer, retired: &AtomicBool) -> Option<String> {
+    let result = consumer.run();
+    if retired.load(Ordering::Acquire) {
+        return None;
+    }
+    let error = result.err().map(|error| error.to_string());
+    Some(error.unwrap_or_else(|| "The trace ended unexpectedly".into()))
 }
 
 struct OriginWork {
@@ -209,12 +221,7 @@ impl Work {
                 if consumer_retired.load(Ordering::Acquire) {
                     return;
                 }
-                let result = consumer.run();
-                if !consumer_retired.load(Ordering::Acquire) {
-                    let error = result.err().map_or_else(
-                        || "Trace consumer stopped".into(),
-                        |error| error.to_string(),
-                    );
+                if let Some(error) = trace_failure(consumer, &consumer_retired) {
                     let _ = consumer_ends.send(Err(error));
                 }
             })?;
@@ -273,7 +280,6 @@ impl Work {
             origin: None,
             network_changed: Arc::new(AtomicBool::new(false)),
             connections: None,
-            pending_highlight: None,
             latest_connections: Arc::new(Mutex::new(None)),
             endpoint: HWND::default(),
             scene: None,
@@ -297,7 +303,8 @@ impl Work {
         let reporter = self.reporter();
         let retired = Arc::clone(&self.cancelled);
         let latest = Arc::clone(&self.latest_connections);
-        let (commands, requests) = mpsc::sync_channel(2);
+        // Commands are rare, and the UI thread must never wait to send one.
+        let (commands, requests) = mpsc::channel();
         let (consumer_sender, consumer_receiver) = mpsc::sync_channel::<(u64, etw::Consumer)>(1);
         let trace_commands = commands.clone();
         let trace_cancelled = Arc::clone(&retired);
@@ -307,12 +314,7 @@ impl Work {
                 if trace_cancelled.load(Ordering::Acquire) {
                     break;
                 }
-                let result = consumer.run();
-                if !trace_cancelled.load(Ordering::Acquire) {
-                    let error = result.err().map_or_else(
-                        || "Trace consumption ended unexpectedly".into(),
-                        |error| error.to_string(),
-                    );
+                if let Some(error) = trace_failure(consumer, &trace_cancelled) {
                     let _ = trace_commands.send(ConnectionCommand::Failed(generation, error));
                 }
             }
@@ -331,20 +333,9 @@ impl Work {
         Ok(())
     }
 
-    pub fn configure_connections(&mut self, highlight: Highlight) {
-        self.pending_highlight = Some(highlight);
-        self.pump_connections();
-    }
-
-    fn pump_connections(&mut self) {
-        if let Some(highlight) = self.pending_highlight.take()
-            && let Some(commands) = &self.connections
-            && matches!(
-                commands.try_send(ConnectionCommand::Configure(highlight)),
-                Err(mpsc::TrySendError::Full(_))
-            )
-        {
-            self.pending_highlight = Some(highlight);
+    pub fn configure_connections(&self, highlight: Highlight) {
+        if let Some(commands) = &self.connections {
+            let _ = commands.send(ConnectionCommand::Configure(highlight));
         }
     }
 
@@ -682,7 +673,6 @@ impl Work {
     }
 
     pub fn reply(&mut self) -> Option<Reply> {
-        self.pump_connections();
         self.pump_scene();
         let reply = self.replies.try_recv().ok().or_else(|| {
             match self.latest_connections.try_lock() {
@@ -723,7 +713,10 @@ impl Work {
         // Workers wait for their next request until these senders are gone.
         self.origin.take();
         self.appearance.take();
-        self.connections.take();
+        if let Some(commands) = self.connections.take() {
+            // The trace worker has a sender too, so dropping this one ends no wait.
+            let _ = commands.send(ConnectionCommand::End);
+        }
         self.scene.take();
         let deadline = Instant::now() + allowance;
         #[cfg(test)]

@@ -3,9 +3,8 @@ use std::{
     mem::{size_of, size_of_val},
     net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6},
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicU64, Ordering},
-        mpsc::{self, Receiver, SyncSender},
     },
     time::Duration,
 };
@@ -20,13 +19,13 @@ use windows::{
     core::{GUID, PCWSTR, PWSTR},
 };
 
-use super::{Bytes, Endpoint, Protocol, clock::Clock};
+use super::{Bytes, Endpoint, Protocol, Tuple, clock::Clock};
 
 const TCP: GUID = GUID::from_u128(0x9a280ac0_c8e0_11d1_84e2_00c04fb998a2);
 const UDP: GUID = GUID::from_u128(0xbf3a50c5_a9c9_4988_a005_2df0b7c80f80);
-const PROCESS: GUID = GUID::from_u128(0x3d6fa8d0_fe05_11d0_9dda_00c04fd7ba7c);
 const INVALID_TRACE: u64 = u64::MAX;
-const QUEUED_EVENTS: usize = 4096;
+/// Windows delivers up to one second of events at once.
+const QUEUED_EVENTS: usize = 32768;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {
@@ -42,88 +41,13 @@ enum Operation {
     Close,
 }
 
-/// Copied native evidence, before process-instance and IPv6-scope resolution.
-/// ETW supplies no scope ID: link-local/scoped facts need unique native/table
-/// evidence before they can match an existing scoped model endpoint.
+/// Copied native evidence. ETW supplies no IPv6 scope.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Fact {
     pub at: Duration,
-    pub pid: u32,
     pub protocol: Protocol,
-    pub local: Endpoint,
-    pub remote: Endpoint,
+    pub tuple: Tuple,
     pub kind: Kind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ProcessKind {
-    Started,
-    Ended,
-    Existing,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ProcessFact {
-    pub at: Duration,
-    pub pid: u32,
-    pub key: Option<u64>,
-    pub kind: ProcessKind,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Record {
-    Network(Fact),
-    Process(ProcessFact),
-}
-
-impl Record {
-    pub fn at(self) -> Duration {
-        match self {
-            Self::Network(fact) => fact.at,
-            Self::Process(fact) => fact.at,
-        }
-    }
-}
-
-fn decode_process(
-    version: u8,
-    opcode: u8,
-    flags: u16,
-    ticks: i64,
-    bytes: &[u8],
-    clock: Clock,
-) -> Result<Option<ProcessFact>, ()> {
-    let kind = match opcode {
-        1 => ProcessKind::Started,
-        2 => ProcessKind::Ended,
-        3 => ProcessKind::Existing,
-        // DCEnd is shutdown rundown, not an actual process exit.
-        _ => return Ok(None),
-    };
-    let width = match u32::from(flags)
-        & (EVENT_HEADER_FLAG_32_BIT_HEADER | EVENT_HEADER_FLAG_64_BIT_HEADER)
-    {
-        EVENT_HEADER_FLAG_32_BIT_HEADER => 4,
-        EVENT_HEADER_FLAG_64_BIT_HEADER => 8,
-        _ => return Err(()),
-    };
-    // Versions 2–5 share this verified prefix: a process-object key followed
-    // by the payload PID. Header PID can identify the parent/logger instead.
-    // This key is neither a permanent identity nor the census sequence number.
-    if !(2..=5).contains(&version) || bytes.len() < width + 4 {
-        return Err(());
-    }
-    let key = if width == 8 {
-        u64::from_le_bytes(bytes[..8].try_into().unwrap())
-    } else {
-        u64::from(u32::from_le_bytes(bytes[..4].try_into().unwrap()))
-    };
-    Ok(Some(ProcessFact {
-        at: clock.at(ticks).ok_or(())?,
-        pid: u32::from_le_bytes(bytes[width..width + 4].try_into().unwrap()),
-        key: (key != 0).then_some(key),
-        kind,
-    }))
 }
 
 fn decode(
@@ -155,7 +79,6 @@ fn decode(
         return Err(());
     }
     let at = clock.at(ticks).ok_or(())?;
-    let pid = u32::from_le_bytes(bytes[..4].try_into().unwrap());
     let size = u32::from_le_bytes(bytes[4..8].try_into().unwrap()) as u64;
     let (destination, source) = if ipv6 {
         let destination = SocketAddr::V6(SocketAddrV6::new(
@@ -201,10 +124,8 @@ fn decode(
     };
     Ok(Some(Fact {
         at,
-        pid,
         protocol,
-        local,
-        remote,
+        tuple: Tuple { local, remote },
         kind,
     }))
 }
@@ -237,9 +158,7 @@ impl Properties {
         properties.MaximumBuffers = 64;
         properties.FlushTimer = 1;
         properties.LogFileMode = EVENT_TRACE_SYSTEM_LOGGER_MODE | EVENT_TRACE_REAL_TIME_MODE;
-        properties.EnableFlags = EVENT_TRACE_FLAG_NETWORK_TCPIP
-            | EVENT_TRACE_FLAG_PROCESS
-            | EVENT_TRACE_FLAG_NO_SYSCONFIG;
+        properties.EnableFlags = EVENT_TRACE_FLAG_NETWORK_TCPIP | EVENT_TRACE_FLAG_NO_SYSCONFIG;
         properties.LoggerNameOffset = size_of::<EVENT_TRACE_PROPERTIES>() as u32;
         // SAFETY: The initialized allocation is aligned and contains sufficient
         // trailing room for every UTF-16 unit, including its null terminator.
@@ -293,19 +212,14 @@ impl Session {
     }
     /// A session that has already stopped, and the control of its consumer.
     #[cfg(test)]
-    pub(crate) fn stopped(dropped: u64) -> (Self, Arc<Control>) {
+    pub(crate) fn stopped() -> (Self, Arc<Control>) {
         let name = vec![0_u16];
         let session = Self {
             handle: None,
             properties: Properties::new(&name, GUID::zeroed()),
             name,
         };
-        let control = Control {
-            handle: AtomicU64::new(INVALID_TRACE),
-            dropped: AtomicU64::new(dropped),
-            malformed: AtomicU64::new(0),
-        };
-        (session, Arc::new(control))
+        (session, Arc::default())
     }
     pub(crate) fn start() -> io::Result<Self> {
         let guid = GUID::new().map_err(|error| io::Error::other(error.to_string()))?;
@@ -328,22 +242,13 @@ impl Session {
         })
     }
 
-    pub(crate) fn consumer(
-        &self,
-        clock: Clock,
-    ) -> io::Result<(Consumer, Receiver<Record>, Arc<Control>)> {
+    pub(crate) fn consumer(&self, clock: Clock) -> io::Result<(Consumer, Arc<Control>)> {
         if self.handle.is_none() {
             return Err(io::Error::other("Trace session has stopped"));
         }
-        let (sender, receiver) = mpsc::sync_channel(QUEUED_EVENTS);
-        let control = Arc::new(Control {
-            handle: AtomicU64::new(INVALID_TRACE),
-            dropped: AtomicU64::new(0),
-            malformed: AtomicU64::new(0),
-        });
+        let control = Arc::<Control>::default();
         let mut context = Box::new(Context {
             clock,
-            sender,
             control: Arc::clone(&control),
         });
         let mut name = self.name.clone();
@@ -373,7 +278,6 @@ impl Session {
                 _name: name,
                 _logfile: logfile,
             },
-            receiver,
             control,
         ))
     }
@@ -424,13 +328,45 @@ impl Drop for Session {
     }
 }
 
+/// What the collector and the consumer of its trace share.
 pub(crate) struct Control {
     handle: AtomicU64,
-    dropped: AtomicU64,
-    malformed: AtomicU64,
+    events: Mutex<Vec<Fact>>,
+    /// Events that found no room or could not be read.
+    lost: AtomicU64,
+}
+
+impl Default for Control {
+    fn default() -> Self {
+        Self {
+            handle: AtomicU64::new(INVALID_TRACE),
+            events: Mutex::default(),
+            lost: AtomicU64::new(0),
+        }
+    }
 }
 
 impl Control {
+    fn events(&self) -> MutexGuard<'_, Vec<Fact>> {
+        // Each change of the list is one complete step, so a panic can't damage it.
+        self.events.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds an event, or counts it as lost when the collector is too far behind.
+    pub(crate) fn push(&self, fact: Fact) {
+        let mut events = self.events();
+        if events.len() < QUEUED_EVENTS {
+            events.push(fact);
+        } else {
+            self.lost.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// The events since the last call.
+    pub(crate) fn take(&self) -> Vec<Fact> {
+        std::mem::take(&mut *self.events())
+    }
+
     // Off-UI cancellation closes at most once; completion is ProcessTrace's
     // return, not this call or ERROR_CTX_CLOSE_PENDING.
     pub(crate) fn close(&self) -> io::Result<()> {
@@ -448,17 +384,13 @@ impl Control {
         }
     }
 
-    pub(crate) fn losses(&self) -> (u64, u64) {
-        (
-            self.dropped.load(Ordering::Acquire),
-            self.malformed.load(Ordering::Acquire),
-        )
+    pub(crate) fn lost(&self) -> u64 {
+        self.lost.load(Ordering::Acquire)
     }
 }
 
 struct Context {
     clock: Clock,
-    sender: SyncSender<Record>,
     control: Arc<Control>,
 }
 
@@ -472,7 +404,7 @@ pub(crate) struct Consumer {
 // SAFETY: Moving this sole owner into its consuming worker preserves the Box
 // and Vec allocations addressed by the native logfile. No other thread accesses
 // that logfile or Context; callbacks use them only while run owns ProcessTrace.
-// The separately shared Control contains only atomic counters and a trace handle.
+// The separately shared Control is safe to use from both threads.
 unsafe impl Send for Consumer {}
 
 impl Consumer {
@@ -517,10 +449,7 @@ unsafe extern "system" fn on_record(record: *mut EVENT_RECORD) {
     }
     // SAFETY: Only the Context pointer supplied to OpenTrace is used here.
     let context = unsafe { &*record.UserContext.cast::<Context>() };
-    if record.EventHeader.ProviderId != TCP
-        && record.EventHeader.ProviderId != UDP
-        && record.EventHeader.ProviderId != PROCESS
-    {
+    if record.EventHeader.ProviderId != TCP && record.EventHeader.ProviderId != UDP {
         return;
     }
     let length = record.UserDataLength as usize;
@@ -533,36 +462,18 @@ unsafe extern "system" fn on_record(record: *mut EVENT_RECORD) {
         unsafe { std::slice::from_raw_parts(record.UserData.cast(), length) }
     };
     let descriptor = record.EventHeader.EventDescriptor;
-    let decoded = if record.EventHeader.ProviderId == PROCESS {
-        decode_process(
-            descriptor.Version,
-            descriptor.Opcode,
-            record.EventHeader.Flags,
-            record.EventHeader.TimeStamp,
-            bytes,
-            context.clock,
-        )
-        .map(|fact| fact.map(Record::Process))
-    } else {
-        decode(
-            record.EventHeader.ProviderId,
-            descriptor.Version,
-            descriptor.Opcode,
-            record.EventHeader.TimeStamp,
-            bytes,
-            context.clock,
-        )
-        .map(|fact| fact.map(Record::Network))
-    };
-    match decoded {
-        Ok(Some(fact)) => {
-            if context.sender.try_send(fact).is_err() {
-                context.control.dropped.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+    match decode(
+        record.EventHeader.ProviderId,
+        descriptor.Version,
+        descriptor.Opcode,
+        record.EventHeader.TimeStamp,
+        bytes,
+        context.clock,
+    ) {
+        Ok(Some(fact)) => context.control.push(fact),
         Ok(None) => (),
         Err(()) => {
-            context.control.malformed.fetch_add(1, Ordering::Relaxed);
+            context.control.lost.fetch_add(1, Ordering::Release);
         }
     }
 }

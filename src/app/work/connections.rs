@@ -92,43 +92,38 @@ pub(super) fn run(
             continue;
         }
         if active.is_none() {
-            match Collector::new() {
-                Ok((collector, consumer)) => {
-                    generation = generation.wrapping_add(1);
-                    active = Some(Active::Local {
-                        generation,
-                        collector: Box::new(collector),
-                        meter: Meter::default(),
-                    });
-                    if let Some(consumer) = consumer
-                        && consumers.send((generation, consumer)).is_err()
-                    {
-                        break;
-                    }
-                }
-                Err(error) => {
-                    publish(&latest, &reporter, Err(error.to_string()));
-                    break;
-                }
+            let (collector, consumer) = Collector::new();
+            generation = generation.wrapping_add(1);
+            active = Some(Active::Local {
+                generation,
+                collector: Box::new(collector),
+                meter: Meter::default(),
+            });
+            if let Some(consumer) = consumer
+                && consumers.send((generation, consumer)).is_err()
+            {
+                break;
             }
         }
+        let mut wait = Duration::ZERO;
         if let Some(Active::Local {
             generation,
             collector,
             meter,
         }) = &mut active
-            && let Some(sample) = collector.collect(|| highlight).transpose()
         {
-            let update = sample
-                .map(|publication| ConnectionUpdate {
+            if let Some(publication) = collector.collect(|| highlight) {
+                let update = ConnectionUpdate {
                     publication,
                     source: Source::Local(*generation),
                     usage: meter.sample(None),
-                })
-                .map_err(|error| error.to_string());
-            publish(&latest, &reporter, update);
+                };
+                publish(&latest, &reporter, Ok(update));
+            }
+            wait = collector.wait();
         }
-        match requests.recv_timeout(Collector::POLL_INTERVAL) {
+        // A command, and the end of NetMap, end the wait early.
+        match requests.recv_timeout(wait) {
             Ok(command) => command.apply(&mut highlight, active.as_mut()),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -139,6 +134,7 @@ pub(super) fn run(
 impl ConnectionCommand {
     fn apply(self, highlight: &mut Highlight, active: Option<&mut Active>) {
         match self {
+            Self::End => {}
             Self::Configure(value) => *highlight = value,
             Self::Failed(failed, error) => {
                 if let Some(Active::Local {

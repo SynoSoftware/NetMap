@@ -13,43 +13,31 @@ use windows::Win32::{
     Networking::WinSock::{AF_INET, AF_INET6},
 };
 
-use super::{Endpoint, TcpState, Window};
+use super::{Endpoint, Phase, Table, TcpRow, Tuple, Window};
 
 // Native buffers are temporary. A changing or oversized table is a partial
 // capture, never evidence that sockets in the unread family have disappeared.
 const MAX_TABLE_BYTES: usize = 16 * 1024 * 1024;
 
-pub(super) struct Row {
-    pub pid: u32,
-    pub local: Endpoint,
-    pub remote: Endpoint,
-    pub state: TcpState,
-}
-
-pub(super) struct Capture {
-    pub window: Window,
-    pub rows: Vec<Row>,
-    pub failures: Vec<(u32, io::Error)>,
-}
-
-pub(super) fn read(mut now: impl FnMut() -> Duration) -> Capture {
+/// The TCP connections of this PC between two calls of `now`.
+pub(super) fn read(mut now: impl FnMut() -> Duration) -> Table {
     let begin = now();
     let mut rows = Vec::new();
-    let mut failures = Vec::new();
+    let mut complete = true;
     for family in [AF_INET.0 as u32, AF_INET6.0 as u32] {
         match read_family(family) {
             Ok(mut family_rows) => rows.append(&mut family_rows),
-            Err(error) => failures.push((family, error)),
+            Err(_) => complete = false,
         }
     }
-    Capture {
-        window: Window { begin, end: now() },
+    Table {
+        capture: Window { begin, end: now() },
+        complete,
         rows,
-        failures,
     }
 }
 
-fn read_family(family: u32) -> io::Result<Vec<Row>> {
+fn read_family(family: u32) -> io::Result<Vec<TcpRow>> {
     let mut buffer = vec![0_u64; 2048];
     for _ in 0..3 {
         let capacity = buffer.len() * size_of::<u64>();
@@ -91,7 +79,7 @@ fn read_family(family: u32) -> io::Result<Vec<Row>> {
     ))
 }
 
-fn decode(family: u32, bytes: &[u8]) -> io::Result<Vec<Row>> {
+fn decode(family: u32, bytes: &[u8]) -> io::Result<Vec<TcpRow>> {
     let count = u32::from_ne_bytes(
         bytes
             .get(..4)
@@ -164,38 +152,33 @@ fn decode(family: u32, bytes: &[u8]) -> io::Result<Vec<Row>> {
                 row.dwState,
             )
         };
-        if let Some(state) = tcp_state(state)? {
-            rows.push(Row {
-                pid,
+        let phase = match state {
+            3 | 4 => Phase::Opening,
+            // Established, or closed by the other side only.
+            5 | 8 => Phase::Open,
+            6 | 7 | 9..=11 => Phase::Closing,
+            // A listener, a closed row, or a state that Windows does not document
+            // for this table.
+            _ => continue,
+        };
+        // Windows keeps a connection for minutes after both sides closed it, and
+        // then names no owner. The connection itself has ended.
+        if pid == 0 {
+            continue;
+        }
+        rows.push(TcpRow {
+            tuple: Tuple {
                 local: Endpoint::new(local),
                 remote: Endpoint::new(remote),
-                state,
-            });
-        }
+            },
+            phase,
+        });
     }
     Ok(rows)
 }
 
 fn port(value: u32) -> u16 {
     u16::from_be(value as u16)
-}
-
-fn tcp_state(value: u32) -> io::Result<Option<TcpState>> {
-    Ok(Some(match value {
-        // A listener has no remote connection; terminal rows do not prove a
-        // current lifetime. A complete capture reconciles their absence.
-        1 | 2 | 12 => return Ok(None),
-        3 => TcpState::SynSent,
-        4 => TcpState::SynReceived,
-        5 => TcpState::Established,
-        6 => TcpState::FinWait1,
-        7 => TcpState::FinWait2,
-        8 => TcpState::CloseWait,
-        9 => TcpState::Closing,
-        10 => TcpState::LastAck,
-        11 => TcpState::TimeWait,
-        _ => return Err(invalid_table()),
-    }))
 }
 
 fn invalid_table() -> io::Error {

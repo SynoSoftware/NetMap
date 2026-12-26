@@ -23,7 +23,7 @@ renderer for later hosting modes.
 | Owner | Responsibility | Adaptation from TinyTorrent2 |
 | --- | --- | --- |
 | Application | Own the latest observations, pointed place, map state and commands; publish accepted changes on the UI thread. | Takes the map-related role of Inspector without torrent or Library concerns. |
-| Connections | Own native event collection, endpoint reconciliation, process instances, byte intervals and observation lifetime; publish snapshots independently of drawing. | Replaces the libtorrent observation source. ETW and table reads contribute facts to this one owner. |
+| Connections | Own native event collection, endpoint reconciliation, byte intervals and observation lifetime; publish snapshots independently of drawing. | Replaces the libtorrent observation source. ETW and table reads contribute facts to this one owner. |
 | Geolocation | Own the local MMDB readers, dataset versions and lookup results. | Port lookup policy; use a Rust MMDB reader. |
 | Geography | Decode the bundled world and expose its country geometry and places. | Port the existing asset contract. |
 | Map model | Group observations, arrange destinations at fitted scale and describe precision. | Port MapModel; replace peer facts with PC connection facts. |
@@ -108,7 +108,6 @@ NetMap/
 |   |   |-- collector.rs           # Source coordination and publication cadence
 |   |   |-- model.rs              # Identity, reconciliation, bytes and retention
 |   |   |-- etw.rs                # Trace session, schemas and event decoding
-|   |   |-- processes.rs          # One registry for census/lifecycle process identity
 |   |   `-- tables.rs             # Native endpoint table reads
 |   |-- geolocation.rs            # MMDB reader, lookup cache and dataset version
 |   |-- geolocation/
@@ -427,25 +426,22 @@ total rates, and only those. Coverage is then restricted.
 - Start a named application-owned real-time ETW session for the Windows system
   network events; do not take over or stop another tool's kernel logger. Consume
   TCP and UDP send/receive events for IPv4 and IPv6 plus relevant TCP lifecycle
-  events. Decode the event's provider/version and payload, including the actual
-  process identity; the event-header PID can belong to the thread logging it.
+  events. Decode the event's provider/version and payload.
 - Start event collection before the initial endpoint snapshot and reconcile the
   two by identity/timestamp, so startup races do not duplicate sockets or lose
   new traffic. Enumerate current TCP endpoints with `GetExtendedTcpTable` for
-  IPv4 and IPv6 and owning PIDs. Reconcile periodically, initially every two
-  seconds, so existing idle connections and missed TCP close events settle.
+  IPv4 and IPv6. Reconcile in each collection pass, so existing idle connections
+  and missed TCP close events settle. Leave out rows without an owner, which
+  Windows keeps for connections that both sides have closed.
 - Read UDP endpoint tables for local socket ownership where needed; build remote
   UDP flows from observed datagrams. A table entry alone cannot identify its
   remote peer. Preserve IPv6 scopes and normalize IPv4-mapped addresses once
   at ingestion.
 
-System-context TCP events can carry payload PID 4 rather than socket ownership.
-Resolve these only through one temporally matching full-endpoint TCP lifetime in
-Model, and require Processes to validate that same process instance at the event
-time. A derived endpoint index avoids scanning the collection per event; it has
-the same lifetime as the authoritative histories. Missing, competing, reused or
-loss-tainted evidence remains unattributed. This also preserves genuine
-System-owned connections rather than treating PID 4 as an arbitrary application.
+Local and remote endpoints and the time identify a connection. The owning process
+does not: TCP events that Windows logs for the system can carry PID 4, and NetMap
+shows no program. Traffic without one certain connection stays unassigned in Model
+and shows at the newest connection with its endpoints.
 
 Use available ETW connection identifiers and timestamps as correlation evidence
 within the trace lifetime, not as permanent observation identities. Decode byte
@@ -460,15 +456,14 @@ records the controlled workloads. The
 [identity and rate contract](../plans/rust-map.md#collection-and-identity) owns
 incarnation, uncertainty, retention and byte-accounting behavior.
 
-Bound process, address and native-event buffers by current use; record lost
-events if ETW buffers overrun.
+Bound address and native-event buffers by current use. ETW buffers that overrun
+and a full list of waiting events both count as lost events.
 
 Use a stable order and compare only display-relevant facts before invalidating
 the map. A changing collection timestamp or an identical endpoint table does
 not cause regrouping or redraw. Stage 2's last-seen text can refresh separately
 when visible. Cache locations once per address/dataset version; do not perform
-per-event MMDB reads. Collection opens no process: a census gives each process its
-identity.
+per-event MMDB reads.
 
 If ordinary desktop/screensaver launch cannot obtain the required rights in
 stage 2, isolate this same collector module in an explicit collector role and
