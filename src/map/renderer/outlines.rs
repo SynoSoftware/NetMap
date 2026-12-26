@@ -21,7 +21,7 @@ use windows_numerics::{Matrix3x2, Vector2};
 
 use super::{
     Budget,
-    device::{Device, Stroke},
+    device::{Device, Stroke, scale_fits},
     extent::Extent,
 };
 use crate::{
@@ -185,7 +185,7 @@ impl Outlines {
                     None if budget.allows() => {
                         piece.restroke(device, scale)?;
                     }
-                    Some(stroke) if !stroke.current(scale, TOLERANCE) => {
+                    Some(stroke) if !scale_fits(stroke.scale, scale, TOLERANCE) => {
                         self.stale.push((country, index));
                     }
                     _ => {}
@@ -237,7 +237,7 @@ impl Outlines {
             // shows between them.
             device.context.SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_ADD);
             for turn in -1..=1 {
-                device.context.SetTransform(&turned(view, turn));
+                device.context.SetTransform(&view.turned(turn));
                 for (outline, country) in self.land.iter().zip(&world.countries) {
                     if let Some(outline) = outline
                         && outline.shape.extent.shows(visible, turn)
@@ -257,7 +257,7 @@ impl Outlines {
                 .SetPrimitiveBlend(D2D1_PRIMITIVE_BLEND_SOURCE_OVER);
         }
         for turn in -1..=1 {
-            let transform = turned(view, turn);
+            let transform = view.turned(turn);
             for piece in self
                 .land
                 .iter()
@@ -288,10 +288,6 @@ impl Outlines {
         self.window = visible.grown(span);
         self.window_detail = detail;
     }
-}
-
-fn turned(view: &Viewport, turn: i32) -> Matrix3x2 {
-    Matrix3x2::translation(360.0 * turn as f32, 0.0) * view.transform()
 }
 
 struct Outline {
@@ -554,21 +550,15 @@ fn draw_border(
     // A border carries half a DIP of ink whatever width it draws at.
     let ink = 0.5 / width;
     let widened = scale / stroke.scale;
-    // SAFETY: BeginDraw is live. The realization holds geometry widened at the
-    // stroke's scale.
+    // SAFETY: The brush belongs to this render thread's device.
     unsafe {
-        device.context.SetTransform(
-            &(Matrix3x2::scale(1.0 / stroke.scale.X, 1.0 / stroke.scale.Y) * *transform),
-        );
         device.edge.SetOpacity(if device.contrast {
             1.0
         } else {
             ink * 2.0 / (widened.X + widened.Y)
         });
-        device
-            .context
-            .DrawGeometryRealization(&stroke.geometry, &device.edge);
     }
+    stroke.draw(device, transform, &device.edge);
 }
 
 struct Fill {

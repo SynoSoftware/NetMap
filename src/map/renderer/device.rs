@@ -21,7 +21,7 @@ use windows::{
                 D2D1_LAYER_PARAMETERS1, D2D1_LINE_JOIN_ROUND, D2D1_PRIMITIVE_BLEND_ADD,
                 D2D1_PRIMITIVE_BLEND_SOURCE_OVER, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
                 D2D1_STROKE_STYLE_PROPERTIES1, D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE,
-                D2D1CreateFactory, ID2D1Bitmap1, ID2D1DeviceContext3, ID2D1Factory1,
+                D2D1CreateFactory, ID2D1Bitmap1, ID2D1Brush, ID2D1DeviceContext3, ID2D1Factory1,
                 ID2D1GeometryRealization, ID2D1GradientStopCollection1, ID2D1Image, ID2D1Layer,
                 ID2D1PathGeometry1, ID2D1RadialGradientBrush, ID2D1SolidColorBrush,
                 ID2D1StrokeStyle1,
@@ -348,6 +348,23 @@ impl Device {
         &self.immediate
     }
 
+    /// Draws into `target` in a session of its own, so call it outside the
+    /// frame's.
+    pub fn record(&self, target: &ID2D1Image, draw: impl FnOnce()) -> Result<()> {
+        // SAFETY: This session is paired here on the render thread, and the
+        // window's target returns even when the drawing fails.
+        unsafe {
+            let window = self.context.GetTarget()?;
+            self.context.SetTarget(target);
+            self.context.BeginDraw();
+            draw();
+            self.context.SetTransform(&Matrix3x2::identity());
+            let ended = self.context.EndDraw(None, None);
+            self.context.SetTarget(&window);
+            ended
+        }
+    }
+
     /// Draws into a cleared `layer` instead of the window, within the frame.
     pub fn draw_into(&self, layer: &ID2D1Bitmap1, draw: impl FnOnce() -> Result<()>) -> Result<()> {
         // SAFETY: BeginDraw is live on this thread. The window's target returns
@@ -532,9 +549,32 @@ impl Device {
     }
 }
 
+/// A map-space line that was widened at its own scale.
 pub struct Stroke {
     pub geometry: ID2D1GeometryRealization,
     pub scale: Vector2,
+}
+
+impl Stroke {
+    /// Draws it where `transform` carries the map, in a brush in map space.
+    pub fn draw(&self, device: &Device, transform: &Matrix3x2, brush: &ID2D1Brush) {
+        let narrowed = Matrix3x2::scale(1.0 / self.scale.X, 1.0 / self.scale.Y);
+        // SAFETY: A drawing session is live, and every resource belongs to this
+        // thread. The brush takes the scale that the geometry already has.
+        unsafe {
+            brush.SetTransform(&Matrix3x2::scale(self.scale.X, self.scale.Y));
+            device.context.SetTransform(&(narrowed * *transform));
+            device
+                .context
+                .DrawGeometryRealization(&self.geometry, brush);
+        }
+    }
+}
+
+/// Whether what was made for one scale still looks right at another.
+pub fn scale_fits(made: Vector2, scale: Vector2, tolerance: f32) -> bool {
+    let change = scale / made - Vector2::one();
+    change.X.abs() <= tolerance && change.Y.abs() <= tolerance
 }
 
 pub fn alpha(mut color: D2D1_COLOR_F, opacity: f32) -> D2D1_COLOR_F {
@@ -557,12 +597,5 @@ impl Drop for Device {
         unsafe {
             self.immediate.Flush();
         }
-    }
-}
-
-impl Stroke {
-    pub fn current(&self, scale: Vector2, tolerance: f32) -> bool {
-        let change = scale / self.scale - Vector2::new(1.0, 1.0);
-        change.X.abs() <= tolerance && change.Y.abs() <= tolerance
     }
 }

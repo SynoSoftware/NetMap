@@ -5,7 +5,7 @@
 use super::{
     Budget, Visibility,
     activity::{Activity, Route},
-    device::{Device, Stroke, alpha},
+    device::{Device, Stroke, alpha, scale_fits},
     dots,
     guides::{Guide, Guides, distance_squared},
     marks::{DOT, Marks, Sprite},
@@ -36,6 +36,8 @@ const KEPT: usize = 200;
 const TOLERANCE: f32 = 0.05;
 /// The arcs fade within this many DIPs of the origin.
 const ORIGIN_RADIUS: f32 = 40.0;
+/// The arcs and their glow fade within this many DIPs of the destination.
+const LANDING_RADIUS: f32 = 30.0;
 
 /// One window's arcs and lights.
 #[derive(Default)]
@@ -49,10 +51,8 @@ pub(super) struct Routes {
     departed: VecDeque<(DestinationKey, Paint)>,
     /// How each of the activity's arcs shows; none while it is hidden.
     pub arcs: Vec<Option<Shown>>,
-    /// The opacity of each destination's light.
-    lights: Vec<f32>,
-    /// How clearly each of them shows now, on its way to that opacity.
-    clarities: Vec<f32>,
+    /// The light of each of the model's destinations.
+    lights: Vec<Light>,
     /// The lights that left the map and still fade.
     fading: Vec<Fading>,
     /// The drawn arcs that were made for another width or scale.
@@ -64,6 +64,15 @@ pub(super) struct Routes {
     marks: Option<Marks>,
     /// The time of the last frame.
     advanced: Duration,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Light {
+    /// The opacity it goes to. At 0 the pointer does not find the place, and
+    /// the light can still be fading.
+    target: f32,
+    /// How clearly it shows now, on its way to that opacity.
+    shown: f32,
 }
 
 struct Fading {
@@ -172,20 +181,18 @@ impl Routes {
             }
             self.model = Arc::clone(model);
         }
-        self.lights.clear();
-        self.lights.extend(
-            model
-                .destinations
-                .iter()
-                .map(|destination| visibility.of(destination)),
-        );
+        self.lights
+            .resize(model.destinations.len(), Light::default());
+        for (light, destination) in self.lights.iter_mut().zip(&model.destinations) {
+            light.target = visibility.of(destination);
+        }
         self.arcs.clear();
         let Some(origin) = self.origin else {
             return Ok(());
         };
 
         for route in &activity.routes {
-            let opacity = self.lights[route.destination];
+            let opacity = self.lights[route.destination].target;
             let shown = if opacity > 0.0 {
                 let destination = &model.destinations[route.destination];
                 let style = Style::new(prepared, route.sending, route.strength);
@@ -222,11 +229,11 @@ impl Routes {
     /// Gives each light of the next model the opacity that it shows now.
     fn carry_lights(&mut self, next: &Model) {
         let fading = std::mem::take(&mut self.fading);
-        let shown = self.model.destinations.iter().zip(&self.clarities);
-        let mut before: HashMap<_, _> = shown
-            .map(|(destination, &opacity)| {
+        let lights = self.model.destinations.iter().zip(&self.lights);
+        let mut before: HashMap<_, _> = lights
+            .map(|(destination, light)| {
                 let landing = &destination.landing;
-                (&landing.key, (landing.point, opacity))
+                (&landing.key, (landing.point, light.shown))
             })
             .chain(
                 fading
@@ -234,11 +241,14 @@ impl Routes {
                     .map(|old| (&old.key, (old.point, old.opacity))),
             )
             .collect();
-        self.clarities = next
+        self.lights = next
             .destinations
             .iter()
             .map(|destination| before.remove(&destination.landing.key))
-            .map(|old| old.map_or(0.0, |(_, opacity)| opacity))
+            .map(|old| Light {
+                target: 0.0,
+                shown: old.map_or(0.0, |(_, opacity)| opacity),
+            })
             .collect();
         self.fading = before
             .into_iter()
@@ -254,18 +264,21 @@ impl Routes {
     /// Moves the lights on by at most `step`. Returns whether some still change.
     pub fn glide_lights(&mut self, step: f32) -> bool {
         if step >= 1.0 {
-            self.clarities.clone_from(&self.lights);
+            for light in &mut self.lights {
+                light.shown = light.target;
+            }
             self.fading.clear();
             return false;
         }
-        for (shown, &opacity) in self.clarities.iter_mut().zip(&self.lights) {
-            *shown = dots::toward(*shown, opacity, step);
+        for light in &mut self.lights {
+            light.shown = dots::toward(light.shown, light.target, step);
         }
         self.fading.retain_mut(|light| {
             light.opacity = dots::toward(light.opacity, 0.0, step);
             light.opacity > 0.0
         });
-        self.clarities != self.lights || !self.fading.is_empty()
+        let changes = |light: &Light| light.shown != light.target;
+        self.lights.iter().any(changes) || !self.fading.is_empty()
     }
 
     fn paint(
@@ -417,15 +430,12 @@ impl Routes {
         }
         self.halos
             .retain(|(color, _)| arcs.iter().any(|(_, style)| style.color == *color));
-        let radius = Vector2::new(30.0, 30.0) / view.axis_scale();
+        let radius = Vector2::new(LANDING_RADIUS, LANDING_RADIUS) / view.axis_scale();
         // SAFETY: The render thread owns the context and retained resources.
-        // This session ends and restores its target before the main frame starts.
-        unsafe {
-            let target = device.context.GetTarget()?;
-            let commands = device.context.CreateCommandList()?;
-            device.context.SetTarget(&commands);
-            device.context.BeginDraw();
+        let commands = unsafe { device.context.CreateCommandList()? };
+        device.record(&commands, || {
             for turn in -1..=1 {
+                let turned = view.turned(turn);
                 for (key, style) in &arcs {
                     let paint = &self.paints[key];
                     let Some((_, stroke)) = &paint.halo else {
@@ -441,17 +451,19 @@ impl Routes {
                         .iter()
                         .find(|(color, _)| *color == style.color)
                         .unwrap();
-                    brush.SetCenter(paint.guide.end);
-                    brush.SetRadiusX(radius.X);
-                    brush.SetRadiusY(radius.Y);
-                    brush.SetOpacity(0.5 * 0.35 * style.strength * style.strength);
-                    draw_stroke(device, view, turn, stroke, brush);
+                    // SAFETY: The brush belongs to this render thread's device.
+                    unsafe {
+                        brush.SetCenter(paint.guide.end);
+                        brush.SetRadiusX(radius.X);
+                        brush.SetRadiusY(radius.Y);
+                        brush.SetOpacity(0.5 * 0.35 * style.strength * style.strength);
+                    }
+                    stroke.draw(device, &turned, brush);
                 }
             }
-            device.context.SetTransform(&Matrix3x2::identity());
-            let ended = device.context.EndDraw(None, None);
-            device.context.SetTarget(&target);
-            ended?;
+        })?;
+        // SAFETY: The drawing has ended, and the effects keep what they read.
+        unsafe {
             commands.Close()?;
             let crop = device.context.CreateEffect(&CLSID_D2D1Crop)?;
             crop.SetInput(0, &commands, true);
@@ -570,17 +582,18 @@ impl Routes {
                     );
                     device.context.PopAxisAlignedClip();
                 }
+                let turned = view.turned(turn);
                 for (route, shown) in arcs {
                     let paint = &self.paints[&route.key];
                     let (Some((_, stroke)), Some(core)) = (&paint.line, &paint.core) else {
                         continue;
                     };
                     if contrast {
-                        draw_stroke(device, view, turn, stroke, ink);
+                        stroke.draw(device, &turned, ink);
                     } else {
                         core.brush
                             .SetOpacity((0.18 + 0.82 * shown.style.strength) * shown.opacity);
-                        draw_stroke(device, view, turn, stroke, &core.brush);
+                        stroke.draw(device, &turned, &core.brush);
                     }
                 }
                 device.context.SetTransform(&Matrix3x2::identity());
@@ -614,8 +627,8 @@ impl Routes {
         let mut lights = Vec::new();
         let landings = self.model.destinations.iter().map(|to| &to.landing);
         let shown = landings
-            .zip(&self.clarities)
-            .map(|(landing, &opacity)| (&landing.key, landing.point, opacity));
+            .zip(&self.lights)
+            .map(|(landing, light)| (&landing.key, landing.point, light.shown));
         let fading = self.fading.iter();
         let fading = fading.map(|light| (&light.key, light.point, light.opacity));
         for (key, point, opacity) in shown.chain(fading) {
@@ -702,7 +715,7 @@ impl Routes {
         };
         for turn in -1..=1 {
             if paint.guide.reaches(view, turn) {
-                draw_stroke(device, view, turn, stroke, ink);
+                stroke.draw(device, &view.turned(turn), ink);
             }
         }
         // SAFETY: BeginDraw is live on this render thread's device.
@@ -720,7 +733,7 @@ impl Routes {
             .destinations
             .iter()
             .zip(&self.lights)
-            .filter(|&(_, &opacity)| opacity > 0.0)
+            .filter(|(_, light)| light.target > 0.0)
             .flat_map(|(destination, _)| {
                 view.copies(destination.landing.point)
                     .map(|light| (destination, (light - point).length_squared()))
@@ -871,16 +884,7 @@ impl Paint {
     fn current(&self, scale: Vector2, carried: bool) -> bool {
         fits(&self.line, Some(self.style.line), scale)
             && (carried || fits(&self.halo, self.style.halo, scale))
-            && !self.rescaled(scale, carried)
-    }
-
-    /// Whether something it draws was made for another scale.
-    fn rescaled(&self, scale: Vector2, carried: bool) -> bool {
-        self.line
-            .iter()
-            .chain(self.halo.iter().filter(|_| !carried))
-            .any(|(_, stroke)| !stroke.current(scale, TOLERANCE))
-            || self.core.as_ref().is_some_and(|core| !core.current(scale))
+            && self.core.as_ref().is_none_or(|core| core.current(scale))
     }
 
     /// Returns whether it replaced the glow's stroke, which it leaves alone
@@ -911,7 +915,7 @@ impl Core {
             .length_squared()
             .sqrt()
             .max(1.0);
-        let landed = 30.0 / length;
+        let landed = LANDING_RADIUS / length;
         let mut positions = vec![
             0.0,
             landed / 4.0,
@@ -948,31 +952,17 @@ impl Core {
     }
 
     fn current(&self, scale: Vector2) -> bool {
-        let change = scale / self.scale - Vector2::one();
-        change.X.abs() <= TOLERANCE && change.Y.abs() <= TOLERANCE
+        scale_fits(self.scale, scale, TOLERANCE)
     }
 }
 
 fn fits(made: &Option<(f32, Stroke)>, width: Option<f32>, scale: Vector2) -> bool {
     match (made, width) {
-        (Some((made, stroke)), Some(width)) => *made == width && stroke.current(scale, TOLERANCE),
+        (Some((made, stroke)), Some(width)) => {
+            *made == width && scale_fits(stroke.scale, scale, TOLERANCE)
+        }
         (None, None) => true,
         _ => false,
-    }
-}
-
-/// Draws a map-space stroke that was widened at its own scale.
-fn draw_stroke(device: &Device, view: &Viewport, turn: i32, stroke: &Stroke, brush: &ID2D1Brush) {
-    let narrowed = Matrix3x2::scale(1.0 / stroke.scale.X, 1.0 / stroke.scale.Y);
-    let turned = Matrix3x2::translation(360.0 * turn as f32, 0.0) * view.transform();
-    // SAFETY: A drawing session is live, and every resource belongs to this
-    // thread. The brush is in map space, so it takes the stroke's scale.
-    unsafe {
-        brush.SetTransform(&Matrix3x2::scale(stroke.scale.X, stroke.scale.Y));
-        device.context.SetTransform(&(narrowed * turned));
-        device
-            .context
-            .DrawGeometryRealization(&stroke.geometry, brush);
     }
 }
 
@@ -991,7 +981,7 @@ fn width(strength: f32) -> f32 {
 
 /// An arc's strength at a distance in DIPs from its destination.
 fn landing(distance: f32) -> f32 {
-    0.3 + 0.7 * (distance / 30.0).min(1.0)
+    0.3 + 0.7 * (distance / LANDING_RADIUS).min(1.0)
 }
 
 fn origin_fade(fraction: f32, opacity: f32) -> f32 {
@@ -1012,4 +1002,81 @@ fn floats(values: &[f32]) -> Vec<u8> {
         .iter()
         .flat_map(|value| value.to_ne_bytes())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{geography::World, geolocation::Location, map::model::Located};
+
+    fn place(longitude: f64) -> Point {
+        Point {
+            longitude,
+            latitude: 0.0,
+        }
+    }
+
+    fn model(longitudes: &[f64]) -> Arc<Model> {
+        let observations = crate::app::native_checks::observations();
+        let locations: Vec<_> = longitudes
+            .iter()
+            .map(|&longitude| Location {
+                code: "US".into(),
+                country: "United States".into(),
+                city: None,
+                point: Some(place(longitude)),
+            })
+            .collect();
+        let world = World {
+            sections: Box::new([]),
+            countries: Box::new([]),
+        };
+        let located = observations
+            .iter()
+            .zip(&locations)
+            .map(|(observation, location)| Located {
+                observation,
+                location: Some(location),
+            });
+        Arc::new(Model::arrange(&world, located, true, 0.0, 1.0))
+    }
+
+    #[test]
+    fn a_light_that_leaves_fades_and_returns_from_the_opacity_it_shows() {
+        let both = model(&[10.0, 60.0]);
+        let first = model(&[10.0]);
+        let shown =
+            |routes: &Routes| -> Vec<_> { routes.lights.iter().map(|light| light.shown).collect() };
+        let mut view = Viewport::default();
+        view.resize(1280.0, 720.0);
+        let hit = |routes: &Routes| routes.hit(&view, view.screen(place(60.0))).is_some();
+        let light = Light {
+            target: 1.0,
+            shown: 0.5,
+        };
+        let mut routes = Routes {
+            model: Arc::clone(&both),
+            lights: vec![light, light],
+            ..Routes::default()
+        };
+        assert!(hit(&routes));
+
+        routes.carry_lights(&first);
+        routes.model = first;
+        routes.lights[0].target = 1.0;
+        assert!(routes.glide_lights(0.25));
+        assert_eq!(shown(&routes), [0.75]);
+        assert_eq!(routes.fading[0].opacity, 0.25);
+        assert!(!hit(&routes), "A light that left takes no pointer");
+
+        routes.carry_lights(&both);
+        routes.model = both;
+        assert_eq!(shown(&routes), [0.75, 0.25]);
+        assert!(routes.fading.is_empty());
+        for light in &mut routes.lights {
+            light.target = 1.0;
+        }
+        assert!(!routes.glide_lights(1.0));
+        assert_eq!(shown(&routes), [1.0, 1.0]);
+    }
 }

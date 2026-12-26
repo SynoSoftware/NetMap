@@ -45,18 +45,17 @@ impl Activity {
         if Arc::ptr_eq(&self.model, model) {
             return;
         }
-        let mut previous: HashMap<_, _> = self
-            .routes
-            .drain(..)
-            .map(|route| (route.key, (route.sending, route.strength)))
-            .collect();
-        let mut arranged = previous.len();
+        let old_routes = std::mem::take(&mut self.routes);
+        let old_countries = std::mem::take(&mut self.countries);
+        let shown: HashMap<_, _> = old_routes.iter().map(|route| (&route.key, route)).collect();
         let mut busiest: Vec<_> = model
             .destinations
             .iter()
             .enumerate()
             .map(|(index, destination)| {
-                let introduced = model.groups_of(destination).map(|group| group.introduced);
+                let introduced = destination
+                    .members()
+                    .map(|member| model.groups[member.group].introduced);
                 (index, model.rates(destination), introduced.max())
             })
             .collect();
@@ -67,33 +66,25 @@ impl Activity {
             .into_iter()
             .map(|(destination, rates, _)| {
                 let key = &model.destinations[destination].landing.key;
-                let old = previous.remove(key);
-                let before = old.map(|(sending, _)| sending);
-                let sending = sending(rates, before);
-                if old.is_some_and(|(old, _)| old == sending) {
-                    arranged -= 1;
-                } else {
-                    arranged += 1;
-                }
+                let old = shown.get(key);
                 Route {
                     key: key.clone(),
                     destination,
-                    sending,
-                    strength: settled(old.map(|(_, shown)| shown), strength(total(rates))),
+                    sending: sending(rates, old.map(|old| old.sending)),
+                    strength: settled(old.map(|old| old.strength), strength(total(rates))),
                 }
             })
             .collect();
         // Rates change the busiest order, which must not reorder the arcs.
         self.routes.sort_by(|a, b| a.key.cmp(&b.key));
 
-        let previous = std::mem::take(&mut self.countries);
         self.countries = model
             .countries
             .iter()
             .map(|(code, &index)| (code, index, &model.groups[index]))
             .filter(|(_, _, group)| group.estimated)
             .map(|(code, index, group)| {
-                let old = previous.iter().find(|old| old.code == *code);
+                let old = old_countries.iter().find(|old| old.code == *code);
                 Country {
                     code: code.clone(),
                     group: index,
@@ -103,16 +94,29 @@ impl Activity {
             })
             .collect();
         self.countries.sort_by(|a, b| a.code.cmp(&b.code));
-        let countries = |countries: &[Country]| -> Vec<_> {
-            countries
-                .iter()
-                .map(|country| (country.code.clone(), country.active))
-                .collect()
-        };
-        if arranged > 0 || countries(&previous) != countries(&self.countries) {
+
+        let routes = self.routes.iter().map(Route::arrangement);
+        let countries = self.countries.iter().map(Country::arrangement);
+        if routes.ne(old_routes.iter().map(Route::arrangement))
+            || countries.ne(old_countries.iter().map(Country::arrangement))
+        {
             self.arrangement += 1;
         }
         self.model = Arc::clone(model);
+    }
+}
+
+impl Route {
+    /// What a new arrangement changes about it.
+    fn arrangement(&self) -> (&DestinationKey, bool) {
+        (&self.key, self.sending)
+    }
+}
+
+impl Country {
+    /// What a new arrangement changes about it.
+    fn arrangement(&self) -> (&str, bool) {
+        (&self.code, self.active)
     }
 }
 

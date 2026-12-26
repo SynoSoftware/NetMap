@@ -76,6 +76,11 @@ impl Viewport {
             )
     }
 
+    /// The transform for the copy of the world that is `turn` turns away.
+    pub fn turned(&self, turn: i32) -> Matrix3x2 {
+        Matrix3x2::translation(360.0 * turn as f32, 0.0) * self.transform()
+    }
+
     pub fn coordinates(&self, point: Point) -> Vector2 {
         project(point, self.meridian)
     }

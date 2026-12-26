@@ -77,7 +77,7 @@ impl Marks {
             bottom: radius,
         };
         // SAFETY: These resources stay on the render thread, and each drawing
-        // closure runs inside the paired session of `Image::new`.
+        // closure runs inside the session of `Image::new`.
         unsafe {
             let white = device.context.CreateSolidColorBrush(&WHITE, None)?;
             let halo = device.radial(
@@ -156,25 +156,19 @@ impl Image {
             pixels(place.right - place.left),
             pixels(place.bottom - place.top),
         )?;
-        // SAFETY: This session is paired here and restores the window's target
-        // before the frame starts.
-        let size = unsafe {
-            let window = device.context.GetTarget()?;
-            device.context.SetTarget(&bitmap);
-            device.context.BeginDraw();
-            device.context.Clear(Some(&D2D1_COLOR_F::default()));
-            device
-                .context
-                .SetTransform(&Matrix3x2::translation(-place.left, -place.top));
+        device.record(&bitmap, || {
+            // SAFETY: `record` runs this inside its drawing session.
+            unsafe {
+                device.context.Clear(Some(&D2D1_COLOR_F::default()));
+                device
+                    .context
+                    .SetTransform(&Matrix3x2::translation(-place.left, -place.top));
+            }
             draw();
-            device.context.SetTransform(&Matrix3x2::identity());
-            let ended = device.context.EndDraw(None, None);
-            device.context.SetTarget(&window);
-            ended?;
-            bitmap.GetSize()
-        };
-        // SAFETY: The batch stays on the render thread, like its context.
-        let batch = unsafe { device.context.CreateSpriteBatch()? };
+        })?;
+        // SAFETY: The size is a property of a live bitmap, and the batch stays
+        // on the render thread, like its context.
+        let (size, batch) = unsafe { (bitmap.GetSize(), device.context.CreateSpriteBatch()?) };
         Ok(Self {
             bitmap,
             batch,
