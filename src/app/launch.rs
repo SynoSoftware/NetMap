@@ -1,4 +1,8 @@
-use std::{ffi::OsString, io, path::PathBuf};
+use std::{
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Mode {
@@ -21,17 +25,43 @@ pub(crate) struct Launch {
     pub assets: PathBuf,
 }
 
+/// Whether Windows, Setup or NetMap itself started the program with these
+/// arguments. Then a failure must never leave a modal error over the desktop or
+/// the preview. It reads the raw arguments, because they can be what failed.
+pub(crate) fn unattended(arguments: impl IntoIterator<Item = OsString>) -> bool {
+    arguments.into_iter().any(|argument| {
+        let argument = argument.to_string_lossy().to_ascii_lowercase();
+        let option = argument
+            .split_once(':')
+            .map_or(argument.as_str(), |(option, _)| option);
+        option.starts_with("/p")
+            || option.starts_with("-p")
+            || matches!(
+                option,
+                "/s" | "-s" | "--collector" | "--read-desktop" | "--save-desktop"
+            )
+    })
+}
+
 impl Launch {
+    /// `program` is the path of this executable. The assets are beside it.
     pub fn parse(
+        program: &Path,
         arguments: impl IntoIterator<Item = OsString>,
-        assets: PathBuf,
     ) -> io::Result<Self> {
         let mut arguments = arguments.into_iter();
         let mut launch = Self {
             mode: Mode::Window,
-            assets,
+            assets: program.with_file_name("assets"),
         };
         let Some(first) = arguments.next() else {
+            // Windows' Configure command starts a screen saver without arguments.
+            if program
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("scr"))
+            {
+                launch.mode = Mode::Configure(None);
+            }
             return Ok(launch);
         };
         if first == "--collector" {
@@ -105,8 +135,19 @@ mod tests {
 
     #[test]
     fn saver_launch_never_falls_back_to_an_interactive_window() {
-        let parse =
-            |args: &[&str]| Launch::parse(args.iter().map(OsString::from), PathBuf::from("assets"));
+        let start = |program: &str, args: &[&str]| {
+            Launch::parse(Path::new(program), args.iter().map(OsString::from))
+        };
+        let parse = |args: &[&str]| start("NetMap.exe", args);
+        assert_eq!(parse(&[]).unwrap().mode, Mode::Window);
+        assert_eq!(
+            start("NetMap.SCR", &[]).unwrap().mode,
+            Mode::Configure(None)
+        );
+        assert_eq!(
+            start("NetMap.scr", &["/s"]).unwrap().mode,
+            Mode::ScreenSaver
+        );
         assert_eq!(parse(&["/S"]).unwrap().mode, Mode::ScreenSaver);
         assert_eq!(parse(&["/p", "123"]).unwrap().mode, Mode::Preview(123));
         assert_eq!(parse(&["/p:123"]).unwrap().mode, Mode::Preview(123));
@@ -129,6 +170,28 @@ mod tests {
             vec!["/c:bad"],
         ] {
             assert!(parse(&invalid).is_err());
+        }
+        for (args, expected) in [
+            (vec!["/S"], true),
+            (vec!["-s"], true),
+            (vec!["/s:123"], true),
+            (vec!["/p"], true),
+            (vec!["/p", "0"], true),
+            (vec!["-P:123"], true),
+            (vec!["--collector"], true),
+            (vec!["--read-desktop"], true),
+            (vec!["--save-desktop"], true),
+            (vec![], false),
+            (vec!["/c:123"], false),
+            (vec!["--sign-in"], false),
+            (vec!["--assets"], false),
+            (vec!["/unknown"], false),
+        ] {
+            assert_eq!(
+                unattended(args.iter().map(OsString::from)),
+                expected,
+                "{args:?}"
+            );
         }
     }
 }

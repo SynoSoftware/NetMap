@@ -7,10 +7,10 @@ use std::{
 };
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, WPARAM},
+        Foundation::{E_FAIL, E_INVALIDARG, HWND, LPARAM, WPARAM},
         UI::WindowsAndMessaging::{KillTimer, PostMessageW, SetTimer, WM_APP},
     },
-    core::Result,
+    core::{Error, Result},
 };
 
 use crate::{
@@ -35,6 +35,9 @@ pub(crate) mod settings;
 mod status;
 mod storage;
 pub(crate) mod work;
+pub(crate) use launch::unattended;
+use launch::{Launch, Mode};
+
 pub const REFRESH_MESSAGE: u32 = WM_APP + 2;
 /// The command that gets the newest city data.
 pub const UPDATE_CITIES: &str = "Update city data";
@@ -121,93 +124,66 @@ pub struct Problem {
 }
 
 pub fn run() -> Result<()> {
-    let assets = std::env::current_exe()
-        .map_err(|error| {
-            windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
-        })?
-        .parent()
-        .unwrap()
-        .join("assets");
-    let mut launch =
-        launch::Launch::parse(std::env::args_os().skip(1), assets).map_err(|error| {
-            windows::core::Error::new(windows::Win32::Foundation::E_INVALIDARG, error.to_string())
-        })?;
-    if std::env::args_os().len() == 1
-        && std::env::current_exe()
-            .ok()
-            .and_then(|path| {
-                path.extension()
-                    .map(|extension| extension.eq_ignore_ascii_case("scr"))
-            })
-            .unwrap_or(false)
-    {
-        launch.mode = launch::Mode::Configure(None);
-    }
+    let program = std::env::current_exe().map_err(failed)?;
+    let launch = Launch::parse(&program, std::env::args_os().skip(1))
+        .map_err(|error| Error::new(E_INVALIDARG, error.to_string()))?;
+    let assets = launch.assets;
     match launch.mode {
-        launch::Mode::Collector => {
-            return data_directory()
-                .and_then(work::Work::run_collector)
-                .map_err(|error| {
-                    windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
-                });
-        }
-        launch::Mode::Configure(owner) => {
+        Mode::Window => run_window(assets, true),
+        Mode::SignIn => run_window(assets, false),
+        Mode::ScreenSaver => run_map(assets, |app| {
+            host::screensaver::run(app, host::screensaver::Mode::FullScreen)
+        }),
+        Mode::Preview(parent) => run_map(assets, |app| {
+            let parent = HWND(parent as *mut _);
+            host::screensaver::run(app, host::screensaver::Mode::Preview(parent))
+        }),
+        Mode::Configure(owner) => {
             host::screensaver::configure(owner);
-            return Ok(());
+            Ok(())
         }
+        Mode::Collector => data_directory()
+            .and_then(work::Work::run_collector)
+            .map_err(failed),
         // Setup tells these codes from those of a program that failed.
-        launch::Mode::ReadDesktop => {
+        Mode::ReadDesktop => {
             let desktop = data_directory()
                 .and_then(|data| settings::storage::load(&data))
                 .unwrap_or_default()
                 .desktop;
-            std::process::exit(if desktop { 10 } else { 11 });
+            std::process::exit(if desktop { 10 } else { 11 })
         }
-        launch::Mode::SaveDesktop(desktop) => {
-            return data_directory()
-                .and_then(|data| {
-                    work::change_preferences(&data, &[settings::Change::Desktop(desktop)])
-                })
-                .map(|_| ())
-                .map_err(|error| {
-                    windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
-                });
-        }
-        launch::Mode::Window
-        | launch::Mode::SignIn
-        | launch::Mode::ScreenSaver
-        | launch::Mode::Preview(_) => {}
+        Mode::SaveDesktop(desktop) => data_directory()
+            .and_then(|data| work::change_preferences(&data, &[settings::Change::Desktop(desktop)]))
+            .map(|_| ())
+            .map_err(failed),
     }
-    let opens = launch.mode == launch::Mode::Window;
-    let _instance = if opens || launch.mode == launch::Mode::SignIn {
-        let Some(instance) = host::instance::claim(opens)? else {
-            return Ok(());
-        };
-        Some(instance)
-    } else {
-        None
+}
+
+/// `opens` shows the window at once, also that of a NetMap that already runs.
+fn run_window(assets: PathBuf, opens: bool) -> Result<()> {
+    // The claim ends after the work does, so two never run at the same time.
+    let Some(_instance) = host::instance::claim(opens)? else {
+        return Ok(());
     };
+    run_map(assets, |app| host::run(app, opens))
+}
+
+/// Runs the map in the windows that `show` makes, then ends its work.
+fn run_map(assets: PathBuf, show: impl FnOnce(Rc<Application>) -> Result<()>) -> Result<()> {
     let app = Rc::new(Application::new());
-    app.work.borrow_mut().start_retirement().map_err(|error| {
-        windows::core::Error::new(windows::Win32::Foundation::E_FAIL, error.to_string())
-    })?;
-    app.assets.replace(Some(launch.assets));
+    app.work.borrow_mut().start_retirement().map_err(failed)?;
+    app.assets.replace(Some(assets));
     let endpoint = work::Endpoint::new(&app)?;
     app.wake.set(endpoint.window());
-    let result = match launch.mode {
-        launch::Mode::Window | launch::Mode::SignIn => host::run(Rc::clone(&app), opens),
-        launch::Mode::ScreenSaver => {
-            host::screensaver::run(Rc::clone(&app), host::screensaver::Mode::FullScreen)
-        }
-        launch::Mode::Preview(parent) => host::screensaver::run(
-            Rc::clone(&app),
-            host::screensaver::Mode::Preview(HWND(parent as *mut _)),
-        ),
-        _ => unreachable!("The other modes ended above"),
-    };
+    let result = show(Rc::clone(&app));
     app.finish();
     drop(endpoint);
     result
+}
+
+fn failed(error: std::io::Error) -> Error {
+    Error::new(E_FAIL, error.to_string())
 }
 
 impl Application {
