@@ -9,6 +9,8 @@ Add each dependency/asset's applicable notice when it becomes part of the
 distributed application. Build-only tools are not runtime frameworks.
 
 `TinyTorrent2-MPL-2.0.txt` covers the translated geography, viewport and renderer sources.
+The rest of NetMap is under the same licence. Its source is at
+[SynoSoftware/NetMap](https://github.com/SynoSoftware/NetMap).
 The bundled map geography has its provenance in `assets/Attribution.md`;
 `DB-IP.txt` covers the bundled country data and the city data that NetMap downloads.
 NetMap draws its text and icons with fonts that are part of Windows and ships no

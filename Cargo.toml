@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.99"
 description = "Lightweight native Windows map of your PC's TCP/UDP connections and live traffic"
 repository = "https://github.com/SynoSoftware/NetMap"
+license = "MPL-2.0"
 publish = false
 
 [dependencies]

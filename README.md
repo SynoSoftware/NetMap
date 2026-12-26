@@ -181,3 +181,8 @@ neither package mode certifies completion of the planned product. The
 Create the planned modules as their responsibilities are implemented; the
 scaffold does not add empty feature files or a second authority for their rules.
 The sibling TinyTorrent2 checkout remains a read-only reference.
+
+## Licence
+
+NetMap is under the Mozilla Public License 2.0. [LICENSE](LICENSE) holds its text.
+The notices of the code and data of others are in [installer/notices](installer/notices).
