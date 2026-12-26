@@ -793,7 +793,11 @@ impl Run<'_> {
         // Both production interpolation clocks use 1.6 seconds. Pending rebuilds
         // must independently finish.
         let warm = Instant::now()
-            + if renderer.outlines.is_none() {
+            + if renderer
+                .live
+                .as_ref()
+                .is_none_or(|live| live.outlines.is_none())
+            {
                 Duration::from_millis(1700)
             } else {
                 Duration::ZERO
@@ -834,7 +838,11 @@ impl Run<'_> {
             .abs()
                 < 0.1
         );
-        check_target(renderer.device.as_ref().unwrap(), self.width, self.height);
+        check_target(
+            &renderer.live.as_ref().unwrap().device,
+            self.width,
+            self.height,
+        );
     }
 
     fn sample(
@@ -996,7 +1004,7 @@ impl Run<'_> {
         drag: bool,
         output: &mut impl Write,
     ) {
-        let device = renderer.device.as_mut().unwrap();
+        let device = &mut renderer.live.as_mut().unwrap().device;
         if graphics_mode(device) != HARDWARE {
             self.gpu_unavailable(phase, "software_renderer", output);
             return;
@@ -1030,9 +1038,9 @@ impl Run<'_> {
             std::thread::sleep(Duration::from_millis(16));
         }
         if let Some(gpu) = renderer
-            .device
+            .live
             .as_mut()
-            .and_then(|device| device.gpu.take())
+            .and_then(|live| live.device.gpu.take())
         {
             gpu.record(phase, self, output);
         } else {
@@ -1073,7 +1081,7 @@ fn due(frame: Frame) -> Option<Instant> {
 }
 
 fn image(renderer: &Renderer, path: &Path) {
-    readback(&renderer.device.as_ref().unwrap().context, path).unwrap();
+    readback(&renderer.live.as_ref().unwrap().device.context, path).unwrap();
 }
 
 pub(super) fn readback(context: &ID2D1DeviceContext3, path: &Path) -> Result<()> {
@@ -1210,7 +1218,7 @@ fn native_matched_map_resources() {
                     );
                     continue;
                 }
-                writeln!(output, "{{\"journey\":\"scene-preparation\",\"scene\":\"{}\",\"target_width\":{width},\"target_height\":{height},\"model_preparation_elapsed_ms\":{preparation_ms},\"model_preparation_thread_cpu_ms\":{preparation_cpu_ms},\"graphics_mode\":\"{}\"}}", scene.name, graphics_mode(renderer.as_ref().unwrap().device.as_ref().unwrap())).unwrap();
+                writeln!(output, "{{\"journey\":\"scene-preparation\",\"scene\":\"{}\",\"target_width\":{width},\"target_height\":{height},\"model_preparation_elapsed_ms\":{preparation_ms},\"model_preparation_thread_cpu_ms\":{preparation_cpu_ms},\"graphics_mode\":\"{}\"}}", scene.name, graphics_mode(&renderer.as_ref().unwrap().live.as_ref().unwrap().device)).unwrap();
                 for cycle in 0..3 {
                     drop(renderer.take());
                     pump();
@@ -1322,7 +1330,7 @@ fn visual_images(directory: &Path) {
         eprintln!("NETMAP_DRIVER_TRIM_RESUME {{\"id\":\"{id}\",\"retained_caches\":true}}");
         run.check(&renderer);
         image(&renderer, &directory.join(format!("native-{id}.bmp")));
-        writeln!(output, "{{\"journey\":\"visual-image\",\"schema\":1,\"id\":\"{id}\",\"file\":\"native-{id}.bmp\",\"width\":{width},\"height\":{height},\"dpi\":{dpi},\"theme\":\"{}\",\"detail\":\"{}\",\"meridian\":{},\"zoom\":{},\"ratio\":{},\"center_x\":{},\"center_y\":{},\"requested_center_x\":{},\"requested_center_y\":{},\"full_turns\":{},\"destinations\":{},\"graphics_mode\":\"{}\",\"native_clock_seconds\":60,\"bright_seconds\":86400,\"fade_seconds\":0,\"scope\":\"Full production renderer including default Speeds; imported source palette/viewport/destinations/highlight; native establishment marks differ from source idle roles; no pixel threshold\"}}", fields[20], fields[21], value(4), value(5), value(6), value(10), value(11), value(15), value(16), fields[17], run.prepared.model.destinations.len(), graphics_mode(renderer.device.as_ref().unwrap())).unwrap();
+        writeln!(output, "{{\"journey\":\"visual-image\",\"schema\":1,\"id\":\"{id}\",\"file\":\"native-{id}.bmp\",\"width\":{width},\"height\":{height},\"dpi\":{dpi},\"theme\":\"{}\",\"detail\":\"{}\",\"meridian\":{},\"zoom\":{},\"ratio\":{},\"center_x\":{},\"center_y\":{},\"requested_center_x\":{},\"requested_center_y\":{},\"full_turns\":{},\"destinations\":{},\"graphics_mode\":\"{}\",\"native_clock_seconds\":60,\"bright_seconds\":86400,\"fade_seconds\":0,\"scope\":\"Full production renderer including default Speeds; imported source palette/viewport/destinations/highlight; native establishment marks differ from source idle roles; no pixel threshold\"}}", fields[20], fields[21], value(4), value(5), value(6), value(10), value(11), value(15), value(16), fields[17], run.prepared.model.destinations.len(), graphics_mode(&renderer.live.as_ref().unwrap().device)).unwrap();
         output.flush().unwrap();
     }
     fs::write(directory.join("complete.txt"), "0\n").unwrap();
@@ -1414,7 +1422,10 @@ impl Arm<'_> {
             Self::Control => None,
             Self::Presentation(device) => Some(graphics_mode(device)),
             Self::Text(text) => Some(graphics_mode(&text.0)),
-            Self::Treatment(treatment) => treatment.1.device.as_ref().map(graphics_mode),
+            Self::Treatment(treatment) => {
+                let live = treatment.1.live.as_ref();
+                live.map(|live| graphics_mode(&live.device))
+            }
         }
     }
 }

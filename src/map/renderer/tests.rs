@@ -65,8 +65,12 @@ fn settle(
     panic!("Renderer did not finish its bounded rebuilds");
 }
 
+fn live(renderer: &Renderer) -> &Live {
+    renderer.live.as_ref().unwrap()
+}
+
 fn pixel(renderer: &Renderer, x: u32, y: u32) -> [u8; 3] {
-    let device = renderer.device.as_ref().unwrap();
+    let device = &live(renderer).device;
     // SAFETY: Drawing has ended. The staging bitmap and mapped bytes remain
     // owned here through Unmap; the fixture alone uses this context.
     unsafe {
@@ -484,14 +488,14 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
 
     // A second target shares the device/context while retaining its own extent
     // and physical-pixel DPI. First use equal DIP extents for shared map detail.
-    let context = renderer.device.as_ref().unwrap().context.clone();
-    let factory = renderer.device.as_ref().unwrap().factory.clone();
+    let context = live(&renderer).device.context.clone();
+    let factory = live(&renderer).device.factory.clone();
     renderer.attach(second.0).unwrap();
     settle(&mut renderer, second.0, &prepared, 960, 540, 144);
     settle(&mut renderer, second.0, &prepared, 960, 540, 144);
-    assert_eq!(renderer.targets.len(), 2);
-    assert_eq!(renderer.device.as_ref().unwrap().context, context);
-    assert_eq!(renderer.device.as_ref().unwrap().factory, factory);
+    assert_eq!(live(&renderer).targets.len(), 2);
+    assert_eq!(live(&renderer).device.context, context);
+    assert_eq!(live(&renderer).device.factory, factory);
     assert_eq!(pixel(&renderer, 0, 0), [0, 0, 0]);
     let active = prepared.viewport.screen(locations[0].point.unwrap());
     assert!(lit(&renderer, active, 1.5));
@@ -508,22 +512,20 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
     settled(&mut renderer, &prepared);
     let active = prepared.viewport.screen(locations[0].point.unwrap());
     assert!(lit(&renderer, active, 1.0));
-    assert_eq!(renderer.device.as_ref().unwrap().context, context);
+    assert_eq!(live(&renderer).device.context, context);
 
     // Retirement flushes the old flip chain before this same HWND reattaches.
     renderer.retain_targets(|target| target == window.0);
-    assert_eq!(renderer.targets.len(), 1);
+    assert_eq!(live(&renderer).targets.len(), 1);
     renderer.attach(second.0).unwrap();
     settle(&mut renderer, second.0, &prepared, 960, 540, 144);
     settle(&mut renderer, second.0, &prepared, 960, 540, 144);
-    assert_eq!(renderer.device.as_ref().unwrap().context, context);
+    assert_eq!(live(&renderer).device.context, context);
     assert_eq!(pixel(&renderer, 0, 0), [0, 0, 0]);
     drop(context);
     drop(factory);
     renderer.retain_targets(|_| false);
-    assert!(renderer.targets.is_empty());
-    assert!(renderer.outlines.is_none());
-    assert!(renderer.device.is_none());
+    assert!(renderer.live.is_none());
     settled(&mut renderer, &prepared);
     settled(&mut renderer, &prepared);
     assert_eq!(pixel(&renderer, 0, 0), [0, 0, 0]);

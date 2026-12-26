@@ -45,14 +45,22 @@ const GLIDE: Duration = Duration::from_secs(1);
 pub struct Renderer {
     #[cfg(test)]
     window: HWND,
-    device: Option<device::Device>,
+    live: Option<Live>,
+    /// Every window shows it. It starts again when no device is left.
+    activity: activity::Activity,
+}
+
+/// The device and everything that was made from it.
+struct Live {
     targets: HashMap<isize, Target>,
     outlines: Option<outlines::Paths>,
     guides: guides::Guides,
-    activity: activity::Activity,
     /// The origin and meridian that the paths, guides and arcs are made for.
     origin: Option<Point>,
     meridian: f32,
+    // The last field, because it must go after everything made from it. New
+    // chains can then be made for the same windows.
+    device: device::Device,
 }
 
 /// What one window draws with.
@@ -72,51 +80,29 @@ impl Renderer {
         view: &Viewport,
         position: Vector2,
     ) -> Option<DestinationKey> {
-        self.targets
+        self.live
+            .as_ref()?
+            .targets
             .get(&(window.0 as isize))?
             .routes
             .hit(view, position)
     }
 
-    pub fn attach(&mut self, window: HWND) -> Result<()> {
-        if self.device.is_none() {
-            self.device = Some(device::Device::new()?);
-        }
-        if let Entry::Vacant(place) = self.targets.entry(window.0 as isize) {
-            let device = self.device.as_mut().unwrap();
-            let target = Target::new(device)?;
-            device.attach(window)?;
-            place.insert(target);
-        }
-        Ok(())
-    }
-
-    pub fn retain_targets(&mut self, mut keep: impl FnMut(HWND) -> bool) -> bool {
-        let count = self.targets.len();
-        self.targets.retain(|&key, _| keep(HWND(key as _)));
-        let removed = count != self.targets.len();
-        if removed && let Some(device) = &mut self.device {
-            device.retain_targets(|window| self.targets.contains_key(&(window.0 as isize)));
-        }
-        if self.targets.is_empty() {
-            self.release_device();
+    pub fn retain_targets(&mut self, keep: impl FnMut(HWND) -> bool) -> bool {
+        let live = self.live.as_mut();
+        let removed = live.is_some_and(|live| live.retain_targets(keep));
+        // A first window that failed to attach also leaves a device without targets.
+        let live = self.live.as_ref();
+        if live.is_none_or(|live| live.targets.is_empty()) {
+            self.live = None;
             self.activity = activity::Activity::default();
         }
         removed
     }
 
-    /// Releases the device after everything that was made from it, so new chains
-    /// can be made for the same windows.
-    fn release_device(&mut self) {
-        self.outlines = None;
-        self.guides = guides::Guides::default();
-        self.targets.clear();
-        self.device = None;
-    }
-
     pub fn trim(&self) {
-        if let Some(device) = &self.device {
-            device.trim();
+        if let Some(live) = &self.live {
+            live.device.trim();
         }
     }
 
@@ -129,7 +115,7 @@ impl Renderer {
         if size.width == 0 || size.height == 0 {
             return Ok(Frame::Idle);
         }
-        let established = self.device.is_some();
+        let established = self.live.is_some();
         let result = self.draw(window, prepared, size);
         if let Err(error) = &result
             && established
@@ -140,9 +126,10 @@ impl Renderer {
                 DXGI_ERROR_DEVICE_HUNG,
             ]
             .contains(&error.code())
+            && let Some(lost) = self.live.take()
         {
-            let windows: Vec<_> = self.targets.keys().copied().collect();
-            self.release_device();
+            let windows: Vec<_> = lost.targets.keys().copied().collect();
+            drop(lost);
             for window in windows {
                 // SAFETY: Invalidating is asynchronous; retired HWNDs are harmless.
                 // Idle targets also need a frame on the replacement shared device.
@@ -156,10 +143,58 @@ impl Renderer {
     }
 
     fn draw(&mut self, window: HWND, prepared: &Prepared, size: PixelSize) -> Result<Frame> {
-        self.attach(window)?;
+        let live = Live::attach(&mut self.live, window)?;
+        live.draw(&mut self.activity, window, prepared, size)
+    }
+}
+
+impl Live {
+    fn new() -> Result<Self> {
+        Ok(Self {
+            targets: HashMap::new(),
+            outlines: None,
+            guides: guides::Guides::default(),
+            origin: None,
+            meridian: 0.0,
+            device: device::Device::new()?,
+        })
+    }
+
+    /// Makes the device and the window's target, unless they exist.
+    fn attach(slot: &mut Option<Self>, window: HWND) -> Result<&mut Self> {
+        if slot.is_none() {
+            *slot = Some(Self::new()?);
+        }
+        let live = slot.as_mut().unwrap();
+        if let Entry::Vacant(place) = live.targets.entry(window.0 as isize) {
+            let target = Target::new(&live.device)?;
+            live.device.attach(window)?;
+            place.insert(target);
+        }
+        Ok(live)
+    }
+
+    fn retain_targets(&mut self, mut keep: impl FnMut(HWND) -> bool) -> bool {
+        let count = self.targets.len();
+        self.targets.retain(|&key, _| keep(HWND(key as _)));
+        let removed = count != self.targets.len();
+        if removed {
+            self.device
+                .retain_targets(|window| self.targets.contains_key(&(window.0 as isize)));
+        }
+        removed
+    }
+
+    fn draw(
+        &mut self,
+        activity: &mut activity::Activity,
+        window: HWND,
+        prepared: &Prepared,
+        size: PixelSize,
+    ) -> Result<Frame> {
         let key = window.0 as isize;
         let target = self.targets.get_mut(&key).unwrap();
-        let device = self.device.as_mut().unwrap();
+        let device = &mut self.device;
         #[cfg(test)]
         let capture = device
             .observations
@@ -180,9 +215,10 @@ impl Renderer {
         let mut dots = None;
         if drawable {
             let visibility = Visibility::new(prepared);
-            let (sprites, lights_glide) = self.advance(window, prepared, &visibility)?;
+            let (sprites, lights_glide) = self.advance(activity, window, prepared, &visibility)?;
             dots = sprites;
-            redraw = self.prepare_picture(window, prepared, &visibility, size, &mut budget)?;
+            redraw =
+                self.prepare_picture(activity, window, prepared, &visibility, size, &mut budget)?;
             let target = &self.targets[&key];
             budget.pending |= target.stale();
             let picture = target.picture.as_ref().unwrap();
@@ -192,13 +228,13 @@ impl Renderer {
         }
 
         let target = self.targets.get_mut(&key).unwrap();
-        let device = self.device.as_ref().unwrap();
+        let device = &self.device;
         device.begin(prepared.appearance);
         let drawing = (|| -> Result<()> {
             if drawable {
                 let paths = self.outlines.as_ref();
                 let dots = dots.unwrap_or_default();
-                target.draw_map(device, paths, &self.activity, prepared, redraw, &dots)?;
+                target.draw_map(device, paths, activity, prepared, redraw, &dots)?;
             }
             target.texts.draw(device, prepared)
         })();
@@ -260,22 +296,17 @@ impl Renderer {
     /// dots on. Returns the dots, and whether some lights still change.
     fn advance(
         &mut self,
+        activity: &mut activity::Activity,
         window: HWND,
         prepared: &Prepared,
         visibility: &Visibility,
     ) -> Result<(Option<Vec<marks::Sprite>>, bool)> {
-        let device = self.device.as_ref().unwrap();
+        let device = &self.device;
         let routes = &mut self.targets.get_mut(&(window.0 as isize)).unwrap().routes;
         self.guides.sweep();
-        self.activity.accept(&prepared.model);
+        activity.accept(&prepared.model);
         routes.prepare_marks(device)?;
-        routes.arrange(
-            device,
-            &self.activity,
-            prepared,
-            visibility,
-            &mut self.guides,
-        )?;
+        routes.arrange(device, activity, prepared, visibility, &mut self.guides)?;
         let passed = routes.advance(prepared.now);
         // How much of a whole change this frame may show.
         let step = if prepared.glides() {
@@ -285,7 +316,7 @@ impl Renderer {
         };
         let lights_glide = routes.glide_lights(step);
         let dots = match prepared.dots {
-            Some(speed) => routes.dots(&self.activity, prepared, speed, passed, step),
+            Some(speed) => routes.dots(activity, prepared, speed, passed, step),
             None => {
                 routes.stop_dots();
                 None
@@ -298,21 +329,21 @@ impl Renderer {
     /// while the kept picture still shows.
     fn prepare_picture(
         &mut self,
+        activity: &activity::Activity,
         window: HWND,
         prepared: &Prepared,
         visibility: &Visibility,
         size: PixelSize,
         budget: &mut Budget,
     ) -> Result<Option<picture::Drawn>> {
-        let device = self.device.as_ref().unwrap();
+        let device = &self.device;
         let target = self.targets.get_mut(&(window.0 as isize)).unwrap();
         let view = prepared.viewport;
         let moving = prepared.rest.is_some();
         let facts = picture::Facts {
             appearance: prepared.appearance,
-            arrangement: self.activity.arrangement,
-            countries: self
-                .activity
+            arrangement: activity.arrangement,
+            countries: activity
                 .countries
                 .iter()
                 .map(|country| {
@@ -357,7 +388,7 @@ impl Renderer {
         }
         target.routes.prepare(
             device,
-            &self.activity,
+            activity,
             prepared,
             &raster,
             &mut self.guides,

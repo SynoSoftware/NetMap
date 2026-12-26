@@ -24,9 +24,10 @@ pub(crate) struct NativeRendering {
 
 impl Renderer {
     pub(crate) fn native_rendering(&self) -> Option<NativeRendering> {
-        let target = self.targets.values().next()?;
+        let targets = &self.live.as_ref()?.targets;
+        let target = targets.values().next()?;
         let mut value = NativeRendering {
-            targets: self.targets.len(),
+            targets: targets.len(),
             shapes: Vec::new(),
             fills: Vec::new(),
             strokes: Vec::new(),
@@ -44,9 +45,9 @@ impl Renderer {
 
     pub(crate) fn native_image(&self, path: &Path) -> Result<()> {
         let observations = self
-            .device
+            .live
             .as_ref()
-            .and_then(|device| device.observations.as_ref())
+            .and_then(|live| live.device.observations.as_ref())
             .ok_or_else(|| {
                 Error::new(E_FAIL, "Native image requires an observed live map target")
             })?;
@@ -60,11 +61,11 @@ impl Renderer {
     }
 
     pub(crate) fn observe_presentations(&mut self, observations: Rc<Presentations>) -> Result<()> {
-        let device = self
-            .device
+        let live = self
+            .live
             .as_mut()
             .ok_or_else(|| Error::new(E_FAIL, "Native check requires an attached map device"))?;
-        device.observations = Some(observations);
+        live.device.observations = Some(observations);
         Ok(())
     }
 
@@ -75,6 +76,11 @@ impl Renderer {
         };
         renderer.attach(window)?;
         Ok(renderer)
+    }
+
+    pub fn attach(&mut self, window: HWND) -> Result<()> {
+        Live::attach(&mut self.live, window)?;
+        Ok(())
     }
 
     pub fn paint(
