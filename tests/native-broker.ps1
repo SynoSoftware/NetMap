@@ -261,7 +261,14 @@ public static class BrokerWindows {
         return found.ToArray();
     }
     public static void Close(uint pid) {
-        foreach (var window in Windows(pid)) { uint owner; GetWindowThreadProcessId(window, out owner); if (owner == pid) PostMessageW(window, 0x10, UIntPtr.Zero, IntPtr.Zero); }
+        foreach (var window in Windows(pid)) {
+            uint owner;
+            GetWindowThreadProcessId(window, out owner);
+            if (owner != pid) continue;
+            // WM_CLOSE only hides the ordinary window while its icon exists.
+            if (Class(window) == "NetMap.Window") PostMessageW(window, 0x111, (UIntPtr)101, IntPtr.Zero); // WM_COMMAND, IDM_EXIT
+            else PostMessageW(window, 0x10, UIntPtr.Zero, IntPtr.Zero); // WM_CLOSE
+        }
     }
 }
 '@

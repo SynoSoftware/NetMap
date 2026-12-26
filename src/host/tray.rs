@@ -9,21 +9,27 @@ use windows::{
     core::{Error, PCWSTR, Result, w},
 };
 
-/// UI-thread-owned icon. The caller retains the owner HWND until this value is
-/// dropped; Explorer owns only its displayed copy.
+/// The message that Explorer sends to every window after it started: icons that
+/// it showed before are gone. Nothing when Windows can't register it.
+pub(crate) fn taskbar_created() -> Option<u32> {
+    // SAFETY: This registers a process-wide message name, no callback runs.
+    let message = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    (message != 0).then_some(message)
+}
+
+/// The icon in the notification area, which goes when this value is dropped. Its
+/// owner window must live until then.
+///
+/// Every call to the shell can dispatch messages that other threads sent, so no
+/// caller holds a borrow across one.
 pub(crate) struct Tray {
     data: NOTIFYICONDATAW,
-    taskbar_created: u32,
 }
 
 impl Tray {
     pub(crate) fn new(owner: HWND, callback: u32) -> Result<Self> {
-        // SAFETY: This registers a process-wide message name, no callback runs.
-        let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
-        if taskbar_created == 0 {
-            return Err(Error::from_thread());
-        }
-        // SAFETY: The icon is this module's resource, and Tray destroys the copy.
+        // SAFETY: The icon is this module's resource. The Tray destroys this copy,
+        // or this function does when it makes none.
         let icon = unsafe {
             LoadIconMetric(
                 Some(GetModuleHandleW(None)?.into()),
@@ -31,46 +37,32 @@ impl Tray {
                 LIM_SMALL,
             )?
         };
-        let mut tray = Self {
-            data: NOTIFYICONDATAW {
-                cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-                hWnd: owner,
-                uID: 1,
-                uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP,
-                uCallbackMessage: callback,
-                hIcon: icon,
-                ..Default::default()
-            },
-            taskbar_created,
+        let mut data = NOTIFYICONDATAW {
+            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: owner,
+            uID: 1,
+            uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP | NIF_SHOWTIP,
+            uCallbackMessage: callback,
+            hIcon: icon,
+            ..Default::default()
         };
-        text(&mut tray.data.szTip, "NetMap");
-        tray.readd()?;
-        Ok(tray)
-    }
-
-    pub(crate) fn taskbar_created(&self) -> u32 {
-        self.taskbar_created
-    }
-
-    /// Call after TaskbarCreated: Explorer has discarded the previous icon.
-    pub(crate) fn readd(&self) -> Result<()> {
-        // SAFETY: The callback HWND and our HICON outlive this record.
-        unsafe {
-            if !Shell_NotifyIconW(NIM_ADD, &self.data).as_bool() {
-                return Err(failed(
-                    "Windows could not add NetMap to the notification area",
-                ));
+        text(&mut data.szTip, "NetMap");
+        // Only an icon that Windows accepted becomes a Tray, because dropping one
+        // deletes the icon that this window has now.
+        if let Err(error) = add(&data) {
+            // SAFETY: Nothing else uses this copy.
+            unsafe {
+                let _ = DestroyIcon(icon);
             }
-            let mut version = self.data;
-            version.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-            if !Shell_NotifyIconW(NIM_SETVERSION, &version).as_bool() {
-                let _ = Shell_NotifyIconW(NIM_DELETE, &self.data);
-                return Err(failed(
-                    "Windows could not initialize NetMap's notification icon",
-                ));
-            }
+            return Err(error);
         }
-        Ok(())
+        Ok(Self { data })
+    }
+
+    /// Shows the icon again after Explorer lost it. Windows refuses this while
+    /// the icon is still there.
+    pub(crate) fn readd(&self) -> Result<()> {
+        add(&self.data)
     }
 
     /// Shows what went wrong as the title. The text below it says why, and on
@@ -91,13 +83,33 @@ impl Tray {
 
 impl Drop for Tray {
     fn drop(&mut self) {
-        // SAFETY: Delete only the icon identified by our owner HWND and ID.
-        // Host drops Tray before destroying that HWND. Nothing else uses HICON.
+        // SAFETY: Delete only the icon identified by our owner HWND and ID, which
+        // is still valid here. Nothing else uses HICON.
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.data);
             let _ = DestroyIcon(self.data.hIcon);
         }
     }
+}
+
+fn add(data: &NOTIFYICONDATAW) -> Result<()> {
+    // SAFETY: The callback HWND and the HICON outlive both calls.
+    unsafe {
+        if !Shell_NotifyIconW(NIM_ADD, data).as_bool() {
+            return Err(failed(
+                "Windows could not add NetMap to the notification area",
+            ));
+        }
+        let mut version = *data;
+        version.Anonymous.uVersion = NOTIFYICON_VERSION_4;
+        if !Shell_NotifyIconW(NIM_SETVERSION, &version).as_bool() {
+            let _ = Shell_NotifyIconW(NIM_DELETE, data);
+            return Err(failed(
+                "Windows could not initialize NetMap's notification icon",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn text<const N: usize>(destination: &mut [u16; N], value: &str) {

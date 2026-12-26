@@ -77,7 +77,8 @@ struct Host {
     opens: bool,
     failure: RefCell<Option<Error>>,
     hosting_preferences: RefCell<Option<(bool, Vec<String>)>>,
-    exit_requested: Cell<bool>,
+    /// Whether NetMap ends now, so it opens its map for nobody.
+    ending: Cell<bool>,
     background_requested: Cell<bool>,
     /// What the window's frame and the card were last made for: the map's
     /// appearance, whether the map moves, and whether Windows shows transparency.
@@ -95,7 +96,9 @@ struct Host {
     may_measure: Cell<bool>,
     /// The maps behind the icons, with the main display's first.
     desktops: RefCell<Vec<desktop::Attached>>,
-    tray: OnceCell<tray::Tray>,
+    /// Nothing while Explorer refuses the icon.
+    tray: RefCell<Option<Rc<tray::Tray>>>,
+    taskbar_created: Option<u32>,
 }
 
 /// `opens` shows the map in its window first, also when it is the background.
@@ -120,7 +123,7 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
         opens,
         failure: RefCell::new(None),
         hosting_preferences: RefCell::new(None),
-        exit_requested: Cell::new(false),
+        ending: Cell::new(false),
         background_requested: Cell::new(false),
         frame: Cell::new(None),
         hotkey: Default::default(),
@@ -130,7 +133,9 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
         menu: Cell::default(),
         may_measure: Cell::new(false),
         desktops: RefCell::default(),
-        tray: OnceCell::new(),
+        tray: RefCell::default(),
+        // Known before the window exists, so that no start of Explorer is missed.
+        taskbar_created: tray::taskbar_created(),
     });
     // SAFETY: All classes use the same stable Box address. The Box outlives
     // every HWND and callback; NCDESTROY removes each native pointer first.
@@ -251,7 +256,6 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
             Ok(())
         })();
         if let Err(error) = initialization {
-            host.app.cancel_work();
             let _ = DestroyWindow(window);
             return Err(error);
         }
@@ -274,7 +278,6 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
         }
-        host.app.cancel_work();
         if !host.window.get().is_invalid() {
             let _ = DestroyWindow(host.window.get());
         }
@@ -685,11 +688,16 @@ impl Host {
             return;
         }
         self.failure.replace(Some(error));
-        self.app.cancel_work();
         if !self.window.get().is_invalid() {
-            // SAFETY: Close is posted, after borrows end, only to our live window.
+            // Posted, because callers can hold borrows.
+            // SAFETY: Posts only to our own live window.
             unsafe {
-                let _ = PostMessageW(Some(self.window.get()), WM_CLOSE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(
+                    Some(self.window.get()),
+                    WM_COMMAND,
+                    WPARAM(usize::from(ids::IDM_EXIT)),
+                    LPARAM(0),
+                );
             }
         }
     }
@@ -796,11 +804,7 @@ unsafe extern "system" fn main_proc(
                 return LRESULT(0);
             }
             WM_COMMAND if (wparam.0 & 0xffff) == usize::from(ids::IDM_EXIT) => {
-                host.exit_requested.set(true);
-                // SAFETY: Close is routed through the window's ordinary lifetime.
-                unsafe {
-                    let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
-                }
+                host.end();
                 return LRESULT(0);
             }
             WM_SYSCOLORCHANGE | WM_THEMECHANGED | WM_SETTINGCHANGE => {
@@ -887,28 +891,16 @@ unsafe extern "system" fn main_proc(
                 return LRESULT(0);
             }
             WM_CLOSE => {
-                // Only Exit stops NetMap while its icon can open the map again.
-                if host.tray.get().is_some()
-                    && !host.exit_requested.get()
-                    && host.failure.borrow().is_none()
-                {
-                    host.close_map();
-                    return LRESULT(0);
-                }
-                host.leave_desktop();
-                host.save_window_placement();
-                host.app.set_presentation(None);
-                host.app.cancel_work();
-                // SAFETY: Only this application's main window is destroyed.
-                unsafe {
-                    let _ = DestroyWindow(window);
-                }
+                host.close_map();
                 return LRESULT(0);
             }
             WM_ENDSESSION if wparam.0 != 0 => {
                 // Windows can end this process as soon as this returns.
                 host.leave_desktop();
                 host.save_window_placement();
+                // Windows would show the icon of an ended process until the
+                // pointer comes over it.
+                host.tray.take();
                 // The drawing holds facts that the workers wait to free.
                 host.app.map.detach();
                 host.app.finish();
@@ -919,6 +911,8 @@ unsafe extern "system" fn main_proc(
                 host.activity.take();
                 host.app.set_presentation(None);
                 host.app.cancel_work();
+                // The icon belongs to this window, which is still valid here.
+                host.tray.take();
                 // SAFETY: Only the main presentation ends this UI message loop.
                 unsafe {
                     PostQuitMessage(0);
@@ -950,7 +944,7 @@ unsafe extern "system" fn main_proc(
                 return LRESULT(0);
             }
             instance::OPEN_REQUEST => {
-                if host.exit_requested.get() || host.failure.borrow().is_some() {
+                if host.ending.get() || host.failure.borrow().is_some() {
                     return LRESULT(0);
                 }
                 // Posted, because this request can arrive inside another call.
@@ -976,11 +970,7 @@ unsafe extern "system" fn main_proc(
                     host.recover_desktop();
                 }
             }
-            _ if host
-                .tray
-                .get()
-                .is_some_and(|tray| message == tray.taskbar_created()) =>
-            {
+            _ if host.taskbar_created == Some(message) => {
                 host.recover_desktop();
                 return LRESULT(0);
             }

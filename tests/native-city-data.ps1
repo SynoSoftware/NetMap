@@ -90,7 +90,7 @@ function Wait-Proof([scriptblock] $Condition, [string] $Failure, [int] $Seconds 
     throw "$Failure Last status: $([CityProof]::Text($status))"
 }
 function Stop-Proof {
-    if ([CityProof]::Owned($window)) { [void][CityProof]::PostMessageW($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
+    if ([CityProof]::Owned($window)) { [void][CityProof]::PostMessageW($window, 0x111, [IntPtr]101, [IntPtr]::Zero) }
     if (-not $process.WaitForExit(6000)) { throw 'Owned process did not close.' }
     if ($process.ExitCode -ne 0) { throw "Owned process exit code: $($process.ExitCode)" }
     $process.Dispose()
@@ -140,7 +140,7 @@ try {
 finally {
     if ($null -ne $process) {
         if (-not $process.HasExited) {
-            if ([CityProof]::Owned($window)) { [void][CityProof]::PostMessageW($window, 0x10, [IntPtr]::Zero, [IntPtr]::Zero) }
+            if ([CityProof]::Owned($window)) { [void][CityProof]::PostMessageW($window, 0x111, [IntPtr]101, [IntPtr]::Zero) }
             if (-not $process.WaitForExit(6000)) { $process.Kill(); $process.WaitForExit() }
         }
         $process.Dispose()

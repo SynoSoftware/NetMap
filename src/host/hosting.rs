@@ -52,12 +52,9 @@ impl Host {
             self.end_moving();
             return;
         }
-        if self.tray.get().is_none() {
-            // Nothing could open a hidden window again, so this ends NetMap.
-            // SAFETY: Posts only to our own window.
-            unsafe {
-                let _ = PostMessageW(Some(self.window.get()), WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
+        if self.tray().is_none() {
+            // Nothing could open a hidden window again.
+            self.end();
             return;
         }
         self.stop_choosing();
@@ -74,11 +71,31 @@ impl Host {
         self.refresh_activity();
     }
 
-    /// Shows the icon that opens the map and its menu.
+    /// Ends NetMap.
+    pub(super) fn end(&self) {
+        self.ending.set(true);
+        self.leave_desktop();
+        self.save_window_placement();
+        // SAFETY: Destroys only our own window, with no borrow held. WM_DESTROY
+        // releases what belongs to it.
+        unsafe {
+            let _ = DestroyWindow(self.window.get());
+        }
+    }
+
+    /// The icon, without a borrow that a call to the shell could meet again.
+    fn tray(&self) -> Option<Rc<tray::Tray>> {
+        self.tray.borrow().clone()
+    }
+
+    /// Shows the icon that opens the map and its menu, also after Explorer lost
+    /// it. An icon that Windows refuses to add again can still be there.
     pub(super) fn show_tray(&self) -> Result<()> {
-        let _ = self
-            .tray
-            .set(tray::Tray::new(self.window.get(), TRAY_MESSAGE)?);
+        if let Some(tray) = self.tray() {
+            return tray.readd();
+        }
+        let tray = tray::Tray::new(self.window.get(), TRAY_MESSAGE)?;
+        self.tray.replace(Some(Rc::new(tray)));
         Ok(())
     }
 
@@ -163,7 +180,7 @@ impl Host {
             return;
         }
         // Without its icon, a map on the desktop could not be opened or ended.
-        if self.tray.get().is_none()
+        if self.tray().is_none()
             && let Err(error) = self.show_tray()
         {
             self.desktop_failed(&error.to_string());
@@ -379,9 +396,7 @@ impl Host {
     }
 
     pub(super) fn recover_desktop(&self) {
-        if let Some(tray) = self.tray.get() {
-            let _ = tray.readd();
-        }
+        let _ = self.show_tray();
         self.leave_desktop();
         if self.background_enabled() {
             // Also after NetMap gave up: a new Explorer can accept the map.
@@ -551,7 +566,7 @@ impl Host {
 
     /// Tells the person once about each thing that went wrong.
     pub(super) fn report_problems(&self) {
-        if let Some(tray) = self.tray.get() {
+        if let Some(tray) = self.tray() {
             for problem in self.app.take_problems() {
                 let _ = tray.error(problem.title, &problem.text);
             }
@@ -559,7 +574,7 @@ impl Host {
     }
 
     pub(super) fn hosting_error(&self, title: &str, message: &str) {
-        if let Some(tray) = self.tray.get() {
+        if let Some(tray) = self.tray() {
             let _ = tray.error(title, message);
         }
     }

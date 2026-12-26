@@ -45,7 +45,7 @@ pub(super) fn exercise(host: &Host) -> Result<()> {
     let window = host.window.get();
     let result = journey(host, window);
     // SAFETY: Only this fixture's timer/window are touched, on their UI thread.
-    // A successful real WM_CLOSE has already destroyed both; never destroy null.
+    // A successful real Exit has already destroyed both; never destroy null.
     unsafe {
         if IsWindow(Some(window)).as_bool() {
             let _ = KillTimer(Some(window), TIMER);
@@ -97,10 +97,15 @@ fn journey(host: &Host, window: HWND) -> Result<()> {
         "close_requested",
         &format!("\"window\":{}", window.0 as usize),
     );
-    // SAFETY: Numeric close to this check's exact owned main HWND. Production
-    // WM_CLOSE performs cancellation and destruction; this fixture does neither.
+    // SAFETY: Exit command to this check's exact owned main HWND. Production
+    // code performs cancellation and destruction; this fixture does neither.
     unsafe {
-        PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0))?;
+        PostMessageW(
+            Some(window),
+            WM_COMMAND,
+            WPARAM(usize::from(ids::IDM_EXIT)),
+            LPARAM(0),
+        )?;
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -124,7 +129,7 @@ fn journey(host: &Host, window: HWND) -> Result<()> {
         }
         require(
             Instant::now() < deadline,
-            "WM_CLOSE did not remove the owned Host HWND",
+            "Exit did not remove the owned Host HWND",
         )?;
         next_message(host, true)?;
     }
@@ -133,7 +138,7 @@ fn journey(host: &Host, window: HWND) -> Result<()> {
 fn next_message(host: &Host, closing: bool) -> Result<()> {
     let mut message = MSG::default();
     // SAFETY: Ordinary UI-thread message wait, bounded by the owned timer until
-    // WM_CLOSE destroys it. Preserve WM_QUIT for the outer production Host loop.
+    // Exit destroys it. Preserve WM_QUIT for the outer production Host loop.
     unsafe {
         let result = GetMessageW(&mut message, None, 0, 0).0;
         if result == 0 {

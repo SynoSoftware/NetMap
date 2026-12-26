@@ -84,7 +84,7 @@ pub(super) fn exercise(host: &Host) -> Result<()> {
         return result;
     }
     // SAFETY: Destroy only this fixture's still-live ordinary Host. Fallback
-    // success already used production WM_CLOSE and retains its install gate.
+    // success already used production Exit and retains its install gate.
     let cleanup = unsafe { DestroyWindow(window) };
     result.and(cleanup)
 }
@@ -204,9 +204,14 @@ fn fallback(host: &Host, version: u64) -> Result<()> {
         "close_requested",
         &format!("\"window\":{}", window.0 as usize),
     );
-    // SAFETY: Close only the exact owned ordinary Host using its actual handler.
+    // SAFETY: Ends only the exact owned ordinary Host using its actual handler.
     unsafe {
-        PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0))?;
+        PostMessageW(
+            Some(window),
+            WM_COMMAND,
+            WPARAM(usize::from(ids::IDM_EXIT)),
+            LPARAM(0),
+        )?;
     }
     wait_for(host, || {
         // SAFETY: Native lifetime query of the exact HWND captured before close.
