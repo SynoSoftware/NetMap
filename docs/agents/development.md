@@ -10,7 +10,7 @@ criteria. [Architecture](architecture.md) owns structure and lifetimes;
 The integrated map, collection and hosting implementations are present.
 The steps below define required results, not evidence of completion; consult the
 [current acceptance checkpoint](../plans/rust-map.md#current-acceptance-checkpoint-2026-10-24)
-before repeating earlier work. Use the [current build commands](../../README.md#build-and-check)
+before repeating earlier work. Use the [current build commands](../BUILDING.md#build-and-check)
 and the existing scripts for checks and packages.
 
 ## Code, names and comments

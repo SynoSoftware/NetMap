@@ -1,188 +1,64 @@
+<div align="center">
+
+<img src="resources/netmap.svg" width="96" alt="">
+
 # NetMap
 
-A lightweight native Windows app that visualizes your PC's TCP/UDP connections
-and live traffic on a world map, with desktop background and screensaver modes.
-Built in Rust with Win32, porting TinyTorrent2's map without its UI framework.
-**Current state: both stages implemented; acceptance remains open.**
-The map opens in a window, and can also be the desktop background, behind the
-icons. The tray icon's menu holds every command: open the map in a window, move it
-on the desktop, choose its displays, let dots move along the lines, choose the
-theme, show how busy the processor is, show traffic for each connection, update
-the city data, change the shortcut that moves the map, and Exit.
-While the map is the desktop background, the installed NetMap starts with
-Windows, straight behind the icons. When the person starts it, the map also opens
-in its window. Both show the same map, and closing the window leaves the desktop
-as it is.
-NetMap ships country data and downloads city data (about 60 MB, from DB-IP) when
-it has none. Until then the map shows countries. When DB-IP has newer data, the
-menu enables Update city data.
-Arcs lead from this PC to the places it talks to. A thicker arc carries more
-traffic; its color shows whether this PC mostly receives or sends. The speeds and
-the connection and country counts stand in the corner.
+**See where in the world your PC connects, live.**
 
-The window has no bars or buttons. Drag moves the window while the whole world
-shows, and otherwise pans; Shift+Drag always moves the window. The wheel zooms
-around the pointer, and in small steps with Ctrl. Plus/Minus zoom, Ctrl+Arrow pans
-and Ctrl+0 fits. A corner shows help for what the person does. Pointing at a place,
-or the arrow keys, shows its facts. Esc closes the window. The map follows
-Windows' light or dark colors, High Contrast and reduced motion.
+A free, open-source map of your internet traffic, in a window or as your desktop background.
 
-Preferences live in `%LOCALAPPDATA%/NetMap/preferences.txt`. The same executable is
-packaged as `netmap.scr` with `/s`, `/p` and `/c` launch paths; the saver has no
-settings of its own.
+[![Latest release](https://img.shields.io/github/v/release/SynoSoftware/NetMap)](https://github.com/SynoSoftware/NetMap/releases/latest)
+[![CI](https://github.com/SynoSoftware/NetMap/actions/workflows/ci.yml/badge.svg)](https://github.com/SynoSoftware/NetMap/actions/workflows/ci.yml)
+[![License: MPL 2.0](https://img.shields.io/badge/license-MPL%202.0-blue.svg)](LICENSE)
 
-Whole-PC traffic collection requires Windows tracing rights. Explicitly choosing
-the capture command requests elevation for the same collector in a separate
-process; ordinary viewers subscribe through a restricted read-only local pipe.
-Setup asks whether NetMap may run as administrator. If it may, the installed
-NetMap starts that process through a scheduled task and shows no prompt. Otherwise
-Windows asks only when the person selects **Show traffic for each connection** in
-the menu. Without tracing rights or a broker, NetMap shows TCP connections, and only
-the total speeds, which it reads from the network adapters. Controlled production ETW and authenticated broker
-source-replacement checks pass under their recorded scopes. Complete Windows
-hosting, visual/performance and resource acceptance remains open; see the
-[current acceptance checkpoint](docs/plans/rust-map.md#current-acceptance-checkpoint-2026-10-24)
-and [collection evidence](docs/verification/connections.md).
+### [Download NetMap for Windows](https://github.com/SynoSoftware/NetMap/releases/latest)
 
-The build has one Cargo package, native `windows` bindings and the small
-`windows-numerics` value types, with default features disabled and only used
-Win32 API features enabled.
-Local MMDB decoding uses `maxminddb`/`memmap2`; streamed gzip decoding uses
-`flate2`'s Rust backend. HTTP uses native WinHTTP with asynchronous cancellation
-on registered workers.
-Resources compile at build time. There is no UI framework, WebView or async
-runtime. Release builds use thin LTO, one codegen
-unit and stripped debug information. The x64 target statically links the C
-runtime so installation needs no separate Visual C++ redistributable. Final
-memory/CPU/GPU acceptance still needs
-the complete renderer/collector measurements defined in the plan.
+Windows 10 (version 1809 or later) and Windows 11 · Intel or AMD, 64-bit
 
-## Prerequisites
+![The NetMap window: lines lead from one PC to cities around the world, with the speeds and the number of connections and countries in the corner](docs/images/map.png)
 
-- Windows 10 version 1809 or later, or Windows 11, x64.
-- Rust through rustup; `rust-toolchain.toml` pins the toolchain, rustfmt and Clippy.
-- Visual Studio Build Tools with Desktop development with C++ and a Windows SDK
-  (MSVC linker, resource compiler and headers).
-- PowerShell 7 for the scripts.
-- Inno Setup 7 for installer compilation only.
+</div>
 
-No global PATH edits or administrator session are needed for compilation. Cargo
-and the resource helper discover the installed MSVC/SDK tools. The first build
-may download the pinned Rust toolchain and locked crates.
+## Why you'll like it
 
-## Build and check
+- **See who your PC talks to.** Lines lead from your PC to the cities it connects to. Point at a city for its details.
+- **Spot heavy traffic at a glance.** A thicker line carries more traffic. Its color shows whether you mostly receive or send.
+- **Keep it in sight.** Put the map behind your desktop icons, on any of your screens. Your icons and clicks work as always.
+- **Know your speed.** The corner shows your download and upload speed, and how many connections and countries there are now.
+- **Make it yours.** Let dots move along the lines, and choose a light or dark theme.
 
-Run from the project root (the scripts also work from other working directories):
+## Install
 
-```powershell
-pwsh -File .\scripts\build.ps1
-pwsh -File .\scripts\build.ps1 -Configuration Release
-pwsh -File .\scripts\check.ps1
-```
+1. Download the **Setup.exe** file from the [latest release](https://github.com/SynoSoftware/NetMap/releases/latest).
+2. Run it. The installer isn't signed yet, so Windows may warn you. To continue, select **More info**, then **Run anyway**.
+3. Make two choices, then select **Install**:
 
-GitHub can do the build and the checks instead, which leaves this PC free:
+| Choice in Setup | What it does |
+| --- | --- |
+| **Use as desktop background** | Shows the map behind your icons, each time you sign in. |
+| **Show traffic for each connection** | Runs as administrator to measure each connection. Without it, you still see your total speed. |
 
-```powershell
-pwsh -File .\scripts\github.ps1 -DryRun
-pwsh -File .\scripts\github.ps1 -Add <new files>
-```
+The map shows countries at once. Cities follow when the city data (about 60 MB) has downloaded by itself.
 
-It sends the working tree to the branch `work`, waits for the result and puts the
-program and its installer in `artifacts\github`. The branch holds the source of
-that installer until the owner approves it for `main` and a release. The repository is public, so what it
-sends is public too. Name each new untracked file with `-Add`; `-DryRun` lists
-them and sends nothing.
+## Use the map
 
-Build copies available runtime assets beside the executable and prints its path.
-Scripts use `--locked` and the x64 MSVC target;
-Cargo.toml/Cargo.lock own dependencies and `scripts/common.ps1` owns the scripted
-target. `.cargo/config.toml` makes it Cargo's default target too, so direct
-Cargo commands reuse the scripts' build. `CARGO_TARGET_DIR` is respected
-through Cargo metadata. Direct Cargo use:
+| To | Do this |
+| --- | --- |
+| Zoom | Scroll, or hold <kbd>Ctrl</kbd> for small steps |
+| Move around the map | Drag while zoomed in |
+| Move the window | <kbd>Shift</kbd> + drag |
+| See the whole world | <kbd>Ctrl</kbd> + <kbd>0</kbd> |
+| Close the window | <kbd>Esc</kbd> |
+| Open the map again | Double-click the NetMap icon on the taskbar |
+| Change anything else | Right-click the NetMap icon on the taskbar |
 
-```powershell
-cargo build --locked --target x86_64-pc-windows-msvc
-cargo fmt --all --check
-cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings
-cargo test --locked --all-targets --target x86_64-pc-windows-msvc
-```
+## Your privacy
 
-Direct Cargo builds do not copy assets. Run with `--assets <directory>` to use
-the repository's `assets` directory. Pure geography and viewport tests live
-beside their owners; passing them is not map or collection acceptance.
+NetMap looks up locations on your PC and doesn't upload your connections. It contacts two services: [ipify](https://www.ipify.org) to learn your public address, which places your PC on the map, and [DB-IP](https://db-ip.com) to download the city data.
 
-The hand-run script `native-city-data` below `tests/` still presses controls that
-NetMap no longer has, so it fails until someone adapts it.
+## More
 
-The city-data check uses a new temporary profile, downloads roughly 60 MiB from
-DB-IP, checks cancellation/installation/restart and retains the resulting data
-as evidence:
+[What's new](docs/WHATS-NEW.md) · [Report a problem](https://github.com/SynoSoftware/NetMap/issues) · [Build from source](docs/BUILDING.md)
 
-```powershell
-pwsh -File .\tests\native-city-data.ps1 -Executable <built-netmap.exe> -ProfileDirectory <new-temporary-directory>
-```
-
-See [Stage 2 evidence](docs/verification/stage2.md) for the remaining attended,
-elevated and resource acceptance work.
-
-The native integration fixture uses controlled accepted observations through the
-real Host/map owners. It also launches an owned full-screen saver briefly
-to verify actual foreground drawing suspension:
-
-```powershell
-cargo test --locked --release --target x86_64-pc-windows-msvc --no-run
-pwsh -File .\tests\native-host-integration.ps1 -TestExecutable <built-test.exe> -Application <built-netmap.exe> -EvidenceDirectory <new-output-directory>
-```
-
-Use the test executable reported by Cargo. This ordinary-token check has bounded
-process cleanup and runs no installation, UAC or physical-input operation. Its
-fixture code is absent from the product binary; live collector/MMDB and resource
-acceptance remain separate checks.
-
-Resource checks reuse the exported source facts and destination manifests:
-
-```powershell
-pwsh -File .\tests\native-map-resources.ps1 -Executable <built-test.exe> -ReferenceDirectory <source-capture-directory> -EvidenceDirectory <new-output-directory> -Offscreen -NativeOnly
-```
-
-`-NativeOnly` measures native resource lifetimes without comparing source
-performance. It retains a failed source run's diagnostics and still requires
-complete input/destination manifests. Omit it for matched comparisons, which
-require the complete successful reference matrix. Off-screen checks do not
-establish physical input, scanout or on-screen resource equivalence.
-
-## Package and installer
-
-```powershell
-pwsh -File .\scripts\package.ps1 -Scaffold
-pwsh -File .\scripts\installer.ps1 -Scaffold
-```
-
-Each command builds Release and creates a unique output directory under
-`artifacts/packages/`. Package produces an executable/notices folder and ZIP;
-installer also compiles an unsigned Inno Setup executable from that exact folder.
-It does not launch the installer or alter the running application.
-
-Once the documented [runtime assets](assets/README.md) are ready, omit
-`-Scaffold` to require and package them. Scaffold packages are development-only;
-neither package mode certifies completion of the planned product. The
-[installer folder](installer/README.md) owns setup sources and installation scope.
-
-## Project documents
-
-- [Product and stage requirements](docs/plans/rust-map.md)
-- [Settings content tree and Goz source map](docs/plans/settings.md)
-- [Architecture and intended project tree](docs/agents/architecture.md)
-- [Implementation order and verification](docs/agents/development.md)
-- [Porting source and optimization requirements](docs/agents/porting.md)
-- [Domain vocabulary](CONTEXT.md)
-- [Observed scaffold checks and memory](docs/verification/scaffold.md)
-
-Create the planned modules as their responsibilities are implemented; the
-scaffold does not add empty feature files or a second authority for their rules.
-The sibling TinyTorrent2 checkout remains a read-only reference.
-
-## Licence
-
-NetMap is under the Mozilla Public License 2.0. [LICENSE](LICENSE) holds its text.
-The notices of the code and data of others are in [installer/notices](installer/notices).
+NetMap is under the [Mozilla Public License 2.0](LICENSE). IP geolocation by [DB-IP](https://db-ip.com), and map data from [Natural Earth](https://www.naturalearthdata.com). See all [notices](installer/notices).

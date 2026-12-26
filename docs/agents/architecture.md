@@ -61,7 +61,7 @@ native, state or resource responsibilities without creating another public inter
 NetMap/
 |-- AGENTS.md
 |-- CONTEXT.md                    # Domain glossary
-|-- README.md                     # Setup, build and run instructions
+|-- README.md                     # What NetMap does, and how to install and use it
 |-- .gitignore                    # Generated outputs and local data
 |-- .gitattributes                # Repository text normalization
 |-- .cargo/
@@ -160,6 +160,8 @@ NetMap/
     |   |-- porting.md            # Reference source and required porting mechanisms
     |   |-- development.md        # Code rules, implementation order and verification
     |   `-- whats-new.md          # How to write the release notes
+    |-- BUILDING.md               # Build, check and package instructions
+    |-- images/                   # Pictures in README.md
     |-- WHATS-NEW.md              # Release notes, one entry for each version
     `-- plans/
         |-- rust-map.md           # Map and product specification
@@ -171,7 +173,7 @@ City data, saved settings and download temporaries follow the
 [distribution contract](../plans/rust-map.md#distribution-and-saved-data)
 and are not source-tree assets. Cargo's `target/` and an `artifacts/` directory
 for generated captures, measurements and packages are ignored build outputs.
-The [build instructions](../../README.md) describe the implemented scaffold and
+The [build instructions](../BUILDING.md) describe the implemented scaffold and
 commands. [Installer sources](../../installer/README.md) live in this repository;
 generated setup files live under artifacts, not beside their sources. Cargo is
 the version authority for executable resources, packages and setup. The
