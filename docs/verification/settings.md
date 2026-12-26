@@ -102,9 +102,9 @@ recover the previous accepted snapshot even if the new canonical file exists.
 Accepted writes continue after dialog cancellation; process finalization retains
 the existing bounded cleanup policy. A non-waiting exclusive open of the empty
 `preferences.lock` file serializes other NetMap processes too. A contending
-process gets a retryable error. Both startup reads and saves acquire this lock,
-and a save reads the current disk snapshot before preparing rollback. This
-prevents a reader from observing the replacement before rollback removal.
+process gets a retryable error. A save reads the current disk snapshot under this
+lock before preparing rollback. A read takes no lock: it prefers the rollback file,
+so it never observes the replacement before rollback removal.
 Native handle lifetime releases the
 lock even after a crash; the file's continued existence never means locked.
 

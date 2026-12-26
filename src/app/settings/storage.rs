@@ -1,5 +1,8 @@
 use super::{Detail, Preferences, Theme};
-use crate::map::{DotSpeed, Dots};
+use crate::{
+    app::storage::{File, read},
+    map::{DotSpeed, Dots},
+};
 use std::{io, path::Path};
 
 /// Stands between the names of displays, which cannot hold it.
@@ -130,17 +133,7 @@ fn decode(text: &str) -> io::Result<Preferences> {
 // crash or a partially failed native rename. Never infer success from the new
 // canonical file alone while that recovery record still exists.
 pub fn load(directory: &Path) -> io::Result<Preferences> {
-    read_current(&crate::app::storage::File::open(directory, "preferences")?)
-}
-
-/// For the collector. It has administrator rights, so in the person's own folder
-/// it must only read: another program could turn a write there against Windows.
-pub fn peek(directory: &Path) -> io::Result<Preferences> {
-    crate::app::storage::File::peek(directory, "preferences").and_then(|text| decode(&text))
-}
-
-fn read_current(file: &crate::app::storage::File<'_>) -> io::Result<Preferences> {
-    match file.read() {
+    match read(directory, "preferences") {
         Ok(text) => decode(&text),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Preferences::default()),
         Err(error) => Err(error),
@@ -157,8 +150,8 @@ pub fn change(
     // Another NetMap process must not interleave this small transaction. An
     // exclusive non-waiting open gives it a retryable error. The empty file
     // persists; the native handle owns the lock and cannot leave a stale lock.
-    let file = crate::app::storage::File::open(directory, "preferences")?;
-    let previous = match read_current(&file) {
+    let file = File::open(directory, "preferences")?;
+    let previous = match load(directory) {
         Ok(previous) => previous,
         Err(error) if error.kind() == io::ErrorKind::InvalidData => Preferences::default(),
         Err(error) => return Err(error),
@@ -259,7 +252,6 @@ mod tests {
         // Even a new canonical file cannot win before rollback removal.
         fs::write(directory.join(FILE_NAME), encode(&desired)).unwrap();
         assert_eq!(load(&directory).unwrap(), previous);
-        assert_eq!(peek(&directory).unwrap(), previous);
         assert_eq!(save(&desired).unwrap(), desired);
         assert_eq!(load(&directory).unwrap(), desired);
         assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
@@ -269,10 +261,10 @@ mod tests {
             .open(directory.join(LOCK))
             .unwrap();
         assert!(save(&previous).is_err());
-        assert!(load(&directory).is_err());
+        // Another NetMap that saves does not keep this one from reading.
+        assert_eq!(load(&directory).unwrap(), desired);
         assert!(!directory.join(ROLLBACK).exists());
         drop(lock);
-        assert_eq!(load(&directory).unwrap(), desired);
         // Only damaged contents give way to the defaults.
         fs::write(directory.join(FILE_NAME), "damaged").unwrap();
         change(&directory, |saved| {

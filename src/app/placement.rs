@@ -1,3 +1,4 @@
+use super::storage::{File, read};
 use crate::{
     geography::Point,
     map::{View, viewport::MAX_ZOOM},
@@ -113,8 +114,7 @@ pub(super) enum Restore {
 }
 
 pub(super) fn load(directory: &Path) -> io::Result<Option<Placement>> {
-    let file = super::storage::File::open(directory, "window")?;
-    match file.read() {
+    match read(directory, "window") {
         Ok(text) => Placement::decode(&text).map(Some),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
@@ -122,8 +122,8 @@ pub(super) fn load(directory: &Path) -> io::Result<Option<Placement>> {
 }
 
 pub(super) fn save(directory: &Path, desired: Placement) -> io::Result<()> {
-    let file = super::storage::File::open(directory, "window")?;
-    let previous = match file.read() {
+    let file = File::open(directory, "window")?;
+    let previous = match read(directory, "window") {
         Ok(text) => Placement::decode(&text).unwrap_or(desired),
         Err(error)
             if matches!(

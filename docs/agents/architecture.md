@@ -533,8 +533,8 @@ the next start restores.
 Close captures placement before retiring the presentation and submits its final
 write through Work. Preferences and placement use separate files/locks through
 one application storage implementation, preserving existing preference recovery
-names and semantics. The collector reads preferences without the lock and by the
-same rule: a rollback file wins. No file operation or worker wait runs on the UI
+names and semantics. A read takes no lock and creates nothing; a rollback file
+wins. No file operation or worker wait runs on the UI
 thread. The read accepts the earlier formats and skips the process pane that they
 hold. The line for a maximized window stays in the placement file and is ignored.
 

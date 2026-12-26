@@ -35,20 +35,6 @@ impl<'a> File<'a> {
         })
     }
 
-    pub fn read(&self) -> io::Result<String> {
-        Self::peek(self.directory, self.name)
-    }
-
-    /// Reads without the lock, and so without creating or writing anything.
-    pub fn peek(directory: &Path, name: &str) -> io::Result<String> {
-        match read(&directory.join(format!("{name}.rollback"))) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                read(&directory.join(format!("{name}.txt")))
-            }
-            result => result,
-        }
-    }
-
     pub fn commit(&self, previous: &str, desired: &str) -> io::Result<()> {
         let candidate = Temporary::write(self.directory, self.name, desired)?;
         let rollback = self.directory.join(format!("{}.rollback", self.name));
@@ -58,7 +44,19 @@ impl<'a> File<'a> {
     }
 }
 
-fn read(path: &Path) -> io::Result<String> {
+/// What the file holds now. This neither locks nor creates anything. The collector
+/// has administrator rights, so in the person's own folder it must only read:
+/// another program could turn a write there against Windows.
+pub(super) fn read(directory: &Path, name: &str) -> io::Result<String> {
+    match read_text(&directory.join(format!("{name}.rollback"))) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            read_text(&directory.join(format!("{name}.txt")))
+        }
+        result => result,
+    }
+}
+
+fn read_text(path: &Path) -> io::Result<String> {
     let mut text = String::new();
     fs::File::open(path)?
         .take(65537)

@@ -46,9 +46,9 @@ pub(super) fn collect(
     Ok(())
 }
 
-/// Keeps the last choice while the file is missing, damaged or being replaced.
+/// Keeps the last choice while the file can't be read.
 fn refresh_highlight(data: &std::path::Path, previous: Highlight) -> Highlight {
-    storage::peek(data).map_or(previous, |preferences| preferences.highlight())
+    storage::load(data).map_or(previous, |preferences| preferences.highlight())
 }
 
 /// Gives the publications to the viewers, until it has had none for a while,
@@ -112,12 +112,11 @@ mod tests {
             bright: Duration::from_secs(7),
             fade: Duration::from_secs(9),
         };
-        {
-            let _transaction = crate::app::storage::File::open(&directory, "preferences").unwrap();
-            let retained = refresh_highlight(&directory, previous);
-            assert_eq!(retained.bright, previous.bright);
-            assert_eq!(retained.fade, previous.fade);
-        }
+        // Without a file, the person has the choices of a new NetMap.
+        assert_eq!(
+            refresh_highlight(&directory, previous).bright,
+            Preferences::default().highlight().bright
+        );
         storage::change(&directory, |saved| {
             saved.bright_seconds = 20;
             Ok(())
