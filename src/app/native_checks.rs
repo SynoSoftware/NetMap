@@ -133,7 +133,8 @@ pub(crate) fn set_highlight(app: &Application, bright: Duration, fade: Duration)
 }
 
 pub(crate) fn run() -> Result<()> {
-    let app = Rc::new(Application::new());
+    let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
+    let app = Rc::new(Application::new(assets.clone()));
     app.collection_allowed.set(false);
     // Native journeys opt into showing their own window when required. Feed
     // refreshes must not show a deliberately hidden fixture through restoration.
@@ -149,9 +150,8 @@ pub(crate) fn run() -> Result<()> {
     // Setup precedes Host/endpoint creation. No file I/O runs in a UI callback,
     // and no extra asset is embedded in the resource-measurement executable.
     {
-        let bytes =
-            std::fs::read(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets/world.bin"))
-                .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
+        let bytes = std::fs::read(assets.join("world.bin"))
+            .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
         app.map.set_world(Arc::new(
             World::decode(&bytes).map_err(|error| Error::new(E_FAIL, error.to_string()))?,
         ));
@@ -161,7 +161,7 @@ pub(crate) fn run() -> Result<()> {
         .start_retirement()
         .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
     let endpoint = work::Endpoint::new(&app)?;
-    app.wake.set(endpoint.window());
+    app.work.borrow_mut().set_endpoint(endpoint.window());
     let result = host::run(Rc::clone(&app), false);
     app.finish();
     drop(endpoint);

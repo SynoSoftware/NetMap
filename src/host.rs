@@ -219,7 +219,7 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
             }
             host.app.allow_city_download();
             host.app
-                .load_world()
+                .start()
                 .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
             host.may_measure.set(true);
             host.describe_map();

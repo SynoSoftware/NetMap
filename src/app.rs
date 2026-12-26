@@ -49,7 +49,9 @@ type DesktopResult =
 
 pub struct Application {
     pub map: Map,
-    assets: RefCell<Option<PathBuf>>,
+    assets: PathBuf,
+    /// Whether a native check lets the collection start.
+    #[cfg(test)]
     collection_allowed: Cell<bool>,
     desktop_discovery: RefCell<desktop::Discovery>,
     desktop_result: RefCell<Option<DesktopResult>>,
@@ -64,7 +66,6 @@ pub struct Application {
     collection_error: RefCell<Option<String>>,
     /// Why the map can't be updated, until it can be again.
     scene_error: RefCell<Option<String>>,
-    wake: Cell<HWND>,
     presentation: Cell<Option<HWND>>,
     locations: RefCell<Option<Report>>,
     city: RefCell<City>,
@@ -179,11 +180,10 @@ fn run_window(assets: PathBuf, opens: bool) -> Result<()> {
 
 /// Runs the map in the windows that `show` makes, then ends its work.
 fn run_map(assets: PathBuf, show: impl FnOnce(Rc<Application>) -> Result<()>) -> Result<()> {
-    let app = Rc::new(Application::new());
+    let app = Rc::new(Application::new(assets));
     app.work.borrow_mut().start_retirement().map_err(failed)?;
-    app.assets.replace(Some(assets));
     let endpoint = work::Endpoint::new(&app)?;
-    app.wake.set(endpoint.window());
+    app.work.borrow_mut().set_endpoint(endpoint.window());
     let result = show(Rc::clone(&app));
     app.finish();
     drop(endpoint);
@@ -204,13 +204,10 @@ impl Application {
     pub(crate) fn native_broker_resume(&self) -> std::io::Result<()> {
         self.collection_allowed.set(true);
         let settings = self.settings.borrow();
-        self.work.borrow_mut().start_connections(
-            Highlight {
-                bright: Duration::from_secs(settings.committed.bright_seconds),
-                fade: Duration::from_secs(settings.committed.fade_seconds),
-            },
-            self.wake.get(),
-        )
+        self.work.borrow_mut().start_connections(Highlight {
+            bright: Duration::from_secs(settings.committed.bright_seconds),
+            fade: Duration::from_secs(settings.committed.fade_seconds),
+        })
     }
 
     #[cfg(test)]
@@ -244,10 +241,11 @@ impl Application {
         self.work.borrow().refresh_appearance();
     }
 
-    fn new() -> Self {
+    fn new(assets: PathBuf) -> Self {
         Self {
             map: Map::default(),
-            assets: RefCell::new(None),
+            assets,
+            #[cfg(test)]
             collection_allowed: Cell::new(true),
             desktop_discovery: RefCell::new(desktop::Discovery::default()),
             desktop_result: RefCell::new(None),
@@ -259,7 +257,6 @@ impl Application {
             world_failed: Cell::new(false),
             collection_error: RefCell::new(None),
             scene_error: RefCell::new(None),
-            wake: Cell::new(HWND::default()),
             presentation: Cell::new(None),
             locations: RefCell::new(None),
             city: RefCell::new(City::Idle),
@@ -280,15 +277,11 @@ impl Application {
         }
     }
 
-    pub fn load_world(&self) -> std::io::Result<()> {
-        let directory = self
-            .assets
-            .borrow()
-            .clone()
-            .unwrap_or(std::env::current_exe()?.parent().unwrap().join("assets"));
+    /// Starts to read what the map needs, and to find where this PC is.
+    pub fn start(&self) -> std::io::Result<()> {
         self.work
             .borrow_mut()
-            .load_world(directory, data_directory()?, self.wake.get())?;
+            .start(self.assets.clone(), data_directory()?)?;
         self.origin.borrow_mut().discover(Instant::now());
         Ok(())
     }
@@ -475,21 +468,29 @@ impl Application {
                         .or_else(|| self.map.rates().filter(|_| starts))
                 });
             redraw |= self.map.set_rates(rates);
-            if self.collection_allowed.get()
-                && !self.wake.get().is_invalid()
-                && let Err(error) = self
-                    .work
-                    .borrow_mut()
-                    .start_connections(highlight, self.wake.get())
-            {
-                self.collection_error.replace(Some(error.to_string()));
-            }
+            self.start_collection(highlight);
         }
         self.complete_cities();
         self.check_cities(now);
         redraw |= self.map.set_note(&self.city_status().unwrap_or_default());
         self.prepare_scene();
         self.refresh_presentation(redraw);
+    }
+
+    /// Starts to read the connections, unless that runs or no window can take
+    /// the replies yet.
+    fn start_collection(&self, highlight: Highlight) {
+        #[cfg(test)]
+        if !self.collection_allowed.get() {
+            return;
+        }
+        let mut work = self.work.borrow_mut();
+        if work.endpoint().is_invalid() {
+            return;
+        }
+        if let Err(error) = work.start_connections(highlight) {
+            self.collection_error.replace(Some(error.to_string()));
+        }
     }
 
     fn refresh_presentation(&self, redraw: bool) {
@@ -549,21 +550,18 @@ impl Application {
             return;
         }
         let id = self.scene_generation.get() + 1;
-        let result = self.work.borrow_mut().prepare_scene(
-            work::scene::Request {
-                id,
-                source: self.connection_generation.get(),
-                world,
-                snapshot,
-                sampled,
-                cities,
-                meridian,
-                scale,
-                shown,
-                version,
-            },
-            self.wake.get(),
-        );
+        let result = self.work.borrow_mut().prepare_scene(work::scene::Request {
+            id,
+            source: self.connection_generation.get(),
+            world,
+            snapshot,
+            sampled,
+            cities,
+            meridian,
+            scale,
+            shown,
+            version,
+        });
         match result {
             Ok(()) => {
                 self.scene.set(Some(key));
@@ -694,7 +692,7 @@ impl Application {
     }
 
     fn start_desktop_discovery(&self, id: u64) {
-        let result = self.work.borrow_mut().discover_desktop(id, self.wake.get());
+        let result = self.work.borrow_mut().discover_desktop(id);
         if let Err(error) = result {
             self.receive_desktop(id, Err(error.to_string()));
             self.refresh_presentation(false);
@@ -742,11 +740,11 @@ impl Application {
         }
         let id = self.capture_generation.get() + 1;
         self.capture_generation.set(id);
-        let owner = self.presentation.get().unwrap_or(self.wake.get());
-        let result = self
-            .work
-            .borrow_mut()
-            .start_capture(id, self.wake.get(), owner, ask);
+        let owner = self
+            .presentation
+            .get()
+            .unwrap_or_else(|| self.work.borrow().endpoint());
+        let result = self.work.borrow_mut().start_capture(id, owner, ask);
         match result {
             Ok(()) => self.capture.set(CaptureRequest::Requesting { id, ask }),
             Err(error) => self.capture_failed(&error.to_string()),
@@ -834,7 +832,7 @@ impl Application {
         }
         self.cities_checked.set(Some(now));
         // Without a free worker, it asks an hour later.
-        let _ = self.work.borrow_mut().check_city(month, self.wake.get());
+        let _ = self.work.borrow_mut().check_city(month);
     }
 
     /// Lets NetMap get missing city data by itself, now and after a failure
@@ -857,11 +855,8 @@ impl Application {
         if !self.can_download_city() {
             return;
         }
-        let result = data_directory().and_then(|directory| {
-            self.work
-                .borrow_mut()
-                .download_city(directory, self.wake.get())
-        });
+        let result =
+            data_directory().and_then(|directory| self.work.borrow_mut().download_city(directory));
         self.city.replace(match result {
             Ok(()) => City::Running(Phase::Downloading {
                 bytes: 0,
@@ -887,10 +882,7 @@ impl Application {
 
     fn reconcile_origin(&self, now: Instant) -> bool {
         let request = self.origin.borrow().request();
-        let result = self
-            .work
-            .borrow_mut()
-            .ensure_origin(request, self.wake.get());
+        let result = self.work.borrow_mut().ensure_origin(request);
         if let Err(error) = result
             && let Some(request) = request
         {
@@ -913,7 +905,7 @@ impl Application {
         if self.origin_timer.get() == deadline {
             return;
         }
-        let window = self.wake.get();
+        let window = self.work.borrow().endpoint();
         // SAFETY: One application-lived endpoint timer represents the absolute
         // debounce/retry deadline. It does not drive presentation or poll idle.
         unsafe {
@@ -988,7 +980,7 @@ impl Application {
         let result = data_directory().and_then(|directory| {
             self.work
                 .borrow_mut()
-                .change_preferences(directory, changes, self.wake.get())
+                .change_preferences(directory, changes)
         });
         if let Err(error) = result {
             self.preferences_saved(Err(error));
@@ -1045,7 +1037,7 @@ mod tests {
     #[test]
     fn the_status_says_what_is_known_now() {
         const RATES: &str = "Receiving 1 KiB/s, sending 0 B/s.";
-        let app = Application::new();
+        let app = Application::new(PathBuf::new());
         let accept = |reply| app.accept_reply(reply, Instant::now());
         assert!(app.status().starts_with("Loading the map…"));
         accept(connections(work::Source::Local(1)));
@@ -1065,7 +1057,7 @@ mod tests {
 
     #[test]
     fn a_late_capture_reply_leaves_the_present_request_alone() {
-        let app = Application::new();
+        let app = Application::new(PathBuf::new());
         let accept = |reply| app.accept_reply(reply, Instant::now());
         let started = |id| accept(work::Reply::Capture { id, result: Ok(()) });
         let stopped = |id| {
@@ -1118,7 +1110,7 @@ mod tests {
             geolocation::Location,
             map::model::{Located, Model},
         };
-        let app = Application::new();
+        let app = Application::new(PathBuf::new());
         let world = World::decode(&[0; 8]).unwrap();
         let location = Location {
             code: "US".into(),
@@ -1169,7 +1161,7 @@ mod tests {
 
     #[test]
     fn the_map_and_the_menu_say_what_the_city_data_needs() {
-        let app = Application::new();
+        let app = Application::new(PathBuf::new());
         assert!(!app.can_update_city());
         let report = |cities| {
             app.locations.replace(Some(Report { version: 1, cities }));

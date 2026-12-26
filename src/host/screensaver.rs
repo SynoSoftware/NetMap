@@ -116,7 +116,7 @@ pub(crate) fn run(app: Rc<Application>, mode: Mode) -> Result<()> {
     super::appearance::refresh(&saver.app);
     saver
         .app
-        .load_world()
+        .start()
         .map_err(|error| Error::new(E_FAIL, error.to_string()))?;
     // SAFETY: Show only our initialized surfaces. Preview never activates,
     // focuses, hides the cursor or captures any input from its parent.

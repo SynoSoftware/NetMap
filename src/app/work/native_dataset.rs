@@ -88,7 +88,7 @@ pub(crate) fn read(app: &Application, action: Read) -> io::Result<Reading> {
     let data = super::super::data_directory()?;
     let mut work = app.work.borrow_mut();
     let geo = Arc::clone(&work.geolocation);
-    let reporter = work.reporter(app.wake.get());
+    let reporter = work.reporter();
     let (sender, receiver) = mpsc::sync_channel(1);
     work.spawn("NetMap native dataset reader", move || {
         let result = (|| -> io::Result<Readback> {

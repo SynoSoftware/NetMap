@@ -1,5 +1,4 @@
 use std::{
-    cell::Cell,
     io,
     marker::PhantomData,
     net::IpAddr,
@@ -118,7 +117,6 @@ pub struct Work {
     replies: mpsc::Receiver<Reply>,
     cancelled: Arc<AtomicBool>,
     workers: Vec<JoinHandle<()>>,
-    geography_started: bool,
     appearance: Option<mpsc::SyncSender<()>>,
     geolocation: Arc<Mutex<Geolocation>>,
     origin: Option<OriginWork>,
@@ -126,7 +124,8 @@ pub struct Work {
     connections: Option<mpsc::SyncSender<ConnectionCommand>>,
     pending_highlight: Option<Highlight>,
     latest_connections: Arc<Mutex<Option<std::result::Result<ConnectionUpdate, String>>>>,
-    endpoint: Cell<HWND>,
+    /// The window that hears of each reply; none until `set_endpoint`.
+    endpoint: HWND,
     scene: Option<mpsc::SyncSender<scene::Request>>,
     pending_scene: Option<scene::Request>,
     retirement: Option<mpsc::Sender<retirement::Payload>>,
@@ -158,14 +157,8 @@ enum OriginCommand {
 
 impl Work {
     /// Without `ask`, only the task that Setup registered starts the capture.
-    pub fn start_capture(
-        &mut self,
-        id: u64,
-        endpoint: HWND,
-        owner: HWND,
-        ask: bool,
-    ) -> io::Result<()> {
-        let reporter = self.reporter(endpoint);
+    pub fn start_capture(&mut self, id: u64, owner: HWND, ask: bool) -> io::Result<()> {
+        let reporter = self.reporter();
         let owner = owner.0 as usize;
         let cancelled = Arc::clone(&self.cancelled);
         self.spawn("NetMap capture command", move || {
@@ -282,8 +275,8 @@ impl Work {
         result
     }
 
-    pub fn discover_desktop(&mut self, id: u64, endpoint: HWND) -> io::Result<()> {
-        let reporter = self.reporter(endpoint);
+    pub fn discover_desktop(&mut self, id: u64) -> io::Result<()> {
+        let reporter = self.reporter();
         #[cfg(test)]
         let gate = native_desktop::take_next(id);
         self.spawn("NetMap desktop discovery", move || {
@@ -313,7 +306,6 @@ impl Work {
             replies,
             cancelled: Arc::new(AtomicBool::new(false)),
             workers: Vec::new(),
-            geography_started: false,
             appearance: None,
             geolocation: Arc::new(Mutex::new(Geolocation::default())),
             origin: None,
@@ -321,12 +313,21 @@ impl Work {
             connections: None,
             pending_highlight: None,
             latest_connections: Arc::new(Mutex::new(None)),
-            endpoint: Cell::new(HWND::default()),
+            endpoint: HWND::default(),
             scene: None,
             pending_scene: None,
             retirement: Some(retirement),
             retirement_receiver: Some(retirement_receiver),
         }
+    }
+
+    pub fn endpoint(&self) -> HWND {
+        self.endpoint
+    }
+
+    /// Workers started before this can't wake the application.
+    pub fn set_endpoint(&mut self, endpoint: HWND) {
+        self.endpoint = endpoint;
     }
 
     pub fn start_retirement(&mut self) -> io::Result<()> {
@@ -360,11 +361,11 @@ impl Work {
         self.retire(retirement::Payload::Publication(publication));
     }
 
-    pub fn start_connections(&mut self, highlight: Highlight, endpoint: HWND) -> io::Result<()> {
+    pub fn start_connections(&mut self, highlight: Highlight) -> io::Result<()> {
         if self.connections.is_some() || self.retired() {
             return Ok(());
         }
-        let reporter = self.reporter(endpoint);
+        let reporter = self.reporter();
         let retired = Arc::clone(&self.cancelled);
         let latest = Arc::clone(&self.latest_connections);
         let (commands, requests) = mpsc::sync_channel(2);
@@ -420,14 +421,14 @@ impl Work {
         }
     }
 
-    pub fn prepare_scene(&mut self, request: scene::Request, endpoint: HWND) -> io::Result<()> {
+    pub fn prepare_scene(&mut self, request: scene::Request) -> io::Result<()> {
         if self.retired() {
             self.retire(retirement::Payload::Scene(request));
             return Ok(());
         }
         if self.scene.is_none() {
             let (sender, receiver) = mpsc::sync_channel(1);
-            let reporter = self.reporter(endpoint);
+            let reporter = self.reporter();
             let geo = Arc::clone(&self.geolocation);
             let cancelled = Arc::clone(&self.cancelled);
             self.spawn("NetMap locations and map", move || {
@@ -458,18 +459,13 @@ impl Work {
         }
     }
 
-    pub fn load_world(
-        &mut self,
-        directory: PathBuf,
-        data: PathBuf,
-        endpoint: HWND,
-    ) -> io::Result<()> {
-        if self.geography_started || self.cancelled.load(Ordering::Acquire) {
-            return Err(io::Error::other(
-                "World loading is already started or retired",
-            ));
+    /// Reads the saved choices, the world and the location data, and then each
+    /// change of the Windows colors. Application calls it once.
+    pub fn start(&mut self, assets: PathBuf, data: PathBuf) -> io::Result<()> {
+        if self.retired() {
+            return Err(io::Error::other("The work has already ended"));
         }
-        let reporter = self.reporter(endpoint);
+        let reporter = self.reporter();
         let geolocation = Arc::clone(&self.geolocation);
         let (appearance, changes) = mpsc::sync_channel(1);
         let retired = Arc::clone(&self.cancelled);
@@ -489,7 +485,7 @@ impl Work {
             if !reporter.send(Reply::Preferences(preferences)) {
                 return;
             }
-            let result = std::fs::read(directory.join("world.bin"))
+            let result = std::fs::read(assets.join("world.bin"))
                 .and_then(|bytes| World::decode(&bytes))
                 .map(Arc::new);
             if !reporter.send(Reply::World(result)) {
@@ -500,7 +496,7 @@ impl Work {
             let report = geolocation
                 .lock()
                 .ok()
-                .map(|mut geo| geo.load(&directory, &data));
+                .map(|mut geo| geo.load(&assets, &data));
             if let Some(report) = report {
                 reporter.send(Reply::Locations(report));
             }
@@ -513,7 +509,6 @@ impl Work {
             }
         })?;
         self.appearance = Some(appearance);
-        self.geography_started = true;
         Ok(())
     }
 
@@ -525,9 +520,9 @@ impl Work {
 
     /// Asks the server for newer city data than that of `month`. Nobody asked
     /// for this, so a failure stays silent, and the caller asks again later.
-    pub fn check_city(&mut self, month: Box<str>, endpoint: HWND) -> io::Result<()> {
+    pub fn check_city(&mut self, month: Box<str>) -> io::Result<()> {
         let cancelled = Arc::clone(&self.cancelled);
-        let reporter = self.reporter(endpoint);
+        let reporter = self.reporter();
         self.spawn("NetMap city check", move || {
             if matches!(dataset::is_newer(&month, &cancelled), Ok(true)) {
                 reporter.send(Reply::CityOutdated(month));
@@ -536,9 +531,9 @@ impl Work {
     }
 
     /// The caller starts one at a time.
-    pub fn download_city(&mut self, directory: PathBuf, endpoint: HWND) -> io::Result<()> {
+    pub fn download_city(&mut self, directory: PathBuf) -> io::Result<()> {
         let cancelled = Arc::clone(&self.cancelled);
-        let reporter = self.reporter(endpoint);
+        let reporter = self.reporter();
         let geolocation = Arc::clone(&self.geolocation);
         #[cfg(test)]
         let fixture = native_dataset::take_candidate();
@@ -589,9 +584,8 @@ impl Work {
         &mut self,
         directory: PathBuf,
         changes: Vec<Change>,
-        endpoint: HWND,
     ) -> io::Result<()> {
-        let reporter = self.reporter(endpoint);
+        let reporter = self.reporter();
         self.spawn("NetMap preferences", move || {
             // Accepted writes finish independently of presentation cancellation. Process finalization gives this registered worker
             // the same bounded cleanup allowance as other native operations.
@@ -612,12 +606,11 @@ impl Work {
         })
     }
 
-    fn reporter(&self, endpoint: HWND) -> Reporter {
-        self.endpoint.set(endpoint);
+    fn reporter(&self) -> Reporter {
         Reporter {
             sender: self.sender.clone(),
             cancelled: Arc::clone(&self.cancelled),
-            endpoint: endpoint.0 as usize,
+            endpoint: self.endpoint.0 as usize,
         }
     }
 
@@ -629,7 +622,7 @@ impl Work {
         self.cancelled.load(Ordering::Acquire)
     }
 
-    pub fn ensure_origin(&mut self, request: Option<Request>, endpoint: HWND) -> io::Result<()> {
+    pub fn ensure_origin(&mut self, request: Option<Request>) -> io::Result<()> {
         if self.cancelled.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -649,7 +642,7 @@ impl Work {
             return Ok(());
         };
         if self.origin.is_none() {
-            self.start_origin(endpoint)?;
+            self.start_origin()?;
         }
         let work = self.origin.as_mut().unwrap();
         let cancelled = Arc::new(AtomicBool::new(false));
@@ -669,8 +662,8 @@ impl Work {
         Ok(())
     }
 
-    fn start_origin(&mut self, endpoint: HWND) -> io::Result<()> {
-        let reporter = self.reporter(endpoint);
+    fn start_origin(&mut self) -> io::Result<()> {
+        let reporter = self.reporter();
         #[cfg(test)]
         let local_only = native_checks::local_origin_only();
         let retired = Arc::clone(&self.cancelled);
@@ -764,6 +757,7 @@ impl Work {
     #[cfg(test)]
     pub(crate) fn native_broker_restart(&mut self) {
         let mut next = Self::new();
+        next.endpoint = self.endpoint;
         // Accepted UI facts survive this source restart. Keep one retirement
         // queue: separate queues could each pin a guard for the same allocation.
         // Its registered thread transfers to the continuing Work owner while
@@ -815,7 +809,7 @@ impl Work {
                 // A worker only swaps an owned pointer under this lock. Retry
                 // through a wake instead of waiting on the message loop.
                 Err(std::sync::TryLockError::WouldBlock) => {
-                    self.reporter(self.endpoint.get()).wake();
+                    self.reporter().wake();
                     None
                 }
                 Err(std::sync::TryLockError::Poisoned(_)) => None,
@@ -1133,7 +1127,7 @@ mod tests {
 
     #[test]
     fn queued_network_hint_cannot_rearm_origin_after_cancellation() {
-        let app = Application::new();
+        let app = Application::new(PathBuf::new());
         app.origin.borrow_mut().discover(Instant::now());
         app.work
             .borrow()
@@ -1151,7 +1145,7 @@ mod tests {
 
     #[test]
     fn native_dispatch_delivers_replies_and_retired_work_cannot_update_the_app() {
-        let app = Application::new();
+        let app = Application::new(PathBuf::new());
         let endpoint = Endpoint::new(&app).unwrap();
         let before = app.status();
         let world = World::decode(&[0; 8]).unwrap();

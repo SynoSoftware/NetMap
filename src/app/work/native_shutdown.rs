@@ -2,6 +2,7 @@
 
 use super::*;
 use std::{
+    cell::Cell,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     sync::atomic::AtomicU64,

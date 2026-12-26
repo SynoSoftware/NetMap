@@ -1,6 +1,7 @@
 //! Bounded typed-result delivery through the ordinary registered Work owner.
 
 use super::*;
+use std::cell::Cell;
 
 thread_local! { static LOCAL_ORIGIN_ONLY: Cell<bool> = const { Cell::new(false) }; }
 
@@ -44,8 +45,8 @@ pub(crate) fn delayed_replies(
     stale: Reply,
 ) -> io::Result<Delivery> {
     let mut work = app.work.borrow_mut();
-    let endpoint = app.wake.get();
-    let reporter = work.reporter(endpoint);
+    let endpoint = work.endpoint();
+    let reporter = work.reporter();
     let (release, gates) = mpsc::sync_channel(1);
     let (sent, completions) = mpsc::sync_channel(2);
     work.spawn("NetMap native reply barrier", move || {
@@ -94,8 +95,8 @@ pub(crate) fn load_locations(app: &Application) -> io::Result<LocationLoad> {
     let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets");
     let data = super::super::data_directory()?;
     let mut work = app.work.borrow_mut();
-    let endpoint = app.wake.get();
-    let reporter = work.reporter(endpoint);
+    let endpoint = work.endpoint();
+    let reporter = work.reporter();
     let geolocation = Arc::clone(&work.geolocation);
     let (release, gates) = mpsc::sync_channel(1);
     let (sent, completions) = mpsc::sync_channel(2);
@@ -148,5 +149,5 @@ pub(crate) fn load_locations(app: &Application) -> io::Result<LocationLoad> {
 }
 
 pub(crate) fn wake(app: &Application) {
-    app.work.borrow().reporter(app.wake.get()).wake();
+    app.work.borrow().reporter().wake();
 }
