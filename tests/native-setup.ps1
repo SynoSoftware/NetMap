@@ -90,6 +90,21 @@ function Exit-NetMap {
 function Save-Desktop([string] $Choice) {
     (Start-Process $program -ArgumentList '--save-desktop', $Choice -PassThru -Wait).ExitCode
 }
+# Each NetMap that runs: its command line, when it started and what started it.
+function Get-Started {
+    $running = Get-CimInstance Win32_Process -Filter "Name = 'netmap.exe'" | ForEach-Object {
+        $parent = Get-Process -Id $_.ParentProcessId -ErrorAction Ignore
+        '{0} at {1:HH:mm:ss.fff} by {2}' -f $_.CommandLine, $_.CreationDate, ($parent.Name ?? 'an ended process')
+    }
+    $running -join '; '
+}
+
+# This machine signed in only moments ago, so Explorer can still be starting the
+# programs of this key. It must not start the NetMap that Setup adds to it, because
+# the checks count every NetMap that runs.
+$policy = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\Explorer'
+if (-not (Test-Path $policy)) { New-Item $policy -Force | Out-Null }
+Set-ItemProperty $policy DisableCurrentUserRun 1 -Type DWord
 
 '--- First install'
 $code = Install
@@ -118,7 +133,7 @@ $scheduler.Connect()
 $scheduler.GetFolder('\').GetTask('NetMap').RunEx($null, 4, (Get-Process -Id $PID).SessionId, '') | Out-Null
 $started = Wait-Until { Get-Process netmap -ErrorAction Ignore } 15
 Check 'The collector starts' $started (Get-ScheduledTaskInfo -TaskName NetMap).LastTaskResult
-Check 'It ends by itself' (Wait-Until { -not (Get-Process netmap -ErrorAction Ignore) } 25) 'still runs'
+Check 'It ends by itself' (Wait-Until { -not (Get-Process netmap -ErrorAction Ignore) } 25) (Get-Started)
 
 '--- DB-IP is unreachable, so countries serve'
 Add-Content "$env:SystemRoot\System32\drivers\etc\hosts" "`n127.0.0.1 download.db-ip.com"
