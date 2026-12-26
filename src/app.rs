@@ -17,7 +17,10 @@ use crate::{
     connections::{Coverage, Highlight, Publication},
     geolocation::{Report, dataset::Error as DatasetError},
     host,
-    map::{Frame, Map, SpeedCorner, Update, model::DestinationKey},
+    map::{
+        Frame, Map, SpeedCorner, Update,
+        model::{DestinationKey, Model},
+    },
 };
 
 mod cities;
@@ -54,7 +57,6 @@ pub struct Application {
     /// The identity of the last request, which its replies carry.
     capture_generation: Cell<u64>,
     palettes: Cell<work::Palettes>,
-    connection_generation: Cell<u64>,
     work: RefCell<work::Work>,
     world_failed: Cell<bool>,
     /// Why the connections can't be read, until they are read again.
@@ -72,14 +74,25 @@ pub struct Application {
     origin_timer: Cell<Option<Instant>>,
     /// The accepted facts and the source that measured them.
     connections: RefCell<Option<(work::Source, Publication)>>,
-    scene: Cell<Option<SceneKey>>,
+    scene: Cell<Option<Scene>>,
+    /// The identity of the last scene. It never starts again, so a late reply
+    /// never matches a newer request.
     scene_generation: Cell<u64>,
-    presented_scene: Cell<Option<u64>>,
     /// The place that the pointer or the keys chose.
     pointed: RefCell<Option<DestinationKey>>,
     placement: RefCell<placement::Restore>,
 }
 
+/// The last request for the map's model.
+#[derive(Clone, Copy)]
+struct Scene {
+    id: u64,
+    key: SceneKey,
+    /// Whether the map shows the model that answered it.
+    presented: bool,
+}
+
+/// What the model is made from. Another one is needed only when this changes.
 #[derive(Clone, Copy, PartialEq)]
 struct SceneKey {
     snapshot: usize,
@@ -205,7 +218,7 @@ impl Application {
         if let Some((_, publication)) = self.connections.take() {
             self.work.borrow().retire_publication(publication);
         }
-        self.present_model(Arc::default(), Duration::ZERO, Instant::now());
+        self.present_model(Arc::default(), Instant::now());
         if let Some(world) = self.map.take_world() {
             self.work.borrow().retire_world(world);
         }
@@ -226,7 +239,6 @@ impl Application {
             capture: Cell::new(CaptureRequest::Idle),
             capture_generation: Cell::new(0),
             palettes: Cell::new(work::Palettes::default()),
-            connection_generation: Cell::new(0),
             work: RefCell::new(work::Work::new()),
             world_failed: Cell::new(false),
             collection_error: RefCell::new(None),
@@ -242,7 +254,6 @@ impl Application {
             connections: RefCell::new(None),
             scene: Cell::new(None),
             scene_generation: Cell::new(0),
-            presented_scene: Cell::new(None),
             pointed: RefCell::new(None),
             placement: RefCell::new(placement::Restore::Pending),
         }
@@ -310,16 +321,13 @@ impl Application {
                     .as_ref()
                     .is_none_or(|(current, _)| *current != source);
                 if source_changed {
-                    self.connection_generation
-                        .set(self.connection_generation.get() + 1);
                     self.scene.set(None);
-                    self.presented_scene.set(None);
                     self.pointed.take();
-                    redraw |= self.present_model(
-                        Arc::default(),
-                        publication.snapshot.interval.end,
-                        publication.sampled,
-                    );
+                    let empty = Model {
+                        sampled: publication.snapshot.interval.end,
+                        ..Model::default()
+                    };
+                    redraw |= self.present_model(Arc::new(empty), publication.sampled);
                     redraw |= self.map.set_traffic(None);
                 }
                 self.usage.set(usage.or(self.usage.get()));
@@ -338,16 +346,18 @@ impl Application {
                 id,
                 model,
                 traffic,
-                at,
                 sampled,
             } => {
-                let current = id == self.scene_generation.get();
+                let current = self.scene.get().filter(|scene| scene.id == id);
                 #[cfg(test)]
-                native_checks::observed_scene(id, current, Arc::as_ptr(&model) as usize);
-                if current {
-                    redraw |= self.present_model(model, at, sampled);
+                native_checks::observed_scene(id, current.is_some(), Arc::as_ptr(&model) as usize);
+                if let Some(scene) = current {
+                    redraw |= self.present_model(model, sampled);
                     redraw |= self.map.set_traffic(Some(traffic));
-                    self.presented_scene.set(Some(id));
+                    self.scene.set(Some(Scene {
+                        presented: true,
+                        ..scene
+                    }));
                     self.reconcile_pointed();
                 } else {
                     self.work.borrow().retire_model(model);
@@ -477,11 +487,7 @@ impl Application {
         let Some(world) = self.map.world() else {
             return;
         };
-        let Some((snapshot, sampled)) = self
-            .connections
-            .borrow()
-            .as_ref()
-            .map(|(_, publication)| (Arc::clone(&publication.snapshot), publication.sampled))
+        let Some((source, Publication { snapshot, sampled })) = self.connections.borrow().clone()
         else {
             return;
         };
@@ -507,13 +513,13 @@ impl Application {
             scale,
             shown,
         };
-        if self.scene.get() == Some(key) {
+        if self.scene.get().is_some_and(|scene| scene.key == key) {
             return;
         }
         let id = self.scene_generation.get() + 1;
         let result = self.work.borrow_mut().prepare_scene(work::scene::Request {
             id,
-            source: self.connection_generation.get(),
+            source,
             world,
             snapshot,
             sampled,
@@ -525,7 +531,11 @@ impl Application {
         });
         match result {
             Ok(()) => {
-                self.scene.set(Some(key));
+                self.scene.set(Some(Scene {
+                    id,
+                    key,
+                    presented: false,
+                }));
                 self.scene_generation.set(id);
                 self.scene_error.take();
             }
@@ -624,13 +634,8 @@ impl Application {
         self.refresh_presentation(true);
     }
 
-    fn present_model(
-        &self,
-        model: Arc<crate::map::model::Model>,
-        at: Duration,
-        sampled: Instant,
-    ) -> bool {
-        let (changed, previous) = self.map.set_model(model, at, sampled);
+    fn present_model(&self, model: Arc<Model>, sampled: Instant) -> bool {
+        let (changed, previous) = self.map.set_model(model, sampled);
         self.work.borrow().retire_model(previous);
         changed
     }
@@ -1011,6 +1016,27 @@ mod tests {
         stopped(4);
         assert_eq!(app.capture.get(), CaptureRequest::Idle);
         assert!(app.take_problems().is_empty());
+    }
+
+    #[test]
+    fn the_scene_of_an_earlier_source_is_discarded() {
+        let app = Application::new(PathBuf::new());
+        let world = World::decode(&[0; 8]).unwrap();
+        app.map.set_world(Arc::new(world));
+        let facts = |source: u64| {
+            native_checks::facts(&app, native_checks::observations(), 100 * source, source)
+        };
+        let snapshot = facts(1);
+        let (_, late) = native_checks::prepared_scene(&app, &snapshot, false);
+        let snapshot = facts(2);
+        app.accept_reply(late, Instant::now());
+        assert!(!native_checks::scene_current(&app));
+        assert_eq!(app.map.unlocated(), 0);
+
+        let model = native_checks::scene(&app, &snapshot, false);
+        assert!(native_checks::scene_current(&app));
+        assert!(model.unlocated > 0);
+        assert_eq!(app.map.unlocated(), model.unlocated);
     }
 
     #[test]

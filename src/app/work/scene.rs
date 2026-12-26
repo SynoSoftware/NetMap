@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use super::{Reply, Reporter};
+use super::{Reply, Reporter, Source};
 use crate::{
     connections::Snapshot,
     geography::World,
@@ -19,7 +19,7 @@ use windows_numerics::Vector2;
 
 pub(crate) struct Request {
     pub id: u64,
-    pub source: u64,
+    pub source: Source,
     pub world: Arc<World>,
     pub snapshot: Arc<Snapshot>,
     pub sampled: std::time::Instant,
@@ -63,74 +63,66 @@ pub(super) fn run(
                 && old.shown == request.shown
                 && old.version == request.version
         });
-        let changed = previous.as_ref().is_none_or(|old| {
-            !retained
-                || old.snapshot.interval != request.snapshot.interval
-                || old.snapshot.observations != request.snapshot.observations
-        });
-        if changed {
-            let addresses: HashSet<_> = request
+        let addresses: HashSet<_> = request
+            .snapshot
+            .observations
+            .iter()
+            .map(|observation| observation.tuple.remote.address())
+            .collect();
+        if version != Some(request.version) {
+            cache.clear();
+            version = Some(request.version);
+        }
+        cache.retain(|address, _| addresses.contains(address));
+        let Ok(geo) = geolocation.lock() else {
+            break;
+        };
+        let actual_version = geo.report().version;
+        if actual_version != request.version {
+            continue;
+        }
+        for address in addresses {
+            if cancelled.load(Ordering::Acquire) {
+                return;
+            }
+            cache.entry(address).or_insert_with(|| {
+                // Private/local endpoints remain counted, without misleading
+                // geographic destinations even if a dataset supplies one.
+                if placeless(address) {
+                    None
+                } else {
+                    geo.find(address).ok().flatten()
+                }
+            });
+        }
+        drop(geo);
+        let mut model = Model::arrange(
+            &request.world,
+            request
                 .snapshot
                 .observations
                 .iter()
-                .map(|observation| observation.tuple.remote.address())
-                .collect();
-            if version != Some(request.version) {
-                cache.clear();
-                version = Some(request.version);
-            }
-            cache.retain(|address, _| addresses.contains(address));
-            let Ok(geo) = geolocation.lock() else {
-                break;
-            };
-            let actual_version = geo.report().version;
-            if actual_version != request.version {
-                continue;
-            }
-            for address in addresses {
-                if cancelled.load(Ordering::Acquire) {
-                    return;
-                }
-                cache.entry(address).or_insert_with(|| {
-                    // Private/local endpoints remain counted, without misleading
-                    // geographic destinations even if a dataset supplies one.
-                    if placeless(address) {
-                        None
-                    } else {
-                        geo.find(address).ok().flatten()
-                    }
-                });
-            }
-            drop(geo);
-            let mut model = Model::arrange(
-                &request.world,
-                request
-                    .snapshot
-                    .observations
-                    .iter()
-                    .map(|observation| Located {
-                        observation,
-                        location: cache
-                            .get(&observation.tuple.remote.address())
-                            .and_then(Option::as_ref),
-                    }),
-                request.cities,
-                request.meridian,
-                request.scale,
-            );
-            model.merge(
-                request.meridian,
-                request.shown,
-                retained.then_some(prepared.as_ref()),
-            );
-            model.sampled = request.snapshot.interval.end;
-            prepared = Arc::new(model);
-        }
+                .map(|observation| Located {
+                    observation,
+                    location: cache
+                        .get(&observation.tuple.remote.address())
+                        .and_then(Option::as_ref),
+                }),
+            request.cities,
+            request.meridian,
+            request.scale,
+        );
+        model.merge(
+            request.meridian,
+            request.shown,
+            retained.then_some(prepared.as_ref()),
+        );
+        model.sampled = request.snapshot.interval.end;
+        prepared = Arc::new(model);
         if !reporter.send(Reply::Scene {
             traffic: super::traffic::count(&request.snapshot, &cache),
             id: request.id,
             model: Arc::clone(&prepared),
-            at: request.snapshot.interval.end,
             sampled: request.sampled,
         }) {
             break;

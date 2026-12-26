@@ -1,4 +1,4 @@
-use super::{Application, CaptureRequest, settings};
+use super::{Application, CaptureRequest, Scene, settings};
 use crate::{
     connections::{Coverage, Snapshot},
     geolocation::Availability,
@@ -82,9 +82,8 @@ impl Application {
     fn location_counts(&self) -> Option<(usize, usize)> {
         let connections = self.connections.borrow();
         let (_, publication) = connections.as_ref()?;
-        let key = self.scene.get()?;
+        let Scene { key, .. } = self.scene.get().filter(|scene| scene.presented)?;
         if key.snapshot != std::sync::Arc::as_ptr(&publication.snapshot) as usize
-            || self.presented_scene.get() != Some(self.scene_generation.get())
             || !self
                 .locations
                 .borrow()

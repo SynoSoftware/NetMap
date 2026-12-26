@@ -81,7 +81,6 @@ pub enum Reply {
         id: u64,
         model: Arc<crate::map::model::Model>,
         traffic: Traffic,
-        at: Duration,
         sampled: Instant,
     },
     OriginAddress {

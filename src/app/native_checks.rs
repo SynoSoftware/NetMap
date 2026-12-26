@@ -57,12 +57,14 @@ pub(crate) fn observed_scene(id: u64, accepted: bool, model: usize) {
     }
 }
 
+/// The scene that the map shows; none while a newer one is on its way.
 pub(crate) fn accepted_scene(app: &Application) -> Option<u64> {
-    app.presented_scene.get()
+    let scene = app.scene.get().filter(|scene| scene.presented)?;
+    Some(scene.id)
 }
 
 pub(crate) fn scene_current(app: &Application) -> bool {
-    app.presented_scene.get() == Some(app.scene_generation.get())
+    accepted_scene(app).is_some()
 }
 
 pub(crate) fn location_report(app: &Application) -> Option<crate::geolocation::Report> {
@@ -331,6 +333,19 @@ pub(crate) fn prepared_located_scene(
     let model = Arc::new(model);
     let id = app.scene_generation.get() + 1;
     app.scene_generation.set(id);
+    app.scene.set(Some(Scene {
+        id,
+        key: SceneKey {
+            snapshot: Arc::as_ptr(snapshot) as usize,
+            world: Arc::as_ptr(&world) as usize,
+            version: location_report(app).map_or(0, |report| report.version),
+            cities,
+            meridian: viewport.meridian,
+            scale: app.map.fitted_scale(),
+            shown: app.map.shown(),
+        },
+        presented: false,
+    }));
     let reply = work::Reply::Scene {
         traffic: crate::map::Traffic {
             connections: snapshot.observations.len(),
@@ -338,7 +353,6 @@ pub(crate) fn prepared_located_scene(
         },
         id,
         model: Arc::clone(&model),
-        at: snapshot.interval.end,
         sampled,
     };
     (model, reply)

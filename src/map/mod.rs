@@ -65,7 +65,8 @@ struct State {
     world: Option<Arc<World>>,
     origin: Option<Point>,
     model: Arc<model::Model>,
-    sampled: Option<(Duration, Instant)>,
+    /// When the sample of the model ended; none before the first one.
+    sampled: Option<Instant>,
     highlight: Option<Highlight>,
     appearance: Appearance,
     speeds: Speeds,
@@ -86,8 +87,8 @@ const REST: Duration = Duration::from_millis(250);
 impl State {
     /// The time on the collection clock.
     fn now(&self) -> Duration {
-        self.sampled.map_or(Duration::ZERO, |(at, sampled)| {
-            at.saturating_add(sampled.elapsed())
+        self.sampled.map_or(Duration::ZERO, |sampled| {
+            self.model.sampled.saturating_add(sampled.elapsed())
         })
     }
 
@@ -507,7 +508,6 @@ impl Map {
     pub fn set_model(
         &self,
         model: Arc<model::Model>,
-        at: Duration,
         sampled: Instant,
     ) -> (bool, Arc<model::Model>) {
         let mut state = self.state.borrow_mut();
@@ -515,7 +515,7 @@ impl Map {
         let previous = std::mem::replace(&mut state.model, model);
         // Keep the collection clock anchor through lookup and UI delivery.
         // Accepting a delayed prepared scene must not replay its highlight.
-        state.sampled = Some((at, sampled));
+        state.sampled = Some(sampled);
         if changed {
             state.revision += 1;
         }
@@ -831,7 +831,7 @@ mod tests {
         model.sampled = at;
         let map = Map::default();
         map.resize(1280, 720, 96);
-        map.set_model(Arc::new(model), at, sampled);
+        map.set_model(Arc::new(model), sampled);
         map
     }
 
