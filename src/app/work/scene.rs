@@ -43,12 +43,7 @@ pub(super) fn run(
     let mut version = None;
     let mut previous: Option<Request> = None;
     let mut prepared = Arc::new(Model::default());
-    while !cancelled.load(Ordering::Acquire) {
-        let request = match requests.recv_timeout(std::time::Duration::from_millis(100)) {
-            Ok(request) => request,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-        };
+    while let Ok(request) = requests.recv() {
         reporter.wake(); // A queued slot is available for the latest pending request.
         if cancelled.load(Ordering::Acquire) {
             break;

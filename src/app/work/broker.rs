@@ -1,5 +1,5 @@
 use crate::{
-    app::settings::storage,
+    app::settings::{Preferences, storage},
     connections::{Collector, Highlight, Publication, pipe},
 };
 use std::{
@@ -7,6 +7,7 @@ use std::{
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -25,11 +26,7 @@ pub(super) fn collect(
     consumers
         .send(consumer)
         .map_err(|_| "Trace worker unavailable")?;
-    let defaults = crate::app::settings::Preferences::default();
-    let mut highlight = Highlight {
-        bright: Duration::from_secs(defaults.bright_seconds),
-        fade: Duration::from_secs(defaults.fade_seconds),
-    };
+    let mut highlight = Preferences::default().highlight();
     while !retired.load(Ordering::Acquire) {
         // All clients use this user's canonical committed preferences. The
         // pipe stays read-only; no viewer can mutate collection policy.
@@ -51,17 +48,37 @@ pub(super) fn collect(
 
 /// Keeps the last choice while the file is missing, damaged or being replaced.
 fn refresh_highlight(data: &std::path::Path, previous: Highlight) -> Highlight {
-    storage::peek(data).map_or(previous, |preferences| Highlight {
-        bright: Duration::from_secs(preferences.bright_seconds),
-        fade: Duration::from_secs(preferences.fade_seconds),
-    })
+    storage::peek(data).map_or(previous, |preferences| preferences.highlight())
 }
 
-pub(super) fn serve(latest: Latest, retired: Arc<AtomicBool>) -> Result<(), String> {
-    let mut server = pipe::Server::new().map_err(|error| error.to_string())?;
-    let started = Instant::now();
-    let mut last_client = started;
-    let mut had_client = false;
+/// Gives the publications to the viewers, until it has had none for a while,
+/// and then tells `ends` how that went.
+pub(super) fn serve(
+    latest: Latest,
+    retired: Arc<AtomicBool>,
+    ends: mpsc::Sender<Result<(), String>>,
+) {
+    let mut server = match pipe::Server::new() {
+        Ok(server) => server,
+        Err(error) => {
+            let _ = ends.send(Err(error.to_string()));
+            return;
+        }
+    };
+    let result = run_server(&mut server, &latest, &retired);
+    // Closing the pipes waits for Windows. The end is told first, so the time
+    // limit of the collector's end also covers that wait.
+    let _ = ends.send(result);
+}
+
+fn run_server(
+    server: &mut pipe::Server,
+    latest: &Latest,
+    retired: &AtomicBool,
+) -> Result<(), String> {
+    // Five cadences for initial subscription, three for reconnect. The helper
+    // never becomes an unattended logon-wide service after viewers exit.
+    let mut deadline = Instant::now() + Duration::from_secs(10);
     let mut last_sample = None;
     while !retired.load(Ordering::Acquire) {
         let publication = latest
@@ -78,16 +95,10 @@ pub(super) fn serve(latest: Latest, retired: Arc<AtomicBool>) -> Result<(), Stri
         }
         server.poll().map_err(|error| error.to_string())?;
         if server.has_clients() {
-            last_client = Instant::now();
-            had_client = true;
+            deadline = Instant::now() + Duration::from_secs(6);
         }
-        // Five cadences for initial subscription, three for reconnect. The
-        // helper never becomes an unattended logon-wide service after viewers exit.
-        if (!had_client && started.elapsed() >= Duration::from_secs(10))
-            || (had_client && last_client.elapsed() >= Duration::from_secs(6))
-        {
-            retired.store(true, Ordering::Release);
-            return Ok(());
+        if Instant::now() >= deadline {
+            break;
         }
         thread::sleep(Duration::from_millis(50));
     }

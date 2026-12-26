@@ -12,8 +12,6 @@ pub(crate) struct Placement {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
-    /// A line that the file format keeps. The next launch does not use it.
-    pub maximized: bool,
     /// What the map shows; nothing while that is the whole world.
     pub view: Option<View>,
 }
@@ -27,8 +25,8 @@ impl Placement {
             )
         });
         format!(
-            "NetMap window 4\n{},{},{},{}\n{}\n{view}\n",
-            self.left, self.top, self.right, self.bottom, self.maximized,
+            "NetMap window 4\n{},{},{},{}\nfalse\n{view}\n",
+            self.left, self.top, self.right, self.bottom,
         )
     }
 
@@ -56,13 +54,15 @@ impl Placement {
             top: coordinate()?,
             right: coordinate()?,
             bottom: coordinate()?,
-            maximized: lines
-                .next()
-                .ok_or_else(invalid)?
-                .parse()
-                .map_err(|_| invalid())?,
             view: None,
         };
+        // Whether the window was maximized. NetMap ignores it. The line keeps
+        // the file readable for older and newer versions.
+        lines
+            .next()
+            .ok_or_else(invalid)?
+            .parse::<bool>()
+            .map_err(|_| invalid())?;
         if matches!(version, 2 | 3) {
             // The process pane that these versions had.
             lines.next().ok_or_else(invalid)?;
@@ -149,7 +149,6 @@ mod tests {
             top: -300,
             right: -600,
             bottom: 500,
-            maximized: true,
             view: Some(View {
                 zoom: 3.25,
                 center: Point {
@@ -171,7 +170,7 @@ mod tests {
             }
         );
         let text = value.encode().replace("window 4", "window 3");
-        let old = text.replace("\ntrue\n", "\ntrue\nfalse,320\n");
+        let old = text.replace("\nfalse\n", "\ntrue\nfalse,320\n");
         assert_eq!(Placement::decode(&old).unwrap(), value);
         let world = Placement {
             view: None,

@@ -1,8 +1,8 @@
-use super::{ConnectionCommand, ConnectionUpdate, Reporter, usage::Meter};
+use super::{ConnectionCommand, ConnectionUpdate, LatestConnections, Reporter, usage::Meter};
 use crate::connections::{Collector, Highlight, etw, pipe};
 use std::{
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -30,15 +30,13 @@ enum Active {
     },
 }
 
-type Latest = Arc<Mutex<Option<Result<ConnectionUpdate, String>>>>;
-
 /// One worker chooses the available source. Both roles use the same Collector;
 /// switching source retires old identities and never merges measurement clocks.
 pub(super) fn run(
     mut highlight: Highlight,
     requests: mpsc::Receiver<ConnectionCommand>,
     consumers: mpsc::SyncSender<(u64, etw::Consumer)>,
-    latest: Latest,
+    latest: LatestConnections,
     reporter: Reporter,
     retired: Arc<AtomicBool>,
 ) {
@@ -119,19 +117,16 @@ pub(super) fn run(
             collector,
             meter,
         }) = &mut active
+            && let Some(sample) = collector.collect(|| highlight).transpose()
         {
-            let result = match collector.collect(|| highlight) {
-                Ok(None) => None,
-                Ok(Some(publication)) => Some(Ok(ConnectionUpdate {
+            let update = sample
+                .map(|publication| ConnectionUpdate {
                     publication,
                     source: Source::Local(*generation),
                     usage: meter.sample(None),
-                })),
-                Err(error) => Some(Err(error.to_string())),
-            };
-            if let Some(result) = result {
-                publish(&latest, &reporter, result);
-            }
+                })
+                .map_err(|error| error.to_string());
+            publish(&latest, &reporter, update);
         }
         match requests.recv_timeout(Collector::POLL_INTERVAL) {
             Ok(command) => command.apply(&mut highlight, active.as_mut()),
@@ -160,7 +155,11 @@ impl ConnectionCommand {
     }
 }
 
-fn publish(latest: &Latest, reporter: &Reporter, result: Result<ConnectionUpdate, String>) {
+fn publish(
+    latest: &LatestConnections,
+    reporter: &Reporter,
+    result: Result<ConnectionUpdate, String>,
+) {
     let old = latest.lock().ok().and_then(|mut slot| slot.replace(result));
     drop(old);
     reporter.wake();

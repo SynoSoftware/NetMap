@@ -115,7 +115,7 @@ pub struct Work {
     network_changed: Arc<AtomicBool>,
     connections: Option<mpsc::SyncSender<ConnectionCommand>>,
     pending_highlight: Option<Highlight>,
-    latest_connections: Arc<Mutex<Option<std::result::Result<ConnectionUpdate, String>>>>,
+    latest_connections: LatestConnections,
     /// The window that hears of each reply; none until `set_endpoint`.
     endpoint: HWND,
     scene: Option<mpsc::SyncSender<scene::Request>>,
@@ -132,19 +132,18 @@ pub(crate) struct ConnectionUpdate {
     pub usage: Option<Usage>,
 }
 
+/// The newest update that the application has not taken yet.
+type LatestConnections = Arc<Mutex<Option<std::result::Result<ConnectionUpdate, String>>>>;
+
 enum ConnectionCommand {
     Configure(Highlight),
     Failed(u64, String),
 }
 
 struct OriginWork {
-    commands: mpsc::SyncSender<OriginCommand>,
+    /// Each request comes with the flag that cancels it.
+    requests: mpsc::SyncSender<(Request, Arc<AtomicBool>)>,
     current: Option<(u64, Arc<AtomicBool>)>,
-}
-
-enum OriginCommand {
-    Request(Request, Arc<AtomicBool>),
-    Stop,
 }
 
 impl Work {
@@ -156,14 +155,7 @@ impl Work {
         self.spawn("NetMap capture command", move || {
             let launched = match task::start() {
                 // Without the task, Windows asks the person.
-                Err(_) if ask => std::env::current_exe().and_then(|program| {
-                    shell_launch(
-                        &program.to_string_lossy(),
-                        "--collector",
-                        "runas",
-                        Some(HWND(owner as *mut _)),
-                    )
-                }),
+                Err(_) if ask => launch_collector(HWND(owner as *mut _)),
                 started => started.map(|()| None),
             };
             let collector = match launched {
@@ -208,60 +200,42 @@ impl Work {
         work.start_retirement()?;
         let retired = Arc::clone(&work.cancelled);
         let latest: broker::Latest = Arc::new(Mutex::new(None));
-        let (errors, failures) = mpsc::channel::<String>();
+        // The first message ends the collection, normally or with an error.
+        let (ends, end) = mpsc::channel::<std::result::Result<(), String>>();
         let (consumers, consumer_receiver) = mpsc::sync_channel::<etw::Consumer>(1);
         let result = (|| {
-            let consumer_errors = errors.clone();
+            let consumer_ends = ends.clone();
             let consumer_retired = Arc::clone(&retired);
             work.spawn("NetMap shared trace", move || {
-                let consumer = loop {
-                    match consumer_receiver.recv_timeout(Duration::from_millis(100)) {
-                        Ok(consumer) => break consumer,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                        Err(mpsc::RecvTimeoutError::Timeout)
-                            if consumer_retired.load(Ordering::Acquire) =>
-                        {
-                            return;
-                        }
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    }
+                let Ok(consumer) = consumer_receiver.recv() else {
+                    return;
                 };
+                if consumer_retired.load(Ordering::Acquire) {
+                    return;
+                }
                 let result = consumer.run();
                 if !consumer_retired.load(Ordering::Acquire) {
-                    let _ = consumer_errors.send(result.err().map_or_else(
+                    let error = result.err().map_or_else(
                         || "Trace consumer stopped".into(),
                         |error| error.to_string(),
-                    ));
-                    consumer_retired.store(true, Ordering::Release);
+                    );
+                    let _ = consumer_ends.send(Err(error));
                 }
             })?;
             let collect_retired = Arc::clone(&retired);
             let collect_latest = Arc::clone(&latest);
-            let collect_errors = errors.clone();
+            let collect_ends = ends.clone();
             work.spawn("NetMap shared observations", move || {
-                if let Err(error) = broker::collect(
-                    data,
-                    collect_latest,
-                    Arc::clone(&collect_retired),
-                    consumers,
-                ) {
-                    let _ = collect_errors.send(error);
-                    collect_retired.store(true, Ordering::Release);
-                }
+                let result = broker::collect(data, collect_latest, collect_retired, consumers);
+                let _ = collect_ends.send(result);
             })?;
             let server_retired = Arc::clone(&retired);
             work.spawn("NetMap shared snapshots", move || {
-                if let Err(error) = broker::serve(latest, Arc::clone(&server_retired)) {
-                    let _ = errors.send(error);
-                    server_retired.store(true, Ordering::Release);
-                }
+                broker::serve(latest, server_retired, ends);
             })?;
-            while !retired.load(Ordering::Acquire) {
-                thread::sleep(Duration::from_millis(100));
-            }
-            failures
-                .try_recv()
-                .map_or(Ok(()), |error| Err(io::Error::other(error)))
+            end.recv()
+                .map_err(io::Error::other)?
+                .map_err(io::Error::other)
         })();
         work.finish(Duration::from_secs(5));
         result
@@ -366,13 +340,11 @@ impl Work {
         let trace_commands = commands.clone();
         let trace_cancelled = Arc::clone(&retired);
         self.spawn("NetMap trace", move || {
-            while !trace_cancelled.load(Ordering::Acquire) {
-                let (generation, consumer) =
-                    match consumer_receiver.recv_timeout(Duration::from_millis(100)) {
-                        Ok(value) => value,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                    };
+            // The connections worker holds the only sender, so its end ends this.
+            while let Ok((generation, consumer)) = consumer_receiver.recv() {
+                if trace_cancelled.load(Ordering::Acquire) {
+                    break;
+                }
                 let result = consumer.run();
                 if !trace_cancelled.load(Ordering::Acquire) {
                     let error = result.err().map_or_else(
@@ -639,10 +611,7 @@ impl Work {
         }
         let work = self.origin.as_mut().unwrap();
         let cancelled = Arc::new(AtomicBool::new(false));
-        match work
-            .commands
-            .try_send(OriginCommand::Request(request, Arc::clone(&cancelled)))
-        {
+        match work.requests.try_send((request, Arc::clone(&cancelled))) {
             Ok(()) => work.current = Some((request.id(), cancelled)),
             // A cancelled queued request will complete and wake the owner,
             // which retries its current desired request. Never queue a history
@@ -662,9 +631,9 @@ impl Work {
         let retired = Arc::clone(&self.cancelled);
         let dirty = Arc::clone(&self.network_changed);
         let geolocation = Arc::clone(&self.geolocation);
-        let (commands, requests) = mpsc::sync_channel(1);
+        let (sender, requests) = mpsc::sync_channel::<(Request, Arc<AtomicBool>)>(1);
         self.spawn("NetMap origin", move || {
-            let watch = network::Watch::new(dirty, Arc::clone(&retired), reporter.clone());
+            let watch = network::Watch::new(dirty, reporter.clone());
             let watch = match watch {
                 Ok(watch) => {
                     reporter.send(Reply::NetworkWatch(Ok(())));
@@ -675,13 +644,10 @@ impl Work {
                     None
                 }
             };
-            while let Ok(command) = requests.recv() {
+            while let Ok((request, cancelled)) = requests.recv() {
                 if retired.load(Ordering::Acquire) {
                     break;
                 }
-                let OriginCommand::Request(request, cancelled) = command else {
-                    break;
-                };
                 let reply = match request {
                     Request::Discover { id } => {
                         #[cfg(test)]
@@ -741,7 +707,7 @@ impl Work {
             drop(watch);
         })?;
         self.origin = Some(OriginWork {
-            commands,
+            requests: sender,
             current: None,
         });
         Ok(())
@@ -829,16 +795,18 @@ impl Work {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        if let Some(origin) = &self.origin {
-            if let Some((_, cancel)) = &origin.current {
-                cancel.store(true, Ordering::Release);
-            }
-            let _ = origin.commands.try_send(OriginCommand::Stop);
+        if let Some(origin) = &self.origin
+            && let Some((_, cancel)) = &origin.current
+        {
+            cancel.store(true, Ordering::Release);
         }
     }
 
     pub fn finish(&mut self, allowance: Duration) {
+        // This still finds the current origin request, to cancel it.
         self.cancel();
+        // Workers wait for their next request until these senders are gone.
+        self.origin.take();
         self.appearance.take();
         if let Some(request) = self.pending_scene.take() {
             self.retire(retirement::Payload::Scene(request));
@@ -891,37 +859,32 @@ pub fn change_preferences(
     })
 }
 
-// Worker-only: shell extensions may wait or dispatch COM. Callers choose the
-// operation explicitly; only the capture command supplies an elevation verb.
-// The process is absent when the shell started none of its own.
-fn shell_launch(
-    program: &str,
-    parameters: &str,
-    verb: &str,
-    owner: Option<HWND>,
-) -> io::Result<Option<OwnedHandle>> {
+// Worker-only: shell extensions may wait or dispatch COM. Windows asks the
+// person for administrator rights. The process is absent when the shell started
+// none of its own.
+fn launch_collector(owner: HWND) -> io::Result<Option<OwnedHandle>> {
+    let program = std::env::current_exe()?;
     let _apartment =
         crate::host::shell_apartment().map_err(|error| io::Error::other(error.to_string()))?;
     use windows::Win32::UI::Shell::{
         SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
         ShellExecuteExW,
     };
-    let program = windows::core::HSTRING::from(program);
-    let parameters = windows::core::HSTRING::from(parameters);
-    let verb = windows::core::HSTRING::from(verb);
+    let program = windows::core::HSTRING::from(&*program.to_string_lossy());
     let mut launch = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOCLOSEPROCESS,
-        hwnd: owner.unwrap_or_default(),
-        lpVerb: windows::core::PCWSTR(verb.as_ptr()),
+        hwnd: owner,
+        lpVerb: w!("runas"),
         lpFile: windows::core::PCWSTR(program.as_ptr()),
-        lpParameters: windows::core::PCWSTR(parameters.as_ptr()),
+        lpParameters: w!("--collector"),
         nShow: SW_SHOWNORMAL.0,
         ..Default::default()
     };
-    // SAFETY: Strings outlive the call. The borrowed owner only associates the
-    // prompt with the UI. This worker has no message loop, so NOASYNC completes
-    // shell dispatch before its COM apartment exits; it never waits for the app.
+    // SAFETY: The program's path outlives the call. The borrowed owner only
+    // associates the prompt with the UI. This worker has no message loop, so
+    // NOASYNC completes shell dispatch before its COM apartment exits; it never
+    // waits for the app.
     unsafe { ShellExecuteExW(&mut launch) }.map_err(|_| io::Error::last_os_error())?;
     if launch.hProcess.is_invalid() {
         return Ok(None);
@@ -1105,7 +1068,6 @@ mod tests {
             top: 100,
             right: 1000,
             bottom: 700,
-            maximized: true,
             view: None,
         };
         let submitted = work.save_window_placement(directory.clone(), placement);

@@ -41,7 +41,8 @@ enum Retry {
 enum State {
     #[default]
     Waiting,
-    Blocked(String),
+    /// Windows gave no timer, so nothing would end a wait.
+    Blocked,
     Debouncing(Instant),
     Discovering {
         id: u64,
@@ -86,7 +87,7 @@ impl Origin {
     }
 
     fn started(&self) -> bool {
-        !matches!(self.state, State::Waiting | State::Blocked(_))
+        !matches!(self.state, State::Waiting | State::Blocked)
     }
 
     pub fn network_changed(&mut self, now: Instant) {
@@ -253,7 +254,7 @@ impl Origin {
     }
 
     pub fn timer_failed(&mut self) {
-        self.state = State::Blocked("Your location can't be updated.".into());
+        self.state = State::Blocked;
     }
 
     pub fn point(&self, world: Option<&World>) -> Option<Point> {
@@ -279,7 +280,7 @@ impl Origin {
             | State::Discovering { .. }
             | State::WaitingForData(_)
             | State::Locating { .. } => "Finding your location…".into(),
-            State::Blocked(reason) => reason.clone(),
+            State::Blocked => "Your location can't be updated.".into(),
             State::Ready { location: None, .. } => "Your location isn't known.".into(),
             State::Ready {
                 location: Some(location),

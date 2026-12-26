@@ -192,10 +192,9 @@ impl Application {
     pub(crate) fn native_broker_resume(&self) -> std::io::Result<()> {
         self.collection_allowed.set(true);
         let settings = self.settings.borrow();
-        self.work.borrow_mut().start_connections(Highlight {
-            bright: Duration::from_secs(settings.committed.bright_seconds),
-            fade: Duration::from_secs(settings.committed.fade_seconds),
-        })
+        self.work
+            .borrow_mut()
+            .start_connections(settings.committed.highlight())
     }
 
     #[cfg(test)]
@@ -305,10 +304,7 @@ impl Application {
                 };
                 *self.placement.borrow_mut() = placement::Restore::Ready(value);
             }
-            work::Reply::Palette(palette) => {
-                self.palettes.set(palette);
-                redraw |= self.apply_theme();
-            }
+            work::Reply::Palette(palette) => self.palettes.set(palette),
             work::Reply::Connections(Ok(update)) => {
                 let work::ConnectionUpdate {
                     publication,
@@ -411,11 +407,8 @@ impl Application {
         redraw |= self.apply_theme();
         {
             let settings = self.settings.borrow();
-            let highlight = Highlight {
-                bright: Duration::from_secs(settings.committed.bright_seconds),
-                fade: Duration::from_secs(settings.committed.fade_seconds),
-            };
             let choices = &settings.committed;
+            let highlight = choices.highlight();
             redraw |= self.map.set_dots(choices.dots, choices.dot_speed);
             let usage = self.usage.get().filter(|_| choices.stats);
             redraw |= self.map.set_usage(usage);
@@ -858,13 +851,11 @@ impl Application {
 
     pub fn take_window_placement(&self) -> Option<Option<placement::Placement>> {
         let mut state = self.placement.borrow_mut();
-        if !matches!(*state, placement::Restore::Ready(_)) {
+        let placement::Restore::Ready(value) = *state else {
             return None;
-        }
-        match std::mem::replace(&mut *state, placement::Restore::Applied) {
-            placement::Restore::Ready(value) => Some(value),
-            _ => unreachable!(),
-        }
+        };
+        *state = placement::Restore::Applied;
+        Some(value)
     }
 
     pub fn save_window_placement(&self, value: placement::Placement) {

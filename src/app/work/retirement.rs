@@ -1,4 +1,4 @@
-use super::{ConnectionUpdate, Reply, scene};
+use super::{LatestConnections, Reply, scene};
 use crate::{
     connections::{Publication, Snapshot},
     geography::World,
@@ -7,11 +7,9 @@ use crate::{
 use std::{
     collections::HashMap,
     mem::{Discriminant, discriminant},
-    sync::{Arc, Mutex, mpsc},
+    sync::{Arc, mpsc},
     time::Duration,
 };
-
-type Latest = Arc<Mutex<Option<Result<ConnectionUpdate, String>>>>;
 
 /// Plain collection payloads only. Native windows and graphics stay on the UI
 /// thread. Retiring a last Arc can otherwise free hundreds of thousands of cells
@@ -22,7 +20,7 @@ pub(super) enum Payload {
     Publication(Publication),
     Scene(scene::Request),
     Reply(Box<Reply>),
-    Latest(Latest),
+    Latest(LatestConnections),
     Replies(mpsc::Receiver<Reply>),
 }
 
@@ -30,7 +28,7 @@ enum Guard {
     Model(Arc<Model>),
     World(Arc<World>),
     Snapshot(Arc<Snapshot>),
-    Latest(Latest),
+    Latest(LatestConnections),
 }
 
 impl Guard {
@@ -127,7 +125,13 @@ pub(super) fn run(receiver: mpsc::Receiver<Payload>) {
         if disconnected {
             std::thread::sleep(Duration::from_millis(50));
         } else {
-            match receiver.recv_timeout(Duration::from_millis(50)) {
+            // Only a guard that others still hold needs another look.
+            let received = if pending.0.is_empty() {
+                receiver.recv().map_err(mpsc::RecvTimeoutError::from)
+            } else {
+                receiver.recv_timeout(Duration::from_millis(50))
+            };
+            match received {
                 Ok(payload) => pending.accept(payload),
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => disconnected = true,

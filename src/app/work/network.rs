@@ -20,7 +20,6 @@ use windows::{
 
 struct Context {
     dirty: Arc<AtomicBool>,
-    retired: Arc<AtomicBool>,
     active: AtomicBool,
     reporter: Reporter,
 }
@@ -33,16 +32,11 @@ pub(super) struct Watch {
 }
 
 impl Watch {
-    pub fn new(
-        dirty: Arc<AtomicBool>,
-        retired: Arc<AtomicBool>,
-        reporter: Reporter,
-    ) -> Result<Self> {
+    pub fn new(dirty: Arc<AtomicBool>, reporter: Reporter) -> Result<Self> {
         let mut watch = Self {
             handles: Vec::with_capacity(2),
             context: Some(Box::new(Context {
                 dirty,
-                retired,
                 active: AtomicBool::new(true),
                 reporter,
             })),
@@ -93,7 +87,7 @@ unsafe fn changed(context: *const c_void) {
     // SAFETY: Watch retains this pointer until both registrations are drained.
     let context = unsafe { &*context.cast::<Context>() };
     if context.active.load(Ordering::Acquire)
-        && !context.retired.load(Ordering::Acquire)
+        && !context.reporter.cancelled.load(Ordering::Acquire)
         && !context.dirty.swap(true, Ordering::AcqRel)
     {
         // No channel send or wait: a full reply queue cannot lose the hint.
@@ -139,7 +133,6 @@ mod tests {
         let dirty = Arc::new(AtomicBool::new(false));
         let context = Context {
             dirty: Arc::clone(&dirty),
-            retired: Arc::clone(&retired),
             active: AtomicBool::new(true),
             reporter: Reporter {
                 sender,

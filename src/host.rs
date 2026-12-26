@@ -404,7 +404,6 @@ impl Host {
                 top: bounds.top,
                 right: bounds.right,
                 bottom: bounds.bottom,
-                maximized: false,
                 view: self.saved_view.get().or_else(|| self.app.map.view()),
             });
     }

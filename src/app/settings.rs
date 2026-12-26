@@ -1,5 +1,9 @@
 use super::Problem;
-use crate::map::{DotSpeed, Dots};
+use crate::{
+    connections::Highlight,
+    map::{DotSpeed, Dots},
+};
+use std::time::Duration;
 
 mod shortcut;
 pub(super) mod storage;
@@ -66,6 +70,13 @@ pub enum Change {
 }
 
 impl Preferences {
+    pub fn highlight(&self) -> Highlight {
+        Highlight {
+            bright: Duration::from_secs(self.bright_seconds),
+            fade: Duration::from_secs(self.fade_seconds),
+        }
+    }
+
     pub fn apply(&mut self, changes: &[Change]) {
         for change in changes.iter().cloned() {
             match change {

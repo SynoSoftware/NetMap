@@ -1,4 +1,4 @@
-use super::{Detail, Preferences, Shortcut, Theme};
+use super::{Detail, Preferences, Theme};
 use crate::map::{DotSpeed, Dots};
 use std::{io, path::Path};
 
@@ -66,54 +66,58 @@ fn decode(text: &str) -> io::Result<Preferences> {
             return Err(invalid());
         }
     }
-    let field = |key| fields.get(key).copied().ok_or_else(invalid);
-    let value = Preferences {
-        detail: match field("detail")? {
+    let required = |key| fields.get(key).copied().ok_or_else(invalid);
+    let mut value = Preferences {
+        detail: match required("detail")? {
             "countries" => Detail::Countries,
             "cities" => Detail::Cities,
             _ => return Err(invalid()),
         },
-        theme: match fields.get("theme").copied() {
-            None | Some("system") => Theme::System,
-            Some("light") => Theme::Light,
-            Some("dark") => Theme::Dark,
+        bright_seconds: required("bright")?.parse().map_err(|_| invalid())?,
+        fade_seconds: required("fade")?.parse().map_err(|_| invalid())?,
+        ..Preferences::default()
+    };
+    // The files of earlier versions lack some of the other choices.
+    if let Some(&theme) = fields.get("theme") {
+        value.theme = match theme {
+            "system" => Theme::System,
+            "light" => Theme::Light,
+            "dark" => Theme::Dark,
             _ => return Err(invalid()),
-        },
-        bright_seconds: field("bright")?.parse().map_err(|_| invalid())?,
-        fade_seconds: field("fade")?.parse().map_err(|_| invalid())?,
-        desktop: match fields.get("desktop").copied() {
-            None => Preferences::default().desktop,
-            Some(desktop) => desktop.parse().map_err(|_| invalid())?,
-        },
-        monitors: fields
-            .get("monitor")
-            .copied()
-            .unwrap_or_default()
+        };
+    }
+    if let Some(desktop) = fields.get("desktop") {
+        value.desktop = desktop.parse().map_err(|_| invalid())?;
+    }
+    if let Some(monitors) = fields.get("monitor") {
+        value.monitors = monitors
             .split(NEXT)
             .filter(|monitor| !monitor.is_empty())
             .map(Into::into)
-            .collect(),
-        move_key: match fields.get("move_key") {
-            None => Shortcut::default(),
-            Some(key) => key.parse().map_err(|()| invalid())?,
-        },
-        dots: match fields.get("dots").copied() {
-            None | Some("off") => Dots::Off,
-            Some("window") => Dots::Window,
-            Some("everywhere") => Dots::Everywhere,
+            .collect();
+    }
+    if let Some(key) = fields.get("move_key") {
+        value.move_key = key.parse().map_err(|()| invalid())?;
+    }
+    if let Some(&dots) = fields.get("dots") {
+        value.dots = match dots {
+            "off" => Dots::Off,
+            "window" => Dots::Window,
+            "everywhere" => Dots::Everywhere,
             _ => return Err(invalid()),
-        },
-        dot_speed: match fields.get("dot_speed").copied() {
-            None | Some("medium") => DotSpeed::Medium,
-            Some("slow") => DotSpeed::Slow,
-            Some("fast") => DotSpeed::Fast,
+        };
+    }
+    if let Some(&speed) = fields.get("dot_speed") {
+        value.dot_speed = match speed {
+            "slow" => DotSpeed::Slow,
+            "medium" => DotSpeed::Medium,
+            "fast" => DotSpeed::Fast,
             _ => return Err(invalid()),
-        },
-        stats: match fields.get("stats").copied() {
-            None => false,
-            Some(stats) => stats.parse().map_err(|_| invalid())?,
-        },
-    };
+        };
+    }
+    if let Some(stats) = fields.get("stats") {
+        value.stats = stats.parse().map_err(|_| invalid())?;
+    }
     if valid(&value) {
         Ok(value)
     } else {
@@ -213,6 +217,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert_eq!(decode(&legacy).unwrap(), Preferences::default());
+        assert!(decode("NetMap preferences 1\n").is_err());
         let removed = "speeds=top-left\nshow_cpu=true\norigin=manual\nlatitude=-5.5\nlongitude=123.25\nexcluded=C:\\a.exe\nexcluded=C:\\b.exe\n";
         assert_eq!(decode(&(encode(&value) + removed)).unwrap(), value);
         assert!(decode(&encode(&value).replace("theme=dark", "theme=invalid")).is_err());
