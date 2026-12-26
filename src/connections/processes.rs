@@ -299,21 +299,17 @@ impl Processes {
             if !self.ended.contains(&fact) {
                 self.ended.push(fact);
             }
-            let candidates: Vec<_> = episodes
-                .iter()
-                .enumerate()
-                .filter(|(_, episode)| {
-                    episode.trace.is_some_and(|trace| {
-                        trace.proof != Proof::Lost
-                            && trace.key == fact.key
-                            && trace.first <= fact.at
-                            && trace.end.is_none_or(|end| fact.at <= end)
-                    })
-                })
-                .map(|(index, _)| index)
-                .collect();
-            if candidates.len() == 1 {
-                episodes[candidates[0]].trace.as_mut().unwrap().end = Some(fact.at);
+            let mut matching = episodes
+                .iter_mut()
+                .filter_map(|episode| episode.trace.as_mut())
+                .filter(|trace| {
+                    trace.proof != Proof::Lost
+                        && trace.key == fact.key
+                        && trace.first <= fact.at
+                        && trace.end.is_none_or(|end| fact.at <= end)
+                });
+            if let (Some(trace), None) = (matching.next(), matching.next()) {
+                trace.end = Some(fact.at);
             }
             return;
         }
@@ -384,40 +380,38 @@ impl Processes {
                     continue;
                 }
                 let end = trace.end.unwrap_or(now);
-                let candidates: Vec<_> = episodes
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, episode)| {
-                        episode.sequence.is_some()
-                            && episode.trace.is_none()
-                            && episode.seen.is_some_and(|seen| {
-                                (seen.first.begin > trace.first && seen.last.end < end)
-                                    || (trace.born
-                                        && seen.first.end >= trace.first
-                                        && seen.last.begin > trace.first
-                                        && seen.last.end < end)
-                                    || (!trace.born
-                                        && seen.first.end < trace.first
-                                        && seen.last.begin > trace.first
-                                        && seen.last.end < end)
-                            })
-                    })
-                    .map(|(index, _)| index)
-                    .collect();
-                if candidates.len() != 1 {
-                    let unclaimed = candidates.is_empty()
-                        && (trace.born
-                            || !episodes.iter().any(|episode| episode.sequence.is_some()));
-                    trace.proof = if unclaimed {
-                        Proof::Trusted
-                    } else {
-                        Proof::Ambiguous
-                    };
-                    episodes[index].trace = Some(trace);
-                    index += 1;
-                    continue;
-                }
-                let candidate = candidates[0];
+                let mut candidates = (0..episodes.len()).filter(|&index| {
+                    let episode = &episodes[index];
+                    episode.sequence.is_some()
+                        && episode.trace.is_none()
+                        && episode.seen.is_some_and(|seen| {
+                            (seen.first.begin > trace.first && seen.last.end < end)
+                                || (trace.born
+                                    && seen.first.end >= trace.first
+                                    && seen.last.begin > trace.first
+                                    && seen.last.end < end)
+                                || (!trace.born
+                                    && seen.first.end < trace.first
+                                    && seen.last.begin > trace.first
+                                    && seen.last.end < end)
+                        })
+                });
+                let candidate = match (candidates.next(), candidates.next()) {
+                    (Some(candidate), None) => candidate,
+                    (first, _) => {
+                        let unclaimed = first.is_none()
+                            && (trace.born
+                                || !episodes.iter().any(|episode| episode.sequence.is_some()));
+                        trace.proof = if unclaimed {
+                            Proof::Trusted
+                        } else {
+                            Proof::Ambiguous
+                        };
+                        episodes[index].trace = Some(trace);
+                        index += 1;
+                        continue;
+                    }
+                };
                 if episodes[index].used && episodes[candidate].used {
                     episodes[index].trace.as_mut().unwrap().proof = Proof::Ambiguous;
                     index += 1;

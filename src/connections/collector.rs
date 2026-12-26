@@ -1,12 +1,13 @@
 use std::{
     collections::VecDeque,
     io,
+    net::IpAddr,
     sync::{Arc, mpsc::Receiver},
     time::Instant,
 };
 
 use super::{
-    Bytes, Coverage, Event, Highlight, Model, Protocol, Snapshot, Table, TcpRow, Tuple,
+    Bytes, Coverage, Highlight, Model, Protocol, Snapshot, Table, TcpRow, Tuple,
     adapters::Adapters,
     etw::{self, Clock, Kind},
     processes::{Census, Processes},
@@ -317,11 +318,15 @@ impl Collector {
             } else {
                 self.processes.resolve(fact.pid, fact.at)
             };
-        let scoped = fact.local.scope() == 0 && fact.remote.scope() == 0
-            && [fact.local.address(), fact.remote.address()].iter().all(|address| {
-                !matches!(address, std::net::IpAddr::V6(ip) if ip.is_unicast_link_local() || ip.is_multicast())
+        // The trace gives no IPv6 scope, so an address that needs one does not
+        // identify its endpoint.
+        let needs_scope = [fact.local.address(), fact.remote.address()]
+            .iter()
+            .any(|address| match address {
+                IpAddr::V4(_) => false,
+                IpAddr::V6(ip) => ip.is_unicast_link_local() || ip.is_multicast(),
             });
-        let Some(process) = process.filter(|_| scoped) else {
+        let Some(process) = process.filter(|_| !needs_scope) else {
             if let Kind::Transfer(bytes) = fact.kind {
                 self.unattributed(fact, bytes);
             }
@@ -332,16 +337,11 @@ impl Collector {
             local: fact.local,
             remote: fact.remote,
         };
-        self.model.event(match fact.kind {
-            Kind::Opened => Event::TcpOpened { tuple, at: fact.at },
-            Kind::Closed => Event::TcpClosed { tuple, at: fact.at },
-            Kind::Transfer(bytes) => Event::Transfer {
-                tuple,
-                protocol: fact.protocol,
-                at: fact.at,
-                bytes,
-            },
-        });
+        match fact.kind {
+            Kind::Opened => self.model.open(tuple, fact.at),
+            Kind::Closed => self.model.close(tuple, fact.at),
+            Kind::Transfer(bytes) => self.model.transfer(tuple, fact.protocol, fact.at, bytes),
+        }
         if uncertain && fact.kind == Kind::Opened {
             self.model.gap(self.loss_boundary);
         }
@@ -671,6 +671,59 @@ mod tests {
             snapshot.bytes.received,
             snapshot.unattributed().received + assigned.iter().map(|(_, bytes)| bytes).sum::<u64>()
         );
+    }
+
+    #[test]
+    fn an_address_that_needs_a_scope_gets_a_row_without_a_process() {
+        let mut source = source();
+        for moment in [1, 3] {
+            source.processes.observe(&Census {
+                window: Window {
+                    begin: Duration::from_secs(moment),
+                    end: Duration::from_secs(moment),
+                },
+                sequences: HashMap::from([(42, 100)]),
+            });
+        }
+        let bytes = Bytes {
+            received: 10,
+            sent: 20,
+        };
+        let cases = [
+            (Endpoint::new("[fe80::2]:443".parse().unwrap()), None),
+            (
+                Endpoint::new("[2001:db8::2]:443".parse().unwrap()),
+                Some(42),
+            ),
+        ];
+        for (remote, _) in cases {
+            source.accept(etw::Fact {
+                at: Duration::from_secs(2),
+                pid: 42,
+                protocol: Protocol::Tcp,
+                local: Endpoint::new("[2001:db8::1]:50000".parse().unwrap()),
+                remote,
+                kind: Kind::Transfer(bytes),
+            });
+        }
+        let snapshot = source.model.publish(
+            Duration::from_secs(4),
+            Highlight {
+                bright: Duration::from_secs(10),
+                fade: Duration::from_secs(20),
+            },
+            Coverage::Complete,
+        );
+        assert_eq!(snapshot.observations.len(), 2);
+        for (remote, pid) in cases {
+            let row = snapshot
+                .observations
+                .iter()
+                .find(|row| row.tuple.remote == remote)
+                .unwrap();
+            assert_eq!(row.tuple.process.map(|process| process.pid), pid);
+            assert_eq!(row.bytes, bytes);
+        }
     }
 
     #[test]

@@ -21,26 +21,15 @@ fn tuple() -> Tuple {
 }
 
 fn open(model: &mut Model, at: u64) {
-    model.event(Event::TcpOpened {
-        tuple: tuple(),
-        at: time(at),
-    });
+    model.open(tuple(), time(at));
 }
 
 fn close(model: &mut Model, at: u64) {
-    model.event(Event::TcpClosed {
-        tuple: tuple(),
-        at: time(at),
-    });
+    model.close(tuple(), time(at));
 }
 
 fn transfer(model: &mut Model, protocol: Protocol, at: u64, received: u64, sent: u64) {
-    model.event(Event::Transfer {
-        tuple: tuple(),
-        protocol,
-        at: time(at),
-        bytes: Bytes { received, sent },
-    });
+    model.transfer(tuple(), protocol, time(at), Bytes { received, sent });
 }
 
 fn publish(model: &mut Model, at: u64) -> Snapshot {
@@ -125,23 +114,12 @@ fn transferring_counts_positive_measured_observations_once_including_unplottable
             ..tuple()
         };
         if protocol == Protocol::Tcp {
-            model.event(Event::TcpOpened {
-                tuple: flow,
-                at: time(1),
-            });
+            model.open(flow, time(1));
         }
-        model.event(Event::Transfer {
-            tuple: flow,
-            protocol,
-            at: time(2),
-            bytes: Bytes { received, sent },
-        });
+        model.transfer(flow, protocol, time(2), Bytes { received, sent });
         flows.push(flow);
     }
-    model.event(Event::TcpClosed {
-        tuple: flows[3],
-        at: time(3),
-    });
+    model.close(flows[3], time(3));
     let unavailable = flows[4];
     model.unattributed(
         Protocol::Tcp,
@@ -163,15 +141,15 @@ fn transferring_counts_positive_measured_observations_once_including_unplottable
         .unwrap();
     assert!(unavailable.bytes.active() && unavailable.rates.is_none());
     assert_eq!(publish(&mut model, 5).transferring, 0);
-    model.event(Event::Transfer {
-        tuple: flows[1],
-        protocol: Protocol::Tcp,
-        at: time(6),
-        bytes: Bytes {
+    model.transfer(
+        flows[1],
+        Protocol::Tcp,
+        time(6),
+        Bytes {
             received: 10,
             sent: 0,
         },
-    });
+    );
     let restricted = model.publish(time(7), HIGHLIGHT, Coverage::Restricted);
     assert!(restricted.bytes.active());
     assert_eq!(restricted.transferring, 1);
@@ -201,23 +179,14 @@ fn endpoint_ownership_requires_one_lifetime_and_retires_with_its_history() {
         }),
         ..first
     };
-    model.event(Event::TcpOpened {
-        tuple: second,
-        at: time(4),
-    });
+    model.open(second, time(4));
     assert_eq!(model.tcp_owner(first.local, first.remote, time(5)), None);
-    model.event(Event::TcpClosed {
-        tuple: first,
-        at: time(6),
-    });
+    model.close(first, time(6));
     assert_eq!(
         model.tcp_owner(first.local, first.remote, time(7)),
         second.process
     );
-    model.event(Event::TcpClosed {
-        tuple: second,
-        at: time(8),
-    });
+    model.close(second, time(8));
     publish(&mut model, 9);
     publish(&mut model, 40);
     assert!(model.endpoints.is_empty());
@@ -522,6 +491,26 @@ fn stale_table_presence_never_resurrects_closed_tcp_or_retires_a_newer_opening()
 }
 
 #[test]
+fn a_later_empty_table_leaves_the_exact_end_of_a_closed_connection() {
+    let mut model = Model::new(time(0));
+    open(&mut model, 1);
+    close(&mut model, 5);
+    model.reconcile(scan(6, 7, false, true));
+    transfer(&mut model, Protocol::Tcp, 3, 40, 60);
+    let snapshot = publish(&mut model, 8);
+    assert_eq!(snapshot.observations.len(), 1);
+    assert_eq!(snapshot.observations[0].life, Life::EndedTcp);
+    assert_eq!(
+        snapshot.observations[0].bytes,
+        Bytes {
+            received: 40,
+            sent: 60
+        }
+    );
+    assert_eq!(snapshot.unattributed(), Bytes::default());
+}
+
+#[test]
 fn partial_tables_retire_nothing_and_reappearance_after_an_absence_gets_a_new_id() {
     let mut model = Model::new(time(0));
     model.reconcile(scan(1, 2, true, true));
@@ -633,10 +622,7 @@ fn mapped_ipv4_has_one_identity_and_ipv6_endpoint_scopes_stay_distinct() {
     open(&mut model, 1);
     let mut next = tuple();
     next.process.as_mut().unwrap().generation += 1;
-    model.event(Event::TcpOpened {
-        tuple: next,
-        at: time(2),
-    });
+    model.open(next, time(2));
     let snapshot = publish(&mut model, 3);
     assert_eq!(snapshot.observations.len(), 2);
     assert_ne!(snapshot.observations[0].id, snapshot.observations[1].id);
@@ -652,16 +638,16 @@ fn many_connections_conserve_totals_and_keep_stable_publication_order() {
     for port in 1024..6024 {
         let mut tuple = tuple();
         tuple.local = Endpoint::new(SocketAddr::new(tuple.local.address(), port));
-        model.event(Event::TcpOpened { tuple, at: time(1) });
-        model.event(Event::Transfer {
+        model.open(tuple, time(1));
+        model.transfer(
             tuple,
-            protocol: Protocol::Tcp,
-            at: time(2),
-            bytes: Bytes {
+            Protocol::Tcp,
+            time(2),
+            Bytes {
                 received: port as u64,
                 sent: 100,
             },
-        });
+        );
     }
     let first = publish(&mut model, 3);
     let next = publish(&mut model, 5);

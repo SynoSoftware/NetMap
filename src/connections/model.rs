@@ -151,24 +151,6 @@ impl Window {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum Event {
-    TcpOpened {
-        tuple: Tuple,
-        at: Duration,
-    },
-    TcpClosed {
-        tuple: Tuple,
-        at: Duration,
-    },
-    Transfer {
-        tuple: Tuple,
-        protocol: Protocol,
-        at: Duration,
-        bytes: Bytes,
-    },
-}
-
-#[derive(Clone, Copy, Debug)]
 pub struct TcpRow {
     pub tuple: Tuple,
     pub state: TcpState,
@@ -191,7 +173,7 @@ pub enum Coverage {
     Lost,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Highlight {
     pub bright: Duration,
     pub fade: Duration,
@@ -297,7 +279,6 @@ impl Birth {
 
 enum State {
     Tcp(TcpState),
-    EndedTcp,
     Udp,
     ObservedTraffic(Protocol),
 }
@@ -336,15 +317,10 @@ impl Record {
             && self.end.is_none_or(|end| end.end >= window.begin)
     }
 
-    fn end_tcp(&mut self, window: Window) {
-        self.end = Some(window);
-        self.state = State::EndedTcp;
-    }
-
     fn life(&self, now: Duration) -> Life {
         match self.state {
+            State::Tcp(_) if self.end.is_some() => Life::EndedTcp,
             State::Tcp(state) => Life::Tcp(state),
-            State::EndedTcp => Life::EndedTcp,
             State::Udp if self.end.is_some() || now >= self.evidence.saturating_add(UDP_IDLE) => {
                 Life::ExpiredUdp {
                     last_seen: self.evidence,
@@ -435,25 +411,12 @@ impl Model {
             gap: None,
         };
         if let Some(capture) = absence.filter(|capture| capture.begin > birth.upper()) {
-            record.end_tcp(Window {
+            record.end = Some(Window {
                 begin: evidence,
                 end: capture.end,
             });
         }
         record
-    }
-
-    pub fn event(&mut self, event: Event) {
-        match event {
-            Event::TcpOpened { tuple, at } => self.open(tuple, at),
-            Event::TcpClosed { tuple, at } => self.close(tuple, at),
-            Event::Transfer {
-                tuple,
-                protocol,
-                at,
-                bytes,
-            } => self.transfer(tuple, protocol, at, bytes),
-        }
     }
 
     /// Native evidence without an unambiguous process or endpoint identity
@@ -545,7 +508,7 @@ impl Model {
         }
     }
 
-    fn open(&mut self, tuple: Tuple, at: Duration) {
+    pub(super) fn open(&mut self, tuple: Tuple, at: Duration) {
         let key = (Protocol::Tcp, tuple);
         let history = self.histories.entry(key).or_default();
         if history.retired_through.is_some_and(|end| at <= end) {
@@ -558,37 +521,32 @@ impl Model {
         {
             return;
         }
-        // A delayed unique opening may explain a provisional startup row. It
-        // must precede that capture and all other known lifetimes at this tuple.
-        let provisional: Vec<_> = records
-            .iter()
-            .enumerate()
-            .filter_map(|(index, record)| match record.birth {
-                Birth::Observed { window, after }
-                    if at <= window.begin
-                        && after.is_none_or(|absence| at > absence.begin)
-                        && record.end.is_none_or(|end| at < end.begin) =>
-                {
-                    Some(index)
-                }
-                _ => None,
-            })
-            .collect();
         let conflict = records.iter().any(|record| {
             matches!(record.birth, Birth::Opened(birth) if birth <= at)
                 && record.end.is_none_or(|end| at <= end.end)
         });
-        if provisional.len() == 1 && !conflict {
-            records[provisional[0]].birth = Birth::Opened(at);
-            return;
-        }
-        if !provisional.is_empty() {
-            history.mark_uncertain();
-            return;
+        // A delayed unique opening may explain a provisional startup row. It
+        // must precede that capture and all other known lifetimes at this tuple.
+        let mut provisional = (0..records.len()).filter(|&index| {
+            let record = &records[index];
+            matches!(record.birth, Birth::Observed { window, after }
+                if at <= window.begin && after.is_none_or(|absence| at > absence.begin))
+                && record.end.is_none_or(|end| at < end.begin)
+        });
+        match (provisional.next(), provisional.next()) {
+            (None, _) => {}
+            (Some(index), None) if !conflict => {
+                records[index].birth = Birth::Opened(at);
+                return;
+            }
+            _ => {
+                history.mark_uncertain();
+                return;
+            }
         }
         for record in records.iter_mut() {
             if record.end.is_none() && record.birth.upper() < at {
-                record.end_tcp(Window {
+                record.end = Some(Window {
                     begin: record.evidence,
                     end: at,
                 });
@@ -601,22 +559,16 @@ impl Model {
         let mut record = self.record(key, Birth::Opened(at), State::Tcp(TcpState::Established));
         if let Some(end) = successor {
             if record.end.is_none_or(|known| end < known.end) {
-                record.end_tcp(Window { begin: at, end });
+                record.end = Some(Window { begin: at, end });
             }
             record.uncertain = true;
         }
         self.histories.entry(key).or_default().records.push(record);
     }
 
-    fn close(&mut self, tuple: Tuple, at: Duration) {
+    pub(super) fn close(&mut self, tuple: Tuple, at: Duration) {
         let key = (Protocol::Tcp, tuple);
-        if !self.histories.contains_key(&key) {
-            let mut record = self.record(key, Birth::observed(Window::point(at)), State::EndedTcp);
-            record.end = Some(Window::point(at));
-            self.histories.entry(key).or_default().records.push(record);
-            return;
-        }
-        let history = self.histories.get_mut(&key).unwrap();
+        let history = self.histories.entry(key).or_default();
         if history.retired_through.is_some_and(|end| at <= end) {
             return;
         }
@@ -624,47 +576,49 @@ impl Model {
         let boundary = records
             .iter()
             .any(|record| record.birth.lower() == Some(at));
-        let matching: Vec<_> = records
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| record.can_close(at))
-            .map(|(index, _)| index)
-            .collect();
-        if matching.is_empty()
-            && records
-                .iter()
-                .any(|record| record.gap.is_some() && record.overlaps(Window::point(at)))
-        {
+        let mut matching = (0..records.len()).filter(|&index| records[index].can_close(at));
+        match (matching.next(), matching.next()) {
+            (Some(index), None) if !boundary => {
+                records[index].end = Some(Window::point(at));
+            }
             // The gap can hide which connection this one closes.
-            return;
+            (None, _)
+                if records
+                    .iter()
+                    .any(|record| record.gap.is_some() && record.overlaps(Window::point(at))) => {}
+            // No known connection opened before this end, so it gets its own record.
+            (None, _)
+                if !boundary
+                    && records
+                        .iter()
+                        .all(|record| record.birth.lower().is_some_and(|birth| at < birth)) =>
+            {
+                let mut record = self.record(
+                    key,
+                    Birth::observed(Window::point(at)),
+                    State::Tcp(TcpState::Closed),
+                );
+                record.end = Some(Window::point(at));
+                self.histories.entry(key).or_default().records.push(record);
+            }
+            _ => history.mark_uncertain(),
         }
-        if !boundary && matching.len() == 1 {
-            let record = &mut records[matching[0]];
-            record.end_tcp(Window::point(at));
-            return;
-        }
-        if !boundary
-            && matching.is_empty()
-            && records
-                .iter()
-                .all(|record| record.birth.lower().is_some_and(|birth| at < birth))
-        {
-            let mut record = self.record(key, Birth::observed(Window::point(at)), State::EndedTcp);
-            record.end = Some(Window::point(at));
-            self.histories.entry(key).or_default().records.push(record);
-            return;
-        }
-        history.mark_uncertain();
     }
 
-    fn transfer(&mut self, tuple: Tuple, protocol: Protocol, at: Duration, bytes: Bytes) {
+    pub(super) fn transfer(
+        &mut self,
+        tuple: Tuple,
+        protocol: Protocol,
+        at: Duration,
+        bytes: Bytes,
+    ) {
         if !bytes.active() {
             return;
         }
         self.pending.add(bytes);
         let key = (protocol, tuple);
         if tuple.process.is_none() {
-            self.traffic(tuple, protocol, at, bytes);
+            self.unowned(key, at, bytes);
             return;
         }
         if protocol == Protocol::Udp {
@@ -692,44 +646,38 @@ impl Model {
         let boundary = records
             .iter()
             .any(|record| record.birth.lower() == Some(at));
-        let matching: Vec<_> = records
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| record.contains(at))
-            .map(|(index, _)| index)
-            .collect();
-        if matching.is_empty()
-            && records
-                .iter()
-                .any(|record| record.gap.is_some() && record.overlaps(Window::point(at)))
-        {
-            self.unowned(key, at, bytes);
-            return;
-        }
-        if !boundary && matching.len() == 1 {
-            let record = &mut records[matching[0]];
-            record.pending.add(bytes);
-            record.evidence = record.evidence.max(at);
-        } else {
-            history.mark_uncertain();
-            self.unowned(key, at, bytes);
+        let mut matching = (0..records.len()).filter(|&index| records[index].contains(at));
+        match (matching.next(), matching.next()) {
+            (Some(index), None) if !boundary => {
+                let record = &mut records[index];
+                record.pending.add(bytes);
+                record.evidence = record.evidence.max(at);
+            }
+            // The gap can hide which connection carried this traffic.
+            (None, _)
+                if records
+                    .iter()
+                    .any(|record| record.gap.is_some() && record.overlaps(Window::point(at))) =>
+            {
+                self.unowned(key, at, bytes);
+            }
+            _ => {
+                history.mark_uncertain();
+                self.unowned(key, at, bytes);
+            }
         }
     }
 
-    fn unowned(&mut self, key: (Protocol, Tuple), at: Duration, bytes: Bytes) {
-        self.traffic(
+    /// Traffic without one certain owner keeps its endpoints and its bytes in
+    /// a row without a process.
+    fn unowned(&mut self, (protocol, tuple): (Protocol, Tuple), at: Duration, bytes: Bytes) {
+        let key = (
+            protocol,
             Tuple {
                 process: None,
-                ..key.1
+                ..tuple
             },
-            key.0,
-            at,
-            bytes,
         );
-    }
-
-    fn traffic(&mut self, tuple: Tuple, protocol: Protocol, at: Duration, bytes: Bytes) {
-        let key = (protocol, tuple);
         if let Some(record) = self.histories.get_mut(&key).and_then(|history| {
             history
                 .records
@@ -757,42 +705,40 @@ impl Model {
             return;
         }
         let records = &mut history.records;
-        let matching: Vec<_> = records
-            .iter()
-            .enumerate()
-            .filter(|(_, record)| {
-                at >= record.birth.upper()
-                    && at < record.evidence.saturating_add(UDP_IDLE)
-                    && record.end.is_none_or(|end| at < end.end)
-            })
-            .map(|(index, _)| index)
-            .collect();
-        if matching.len() == 1 {
-            let record = &mut records[matching[0]];
-            record.pending.add(bytes);
-            record.evidence = record.evidence.max(at);
-            if record
-                .end
-                .is_some_and(|end| record.evidence.saturating_add(UDP_IDLE) > end.end)
-            {
-                // Late evidence bridges what previously looked like inactivity.
-                // Keep published identities, but leave the overlap unattributed.
-                record.end = None;
-                history.mark_uncertain();
+        let mut matching = (0..records.len()).filter(|&index| {
+            let record = &records[index];
+            at >= record.birth.upper()
+                && at < record.evidence.saturating_add(UDP_IDLE)
+                && record.end.is_none_or(|end| at < end.end)
+        });
+        match (matching.next(), matching.next()) {
+            (Some(index), None) => {
+                let record = &mut records[index];
+                record.pending.add(bytes);
+                record.evidence = record.evidence.max(at);
+                if record
+                    .end
+                    .is_some_and(|end| record.evidence.saturating_add(UDP_IDLE) > end.end)
+                {
+                    // Late evidence bridges what previously looked like inactivity.
+                    // Keep published identities, but leave the overlap unattributed.
+                    record.end = None;
+                    history.mark_uncertain();
+                }
             }
-            return;
+            (None, _) if records.iter().all(|record| at >= record.birth.upper()) => {
+                for record in records.iter_mut().filter(|record| record.end.is_none()) {
+                    record.end = Some(Window::point(at));
+                }
+                let mut record = self.record(key, Birth::observed(Window::point(at)), State::Udp);
+                record.pending.add(bytes);
+                self.histories.entry(key).or_default().records.push(record);
+            }
+            _ => {
+                history.mark_uncertain();
+                self.unowned(key, at, bytes);
+            }
         }
-        if matching.len() > 1 || records.iter().any(|record| at < record.birth.upper()) {
-            history.mark_uncertain();
-            self.unowned(key, at, bytes);
-            return;
-        }
-        for record in records.iter_mut().filter(|record| record.end.is_none()) {
-            record.end = Some(Window::point(at));
-        }
-        let mut record = self.record(key, Birth::observed(Window::point(at)), State::Udp);
-        record.pending.add(bytes);
-        self.histories.entry(key).or_default().records.push(record);
     }
 
     pub fn reconcile(&mut self, table: Table) {
@@ -802,36 +748,33 @@ impl Model {
             present.insert(key);
             let history = self.histories.entry(key).or_default();
             let records = &mut history.records;
-            let matching: Vec<_> = records
-                .iter()
-                .enumerate()
-                .filter(|(_, record)| {
-                    !matches!(record.state, State::ObservedTraffic(_))
-                        && record.overlaps(table.capture)
-                })
-                .map(|(index, _)| index)
-                .collect();
-            if matching.len() == 1 {
-                let record = &mut records[matching[0]];
-                if !matches!(record.state, State::EndedTcp) {
-                    record.evidence = record.evidence.max(table.capture.begin);
-                    record.state = State::Tcp(row.state);
-                    if record
-                        .gap
-                        .is_some_and(|through| through < table.capture.begin)
-                    {
-                        // Its traffic is certain again, but only from here on.
-                        record.birth = Birth::observed(table.capture);
-                        record.gap = None;
-                        record.uncertain = true;
+            let mut matching = (0..records.len()).filter(|&index| {
+                let record = &records[index];
+                !matches!(record.state, State::ObservedTraffic(_)) && record.overlaps(table.capture)
+            });
+            match (matching.next(), matching.next()) {
+                (Some(index), None) => {
+                    let record = &mut records[index];
+                    if record.end.is_none() {
+                        record.evidence = record.evidence.max(table.capture.begin);
+                        record.state = State::Tcp(row.state);
+                        if record
+                            .gap
+                            .is_some_and(|through| through < table.capture.begin)
+                        {
+                            // Its traffic is certain again, but only from here on.
+                            record.birth = Birth::observed(table.capture);
+                            record.gap = None;
+                            record.uncertain = true;
+                        }
                     }
                 }
-            } else if matching.is_empty() {
-                let record =
-                    self.record(key, Birth::observed(table.capture), State::Tcp(row.state));
-                self.histories.entry(key).or_default().records.push(record);
-            } else {
-                history.mark_uncertain();
+                (None, _) => {
+                    let record =
+                        self.record(key, Birth::observed(table.capture), State::Tcp(row.state));
+                    self.histories.entry(key).or_default().records.push(record);
+                }
+                _ => history.mark_uncertain(),
             }
         }
         if !table.complete {
@@ -844,12 +787,12 @@ impl Model {
             for record in history
                 .records
                 .iter_mut()
-                .filter(|record| matches!(record.state, State::Tcp(_)))
+                .filter(|record| record.end.is_none() && matches!(record.state, State::Tcp(_)))
             {
                 if record.birth.upper() < table.capture.begin
                     && record.evidence < table.capture.begin
                 {
-                    record.end_tcp(Window {
+                    record.end = Some(Window {
                         begin: record.evidence,
                         end: table.capture.end,
                     });
