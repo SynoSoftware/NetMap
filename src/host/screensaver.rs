@@ -10,14 +10,11 @@ use std::{
 use windows::{
     Win32::{
         Foundation::{E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-        Graphics::Gdi::{
-            BeginPaint, EndPaint, EnumDisplayMonitors, HDC, HMONITOR, InvalidateRect, PAINTSTRUCT,
-            SC_SCREENSAVE,
-        },
+        Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, SC_SCREENSAVE},
         System::LibraryLoader::GetModuleHandleW,
         UI::{HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::*},
     },
-    core::{BOOL, Error, Result, w},
+    core::{Error, Result, w},
 };
 
 const FRAME_TIMER: usize = 1;
@@ -184,18 +181,8 @@ impl Saver {
     }
 
     fn arrange_displays(&self) -> Result<()> {
-        let mut displays = Vec::<RECT>::new();
-        // SAFETY: The synchronous enumeration writes only to this local Vec;
-        // Windows supplies each connected display rectangle during the callback.
-        unsafe {
-            EnumDisplayMonitors(
-                None,
-                None,
-                Some(display_rect),
-                LPARAM((&mut displays as *mut Vec<RECT>) as isize),
-            )
-            .ok()?;
-        }
+        // A display that Windows can't describe must not end the others' map.
+        let (displays, _) = super::desktop::monitors();
         if displays.is_empty() {
             return Err(Error::new(
                 E_FAIL,
@@ -203,11 +190,12 @@ impl Saver {
             ));
         }
         let mut windows = self.windows.borrow().clone();
-        for (index, bounds) in displays.iter().enumerate() {
+        for (index, display) in displays.iter().enumerate() {
+            let bounds = display.rect;
             let window = if let Some(window) = windows.get(index) {
                 *window
             } else {
-                let window = self.create(None, *bounds)?;
+                let window = self.create(None, bounds)?;
                 windows.push(window);
                 window
             };
@@ -421,20 +409,6 @@ impl Drop for Saver {
             let _ = UnregisterClassW(w!("NetMap.ScreenSaver"), Some(self.instance));
         }
     }
-}
-
-unsafe extern "system" fn display_rect(
-    _monitor: HMONITOR,
-    _dc: HDC,
-    bounds: *mut RECT,
-    context: LPARAM,
-) -> BOOL {
-    // SAFETY: EnumDisplayMonitors supplies a valid RECT and the run-owned Vec
-    // pointer only for the duration of its synchronous enumeration.
-    unsafe {
-        (&mut *(context.0 as *mut Vec<RECT>)).push(*bounds);
-    }
-    BOOL(1)
 }
 
 unsafe extern "system" fn window_proc(

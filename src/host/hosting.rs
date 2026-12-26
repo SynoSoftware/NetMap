@@ -1,4 +1,4 @@
-use super::{menu::Tick, *};
+use super::{desktop::Monitor, menu::Tick, *};
 use crate::{
     app::{
         MEASURE_CONNECTIONS, UPDATE_CITIES,
@@ -146,7 +146,7 @@ impl Host {
                     return true;
                 };
                 let chosen = self.app.preferences().chosen();
-                let next = desktop::toggled(&shown(&chosen, &displays), &chosen.monitors, display);
+                let next = toggled(&chosen, &displays, display);
                 let desktop = Change::Desktop(next.is_some());
                 let displays = next.map(Change::Displays);
                 self.app
@@ -183,7 +183,7 @@ impl Host {
         if self.tray().is_none()
             && let Err(error) = self.show_tray()
         {
-            self.desktop_failed(&error.to_string());
+            self.desktop_failed(&error.to_string(), &[]);
             return;
         }
         self.background_requested.set(true);
@@ -198,34 +198,45 @@ impl Host {
         if !requested || !self.background_enabled() {
             return;
         }
-        let result = result.and_then(|(attachment, monitors)| {
-            let refused = self.attach_desktops(&attachment, &monitors);
-            if self.on_desktop() {
-                self.layout().map_err(|error| error.to_string())?;
-                self.show_saved_view();
-                self.refresh_activity();
-                self.refresh_menu();
+        let (attachment, monitors) = match result {
+            Ok(found) => found,
+            Err(error) => return self.desktop_failed(&error, &[]),
+        };
+        let refused = self.attach_desktops(&attachment, &monitors);
+        if self.on_desktop() {
+            if let Err(error) = self.layout() {
+                return self.desktop_failed(&error.to_string(), &[]);
             }
-            refused.map_or(Ok(()), |error| Err(error.to_string()))
-        });
-        if let Err(error) = result {
-            if !self.on_desktop() {
-                self.leave_desktop();
-            }
-            self.desktop_failed(&error);
+            self.show_saved_view();
+            self.refresh_activity();
+            self.refresh_menu();
+        } else {
+            self.leave_desktop();
+        }
+        if !refused.is_empty() {
+            let errors: Vec<_> = refused
+                .iter()
+                .map(|(number, error)| format!("Screen {number}: {error}"))
+                .collect();
+            let screens: Vec<_> = if numbers_screens(&monitors) {
+                refused.iter().map(|(number, _)| *number).collect()
+            } else {
+                Vec::new()
+            };
+            self.desktop_failed(&errors.join("; "), &screens);
         }
     }
 
     /// Gives each chosen display its map, and takes it off the others. A display
     /// that shows it already keeps its window, so its map does not blink. Returns
-    /// the last refusal; the other displays still get their map.
+    /// why each other display refused it, with the display's number in the menu.
     fn attach_desktops(
         &self,
         attachment: &desktop::Attachment,
-        monitors: &[desktop::Monitor],
-    ) -> Option<Error> {
+        monitors: &[Monitor],
+    ) -> Vec<(usize, Error)> {
         let mut earlier = self.desktops.take();
-        let mut refused = None;
+        let mut refused = Vec::new();
         for monitor in shown(&self.app.preferences().committed, monitors) {
             let kept = earlier
                 .iter()
@@ -238,9 +249,13 @@ impl Host {
             };
             match attached {
                 Ok(desktop) => self.desktops.borrow_mut().push(desktop),
-                Err(error) => refused = Some(error),
+                Err(error) => {
+                    let before = monitors.iter().take_while(|other| *other != monitor);
+                    refused.push((before.count() + 1, error));
+                }
             }
         }
+        refused.sort_by_key(|(number, _)| *number);
         refused
     }
 
@@ -275,8 +290,9 @@ impl Host {
     }
 
     /// Explorer can be busy while Windows signs a person in or while it starts
-    /// again. So the person hears of it only after some tries.
-    fn desktop_failed(&self, error: &str) {
+    /// again. So the person hears of it only after some tries. `screens` are the
+    /// numbers in the menu of those that refused the map, if it numbers them.
+    fn desktop_failed(&self, error: &str, screens: &[usize]) {
         if self.desktop_since.get().elapsed() < EXPLORER_WAIT {
             // SAFETY: The timer belongs to our live window.
             unsafe {
@@ -284,14 +300,12 @@ impl Host {
             }
             return;
         }
-        if !self.window_open() {
+        if !self.on_desktop() && !self.window_open() {
             self.open_map();
         }
         eprintln!("The map could not go on the desktop: {error}");
-        self.hosting_error(
-            "The map couldn't go on the desktop",
-            "Windows didn't allow it.\nTo try again, open the menu and turn Desktop background off and on.",
-        );
+        let (title, text) = refusal(screens);
+        self.hosting_error(&title, &text);
     }
 
     /// Takes the map off the desktop when it can't be drawn there, and tries
@@ -304,7 +318,7 @@ impl Host {
         if new {
             self.desktop_since.set(Instant::now());
         }
-        self.desktop_failed(error);
+        self.desktop_failed(error, &[]);
     }
 
     pub(super) fn retry_desktop(&self) {
@@ -424,8 +438,7 @@ impl Host {
         self.app.hover_map(None);
         self.refresh_card();
         // Read once, because each row stands for a place in this list.
-        self.displays
-            .replace(desktop::monitors().unwrap_or_default());
+        self.displays.replace(desktop::monitors().0);
         let opened = menu::open(
             self.window.get(),
             Rc::clone(&self.accessibility),
@@ -460,7 +473,7 @@ impl Host {
         let command = |id, label: &str, enabled| item(id, label, "", Tick::None, enabled);
 
         let displays = self.displays.borrow();
-        let background = if displays.len() > 1 {
+        let background = if numbers_screens(&displays) {
             let shown = shown(&chosen, &displays);
             let ids = ids::IDM_DISPLAY_FIRST..=ids::IDM_DISPLAY_LAST;
             let screens = ids
@@ -603,15 +616,86 @@ fn rows<T: Copy + PartialEq>(
         })
 }
 
-/// Which of `displays` show the map.
-fn shown<'a>(
+/// Whether the menu lists the screens by number, which it does for several.
+/// A message names a screen by that number only then.
+fn numbers_screens(displays: &[Monitor]) -> bool {
+    displays.len() > 1
+}
+
+/// Which of `displays` show the map, with the main one first: the person's
+/// choices that are connected, and without any the main display.
+fn shown<'a>(preferences: &Preferences, displays: &'a [Monitor]) -> Vec<&'a Monitor> {
+    if !preferences.desktop {
+        return Vec::new();
+    }
+    let mut shown: Vec<_> = displays
+        .iter()
+        .filter(|display| preferences.monitors.contains(&display.device))
+        .collect();
+    if shown.is_empty() {
+        let main = displays.iter().find(|display| display.primary);
+        shown.extend(main.or(displays.first()));
+    }
+    shown.sort_by_key(|display| !display.primary);
+    shown
+}
+
+/// The choices after the person selects `display`. Nothing when that takes the
+/// map off the last one.
+fn toggled(
     preferences: &Preferences,
-    displays: &'a [desktop::Monitor],
-) -> Vec<&'a desktop::Monitor> {
-    if preferences.desktop {
-        desktop::chosen(displays, &preferences.monitors)
-    } else {
+    displays: &[Monitor],
+    display: &Monitor,
+) -> Option<Vec<String>> {
+    let shown = shown(preferences, displays);
+    // A choice that is not connected now stays, for when it is again.
+    let mut next = if shown.is_empty() {
         Vec::new()
+    } else {
+        preferences.monitors.clone()
+    };
+    for other in &shown {
+        if !next.contains(&other.device) {
+            next.push(other.device.clone());
+        }
+    }
+    if !shown.contains(&display) {
+        next.push(display.device.clone());
+    } else if shown.len() > 1 {
+        next.retain(|device| *device != display.device);
+    } else {
+        return None;
+    }
+    // The main display alone needs no name, so the map follows it.
+    let main = shown.iter().chain([&display]).find(|other| other.primary);
+    if main.is_some_and(|main| next == [main.device.as_str()]) {
+        next.clear();
+    }
+    Some(next)
+}
+
+/// The title and the text that tell the person where the map couldn't go: on the
+/// `screens` with these numbers in the menu, or without any, on the desktop.
+fn refusal(screens: &[usize]) -> (String, String) {
+    match screens {
+        [] => (
+            "The map couldn't go on the desktop".into(),
+            "Windows didn't allow it.\nTo try again, open the menu and turn Desktop background off and on.".into(),
+        ),
+        [screen] => (
+            format!("The map couldn't go on Screen {screen}"),
+            format!("Windows didn't allow it.\nTo try again, open the menu and select Desktop background. Clear the check mark of Screen {screen}, then select Screen {screen} again."),
+        ),
+        [others @ .., last] => {
+            let others: Vec<_> = others.iter().map(usize::to_string).collect();
+            (
+                format!("The map couldn't go on {} screens", screens.len()),
+                format!(
+                    "Windows didn't allow it on Screens {} and {last}.\nTo try again, open the menu and select Desktop background. Clear the check marks of these screens, then select them again.",
+                    others.join(", "),
+                ),
+            )
+        }
     }
 }
 
@@ -620,5 +704,71 @@ pub(super) fn point(packed: isize) -> POINT {
     POINT {
         x: i32::from(packed as i16),
         y: i32::from((packed >> 16) as i16),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_person_ticks_any_displays_and_the_main_one_serves_without_a_choice() {
+        let display = |device: &str, primary| Monitor {
+            device: device.into(),
+            rect: RECT::default(),
+            primary,
+        };
+        let all = [display("A", false), display("B", true), display("C", false)];
+        let [a, b, c] = &all;
+        let names = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        };
+        let choices = |desktop, monitors: &[&str]| Preferences {
+            desktop,
+            monitors: names(monitors),
+            ..Default::default()
+        };
+        let on = |monitors: &[&str]| choices(true, monitors);
+        let off = |monitors: &[&str]| choices(false, monitors);
+
+        assert!(shown(&off(&["A"]), &all).is_empty());
+        assert_eq!(shown(&on(&[]), &all), [b]);
+        assert_eq!(shown(&on(&["gone"]), &all), [b]);
+        assert_eq!(shown(&on(&["A", "B", "gone"]), &all), [b, a]);
+
+        // Off: the selected display alone.
+        assert_eq!(toggled(&off(&["C"]), &all, a), Some(names(&["A"])));
+        assert_eq!(toggled(&off(&["C"]), &all, b), Some(Vec::new()));
+        // On: one more, one less, and none.
+        assert_eq!(toggled(&on(&[]), &all, c), Some(names(&["B", "C"])));
+        assert_eq!(toggled(&on(&["B", "C"]), &all, b), Some(names(&["C"])));
+        assert_eq!(toggled(&on(&["B", "C"]), &all, c), Some(Vec::new()));
+        assert_eq!(toggled(&on(&[]), &all, b), None);
+        // A display that is unplugged keeps its choice.
+        assert_eq!(
+            toggled(&on(&["gone"]), &all, a),
+            Some(names(&["gone", "B", "A"]))
+        );
+    }
+
+    #[test]
+    fn a_refusal_names_its_screens_and_fits_the_notification() {
+        let (title, text) = refusal(&[2]);
+        assert!(title.contains("Screen 2"));
+        assert!(text.contains("select Screen 2 again"));
+
+        let (title, text) = refusal(&[1, 3]);
+        assert!(title.contains("2 screens"));
+        assert!(text.contains("Screens 1 and 3"));
+
+        // The menu lists at most 16 screens.
+        for count in 0..=16 {
+            let (title, text) = refusal(&(1..=count).collect::<Vec<_>>());
+            assert!(title.encode_utf16().count() <= 63);
+            assert!(text.encode_utf16().count() <= 255);
+        }
     }
 }

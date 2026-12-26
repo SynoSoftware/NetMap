@@ -285,8 +285,11 @@ impl Work {
         let gate = native_desktop::take_next(id);
         self.spawn("NetMap desktop discovery", move || {
             let result = crate::host::desktop::discover()
-                .and_then(|attachment| {
-                    crate::host::desktop::monitors().map(|monitors| (attachment, monitors))
+                .and_then(|attachment| match crate::host::desktop::monitors() {
+                    // The missing display can be one that the person chose, and
+                    // only an error makes Host try again.
+                    (_, Some(error)) => Err(error),
+                    (monitors, None) => Ok((attachment, monitors)),
                 })
                 .map_err(|error| error.to_string());
             #[cfg(test)]

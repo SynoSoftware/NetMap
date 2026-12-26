@@ -15,10 +15,9 @@ use windows::{
             },
             Gdi::{
                 BeginPaint, CreateFontIndirectW, DC_BRUSH, DRAW_TEXT_FORMAT, DeleteObject,
-                EndPaint, FillRect, GetDC, GetMonitorInfoW, GetStockObject, GetSysColor,
-                GetTextExtentPoint32W, HBRUSH, HDC, HFONT, MONITOR_DEFAULTTONEAREST, MONITORINFO,
-                MonitorFromPoint, PAINTSTRUCT, RGBQUAD, ReleaseDC, SYS_COLOR_INDEX, SelectObject,
-                SetDCBrushColor,
+                EndPaint, FillRect, GetDC, GetStockObject, GetSysColor, GetTextExtentPoint32W,
+                HBRUSH, HDC, HFONT, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, PAINTSTRUCT,
+                RGBQUAD, ReleaseDC, SYS_COLOR_INDEX, SelectObject, SetDCBrushColor,
             },
         },
         System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
@@ -134,22 +133,14 @@ pub(super) fn shape(window: HWND, dark: bool, round: bool) {
 /// opens below and to the right, or on the other side when the screen leaves no
 /// room. A submenu opens level with the anchor instead of below it.
 pub(super) fn beside(anchor: RECT, size: SIZE, submenu: bool) -> POINT {
-    let mut monitor = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
     let corner = POINT {
         x: anchor.left,
         y: anchor.top,
     };
-    // SAFETY: Windows fills the initialized record of the size it names.
-    unsafe {
-        let _ = GetMonitorInfoW(
-            MonitorFromPoint(corner, MONITOR_DEFAULTTONEAREST),
-            &mut monitor,
-        );
-    }
-    place(anchor, size, submenu, monitor.rcWork)
+    // SAFETY: Only looks up the monitor at a point.
+    let monitor = unsafe { MonitorFromPoint(corner, MONITOR_DEFAULTTONEAREST) };
+    let work = super::desktop::work_area(monitor).unwrap_or_default();
+    place(anchor, size, submenu, work)
 }
 
 fn place(anchor: RECT, size: SIZE, submenu: bool, work: RECT) -> POINT {

@@ -2,6 +2,7 @@
 //! this for a window under Explorer's icons, and does not stop the drawing of one
 //! that others cover.
 
+use super::desktop::work_area;
 use std::mem::size_of;
 use windows::{
     Win32::{
@@ -10,8 +11,8 @@ use windows::{
             Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
             Gdi::{
                 CombineRgn, CreateRectRgnIndirect, DeleteObject, EnumDisplayMonitors,
-                GetMonitorInfoW, GetRegionData, HDC, HMONITOR, HRGN, MONITOR_DEFAULTTONEAREST,
-                MONITORINFO, MonitorFromRect, NULLREGION, RGN_AND, RGN_DIFF, RGN_OR, RGNDATA,
+                GetRegionData, HDC, HMONITOR, HRGN, MONITOR_DEFAULTTONEAREST, MonitorFromRect,
+                NULLREGION, RGN_AND, RGN_DIFF, RGN_OR, RGNDATA,
             },
         },
         UI::WindowsAndMessaging::*,
@@ -22,22 +23,13 @@ use windows::{
 /// The share of a screen, without its taskbar, that no window covers. Without an
 /// answer from Windows, all of it counts as in sight.
 pub(super) fn in_sight(screen: RECT) -> f32 {
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: Windows fills the local record. The region stays owned here, and
-    // the callback borrows it only while EnumWindows runs.
+    // SAFETY: The region stays owned here, and the callback borrows it only while
+    // EnumWindows runs.
     unsafe {
-        if !GetMonitorInfoW(
-            MonitorFromRect(&screen, MONITOR_DEFAULTTONEAREST),
-            &mut info,
-        )
-        .as_bool()
-        {
+        let Some(work) = work_area(MonitorFromRect(&screen, MONITOR_DEFAULTTONEAREST)) else {
             return 1.0;
-        }
-        let open = Region(CreateRectRgnIndirect(&info.rcWork));
+        };
+        let open = Region(CreateRectRgnIndirect(&work));
         if open.0.is_invalid() {
             return 1.0;
         }
@@ -129,16 +121,12 @@ unsafe extern "system" fn add_work_area(
     _: *mut RECT,
     open: LPARAM,
 ) -> BOOL {
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
     // SAFETY: `window_in_sight` owns the region through this synchronous
-    // enumeration, and Windows fills the local record.
+    // enumeration.
     unsafe {
-        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+        if let Some(work) = work_area(monitor) {
             let open = &*(open.0 as *const Region);
-            let work = Region(CreateRectRgnIndirect(&info.rcWork));
+            let work = Region(CreateRectRgnIndirect(&work));
             CombineRgn(Some(open.0), Some(open.0), Some(work.0), RGN_OR);
         }
     }

@@ -5,7 +5,8 @@ use windows::{
             E_FAIL, ERROR_SUCCESS, GetLastError, HWND, LPARAM, POINT, RECT, SetLastError, WPARAM,
         },
         Graphics::Gdi::{
-            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW, MapWindowPoints,
+            EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+            MapWindowPoints,
         },
         UI::WindowsAndMessaging::*,
     },
@@ -190,73 +191,28 @@ impl Monitor {
     }
 }
 
-/// The displays that show the map, with the main one first: the person's choices
-/// that are connected, and without any the main display.
-pub(crate) fn chosen<'a>(displays: &'a [Monitor], choices: &[String]) -> Vec<&'a Monitor> {
-    let mut chosen: Vec<_> = displays
-        .iter()
-        .filter(|display| choices.contains(&display.device))
-        .collect();
-    if chosen.is_empty() {
-        let main = displays.iter().find(|display| display.primary);
-        chosen.extend(main.or(displays.first()));
-    }
-    chosen.sort_by_key(|display| !display.primary);
-    chosen
-}
-
-/// The choices after the person selects `display`, while the map is on the
-/// `shown` ones. Nothing when that takes the map off the last one.
-pub(crate) fn toggled(
-    shown: &[&Monitor],
-    choices: &[String],
-    display: &Monitor,
-) -> Option<Vec<String>> {
-    // A choice that is not connected now stays, for when it is again.
-    let mut next = if shown.is_empty() {
-        Vec::new()
-    } else {
-        choices.to_vec()
-    };
-    for other in shown {
-        if !next.contains(&other.device) {
-            next.push(other.device.clone());
-        }
-    }
-    if !shown.contains(&display) {
-        next.push(display.device.clone());
-    } else if shown.len() > 1 {
-        next.retain(|device| *device != display.device);
-    } else {
-        return None;
-    }
-    // The main display alone needs no name, so the map follows it.
-    let main = shown.iter().chain([&display]).find(|other| other.primary);
-    if main.is_some_and(|main| next == [main.device.as_str()]) {
-        next.clear();
-    }
-    Some(next)
-}
-
-pub(crate) fn monitors() -> Result<Vec<Monitor>> {
-    let mut found: Result<Vec<Monitor>> = Ok(Vec::new());
+/// The connected displays, in Windows' order, and why Windows couldn't describe
+/// the first one that is missing. Without any display there is always an error.
+pub(crate) fn monitors() -> (Vec<Monitor>, Option<Error>) {
+    let mut found: (Vec<Monitor>, Option<Error>) = Default::default();
     // SAFETY: The callback receives this live stack-owned result only during
     // enumeration; no native monitor handle escapes the call.
-    unsafe {
+    let enumerated = unsafe {
         EnumDisplayMonitors(
             None,
             None,
             Some(read_monitor),
-            LPARAM((&mut found as *mut Result<Vec<Monitor>>) as isize),
+            LPARAM(&raw mut found as isize),
         )
         .ok()
-        .map_err(|error| native("Enumerate connected monitors", error))?;
+    };
+    let (monitors, mut error) = found;
+    if let Err(failure) = enumerated {
+        error.get_or_insert(native("Enumerate connected monitors", failure));
+    } else if monitors.is_empty() {
+        error.get_or_insert(unavailable("Windows did not report an attached display"));
     }
-    let monitors = found?;
-    if monitors.is_empty() {
-        return Err(unavailable("Windows did not report an attached display"));
-    }
-    Ok(monitors)
+    (monitors, error)
 }
 
 unsafe extern "system" fn read_monitor(
@@ -266,30 +222,38 @@ unsafe extern "system" fn read_monitor(
     value: LPARAM,
 ) -> BOOL {
     // SAFETY: monitors owns this result through synchronous enumeration.
-    let result = unsafe { &mut *(value.0 as *mut Result<Vec<Monitor>>) };
-    if let Ok(found) = result {
-        let mut info = MONITORINFOEXW::default();
-        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        // SAFETY: cbSize identifies this writable SDK MONITORINFOEXW record.
-        if !unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
-            *result = Err(native(
-                "Read connected monitor information",
-                Error::from_thread(),
-            ));
-        } else {
-            let length = info
-                .szDevice
-                .iter()
-                .position(|value| *value == 0)
-                .unwrap_or(info.szDevice.len());
-            found.push(Monitor {
-                device: String::from_utf16_lossy(&info.szDevice[..length]),
-                rect: info.monitorInfo.rcMonitor,
-                primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
-            });
-        }
+    let (monitors, error) = unsafe { &mut *(value.0 as *mut (Vec<Monitor>, Option<Error>)) };
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // SAFETY: cbSize identifies this writable SDK MONITORINFOEXW record.
+    if unsafe { GetMonitorInfoW(monitor, &mut info.monitorInfo) }.as_bool() {
+        let length = info
+            .szDevice
+            .iter()
+            .position(|value| *value == 0)
+            .unwrap_or(info.szDevice.len());
+        monitors.push(Monitor {
+            device: String::from_utf16_lossy(&info.szDevice[..length]),
+            rect: info.monitorInfo.rcMonitor,
+            primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+        });
+    } else {
+        let failure = Error::from_thread();
+        error.get_or_insert(native("Read connected monitor information", failure));
     }
     BOOL(1)
+}
+
+/// A display's screen without its taskbar, if Windows describes that display.
+pub(super) fn work_area(monitor: HMONITOR) -> Option<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: Windows fills the initialized record of the size it names.
+    unsafe { GetMonitorInfoW(monitor, &mut info) }
+        .as_bool()
+        .then_some(info.rcWork)
 }
 
 /// The map's own window behind the desktop icons of one display, which this
@@ -403,47 +367,4 @@ fn unavailable(message: &str) -> Error {
 
 fn native(operation: &str, error: Error) -> Error {
     Error::new(error.code(), format!("{operation}: {error}"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_person_ticks_any_displays_and_the_main_one_serves_without_a_choice() {
-        let display = |device: &str, primary| Monitor {
-            device: device.into(),
-            rect: RECT::default(),
-            primary,
-        };
-        let all = [display("A", false), display("B", true), display("C", false)];
-        let [a, b, c] = &all;
-        let names = |names: &[&str]| {
-            names
-                .iter()
-                .map(|name| name.to_string())
-                .collect::<Vec<_>>()
-        };
-
-        assert_eq!(chosen(&all, &[]), [b]);
-        assert_eq!(chosen(&all, &names(&["gone"])), [b]);
-        assert_eq!(chosen(&all, &names(&["A", "B", "gone"])), [b, a]);
-
-        // Off: the selected display alone.
-        assert_eq!(toggled(&[], &names(&["C"]), a), Some(names(&["A"])));
-        assert_eq!(toggled(&[], &names(&["C"]), b), Some(Vec::new()));
-        // On: one more, one less, and none.
-        assert_eq!(toggled(&[b], &[], c), Some(names(&["B", "C"])));
-        assert_eq!(
-            toggled(&[b, c], &names(&["B", "C"]), b),
-            Some(names(&["C"]))
-        );
-        assert_eq!(toggled(&[b, c], &names(&["B", "C"]), c), Some(Vec::new()));
-        assert_eq!(toggled(&[b], &[], b), None);
-        // A display that is unplugged keeps its choice.
-        assert_eq!(
-            toggled(&[b], &names(&["gone"]), a),
-            Some(names(&["gone", "B", "A"]))
-        );
-    }
 }
