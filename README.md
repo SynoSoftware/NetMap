@@ -20,9 +20,10 @@ traffic; its color shows whether this PC mostly receives or sends. The speeds an
 the connection and country counts stand in the corner.
 
 The window has no bars or buttons. Drag moves the window while the whole world
-shows, and otherwise pans. The wheel zooms around the pointer, Plus/Minus zoom,
-Ctrl+Arrow pans and Ctrl+0 fits. Pointing at a place, or the
-arrow keys, shows its facts. Esc closes the window. The map follows
+shows, and otherwise pans; Shift+Drag always moves the window. The wheel zooms
+around the pointer, and in small steps with Ctrl. Plus/Minus zoom, Ctrl+Arrow pans
+and Ctrl+0 fits. A corner shows help for what the person does. Pointing at a place,
+or the arrow keys, shows its facts. Esc closes the window. The map follows
 Windows' light or dark colors, High Contrast and reduced motion.
 
 Preferences live in `%LOCALAPPDATA%/NetMap/preferences.txt`. The same executable is

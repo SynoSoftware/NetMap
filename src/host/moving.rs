@@ -4,11 +4,10 @@
 use super::*;
 use crate::{
     app::settings::{Change, Shortcut},
-    map::{Input, SpeedCorner},
+    map::{Help, Input, SpeedCorner},
 };
 use windows::Win32::{Foundation::POINT, UI::Input::KeyboardAndMouse::*};
 
-const HINT: &str = "Drag to move  ·  Scroll to zoom  ·  Esc to finish";
 const ASK: &str = "Press a new shortcut  ·  Esc to cancel";
 const UNFIT: &str = "Use Win, Ctrl, or Alt with a letter, a number, or F1 to F24";
 
@@ -100,7 +99,7 @@ impl Host {
             return;
         }
         self.app.map.set_corner(SpeedCorner::Top);
-        self.show_hint(HINT);
+        self.set_help(Some(Help::Moving));
         self.refresh_native_appearance();
         // SAFETY: The person asked to move the map, so its window comes in front.
         unsafe {
@@ -154,6 +153,7 @@ impl Host {
             }
         }
         self.app.map.set_corner(SpeedCorner::Bottom);
+        self.set_help(None);
         self.show_hint("");
         self.save_window_placement();
         self.refresh_native_appearance();

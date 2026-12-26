@@ -1526,6 +1526,10 @@ restore the view from before that change.
   assuming the asset contains an unlimited placement distribution.
 - Wheel zoom stays pointer-anchored, including fractional deltas, at 1.25 times
   per notch; double-click zooms one step. Preserve the 1x to 128x range.
+- With Ctrl held, a notch zooms a tenth of a step, about 2%, so the person can fit
+  the map exactly. QGIS uses the same key, and Shift with the wheel commonly
+  scrolls sideways. A touchpad pinch reaches the window as Ctrl with the wheel,
+  but without the key, and keeps the normal speed.
 - Left-drag pans after the Windows drag distance, with pointer capture and
   the pan cursor only while dragging. Escape/capture loss restores the prior
   view when cancelling. A drag does not inspect a location.
@@ -1548,6 +1552,23 @@ restore the view from before that change.
   leaves its arc unchanged. Zooming or panning ends the pointing. Countries
   themselves do not acquire new hover or selection states.
 - Zooming and fitting need no buttons: the wheel, the keys and Ctrl+0 do it.
+
+### Zoom and pan help
+
+The top left corner of the map shows help for what the person does now, and
+nothing about the rest:
+
+| The person | The help |
+| --- | --- |
+| Zooms with the mouse | The zoom level, and Ctrl+Wheel for a fine zoom |
+| Zooms with the keyboard | The zoom level, and Ctrl+0 for the whole map |
+| Presses the mouse button on a closer view | Drag moves the map, Shift+Drag the window |
+| Presses it on the whole world | Drag moves the window |
+| Moves the map on the desktop | Drag, Wheel, and Esc to finish |
+
+The help goes 1.5 seconds after the last step, and stays while the person holds
+the mouse button. On the desktop, the last row comes back instead, because the
+person must always see how to finish. The desktop background itself shows no help.
 
 ### Appearance, effects and map-related controls
 
@@ -1575,6 +1596,10 @@ restore the view from before that change.
 - Show the speeds with the connection and country counts under them, top right on
   the desktop and bottom right in the window. Show only measured receive/send
   totals and keep unmapped traffic in totals when it is available.
+- These numbers and the help stand directly on the map, in two fixed columns with
+  an icon before each. Only a thin edge in the background color sets the letters
+  apart from the lines. Rejected: a card behind them, because it hides the map
+  for what is only a legend.
 
 Torrent selection, seed/leecher identities, Library navigation and torrent
 commands are not PC connection concepts. Translate labels and observation roles

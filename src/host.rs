@@ -49,6 +49,7 @@ const TRAY_MESSAGE: u32 = WM_APP + 12;
 const SIGHT_TIMER: usize = 3;
 const DESKTOP_TIMER: usize = 4;
 const HINT_TIMER: usize = 5;
+const HELP_TIMER: usize = 6;
 
 pub(crate) fn shell_apartment() -> Result<impl Drop> {
     accessibility::Apartment::new(windows::Win32::System::Com::COINIT_APARTMENTTHREADED)
@@ -839,6 +840,10 @@ unsafe extern "system" fn main_proc(
             }
             WM_TIMER if wparam.0 == HINT_TIMER => {
                 host.clear_hint();
+                return LRESULT(0);
+            }
+            WM_TIMER if wparam.0 == HELP_TIMER => {
+                host.clear_help();
                 return LRESULT(0);
             }
             WM_TIMER if wparam.0 == DESKTOP_TIMER => {

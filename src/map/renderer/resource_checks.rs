@@ -600,7 +600,9 @@ impl Scene {
         let preparation_ms = started.elapsed().as_secs_f64() * 1000.0;
         let preparation_cpu_ms = cpu(true) - before;
         let prepared = Prepared {
-            traffic: Arc::from(""),
+            traffic: None,
+            note: Arc::from(""),
+            help: None,
             hint: Arc::from(""),
             viewport,
             world: Some(world.clone()),
@@ -1501,10 +1503,9 @@ fn cold_contribution(directory: &Path, fixture: &Fixture, dpi: u32, arm: &str) {
                     map.prepared(None)
                 };
                 let mut text = speeds::Speeds::new(&device).unwrap();
-                text.prepare(&prepared).unwrap();
                 for _ in 0..2 {
                     device.begin(appearance);
-                    text.draw(&device, &prepared);
+                    text.draw(&device, &prepared).unwrap();
                     device.end().unwrap();
                 }
                 check_target(&device, 3840, 2160);

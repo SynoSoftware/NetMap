@@ -38,6 +38,7 @@ use crate::{
         Geolocation, Report,
         dataset::{self, Phase},
     },
+    map::Traffic,
 };
 
 mod appearance;
@@ -85,7 +86,7 @@ pub enum Reply {
     Scene {
         id: u64,
         model: Arc<crate::map::model::Model>,
-        traffic: Arc<str>,
+        traffic: Traffic,
         at: Duration,
         sampled: Instant,
     },

@@ -387,7 +387,6 @@ impl Renderer {
         if target.speeds.is_none() {
             target.speeds = Some(speeds::Speeds::new(device)?);
         }
-        target.speeds.as_mut().unwrap().prepare(prepared)?;
         device.begin(prepared.appearance);
         let drawing = (|| -> Result<()> {
             if drawable {
@@ -395,8 +394,7 @@ impl Renderer {
                 let dots = dots.unwrap_or_default();
                 target.draw_map(device, paths, &self.activity, prepared, redraw, &dots)?;
             }
-            target.speeds.as_ref().unwrap().draw(device, prepared);
-            Ok(())
+            target.speeds.as_mut().unwrap().draw(device, prepared)
         })();
         let ended = device.end();
         #[cfg(test)]

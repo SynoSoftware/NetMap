@@ -381,7 +381,7 @@ impl Application {
                         update.publication.snapshot.interval.end,
                         update.publication.sampled,
                     );
-                    redraw |= self.map.set_traffic(Arc::from(""));
+                    redraw |= self.map.set_traffic(None);
                 }
                 let publication = update.publication;
                 let snapshot = &publication.snapshot;
@@ -421,7 +421,7 @@ impl Application {
                 native_checks::observed_scene(id, current, Arc::as_ptr(&model) as usize);
                 if current {
                     redraw |= self.present_model(model, at, sampled);
-                    redraw |= self.map.set_traffic(traffic);
+                    redraw |= self.map.set_traffic(Some(traffic));
                     self.presented_scene.set(Some(id));
                     self.reconcile_pointed();
                 } else {
@@ -625,9 +625,8 @@ impl Application {
                 status.push_str(&format!(
                     " {located} on the map, {unlocated} without a location."
                 ));
-                let traffic = self.map.traffic_description();
-                if !traffic.is_empty() {
-                    status.push_str(&format!(" {}.", traffic.replace('\n', ". ")));
+                if let Some(traffic) = self.map.traffic() {
+                    status.push_str(&format!(" {traffic}."));
                 }
             } else {
                 status.push_str(" Finding locations…");

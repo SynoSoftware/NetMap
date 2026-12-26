@@ -78,8 +78,9 @@ struct State {
     highlight: Option<Highlight>,
     appearance: Appearance,
     speeds: Speeds,
-    traffic: Arc<str>,
+    traffic: Option<Traffic>,
     note: Arc<str>,
+    help: Option<Help>,
     hint: Arc<str>,
     dots: Dots,
     dot_speed: DotSpeed,
@@ -121,9 +122,11 @@ pub struct Prepared {
     pub pointed: Option<model::DestinationKey>,
     pub appearance: Appearance,
     pub speeds: Speeds,
-    /// The line under the speeds: the counts, or a note in their place.
-    pub traffic: Arc<str>,
-    /// What the mouse and the keys do now; empty for nothing to say.
+    pub traffic: Option<Traffic>,
+    /// Takes the place of the traffic, unless it is empty.
+    pub note: Arc<str>,
+    pub help: Option<Help>,
+    /// What the map asks or answers; empty for nothing to say.
     pub hint: Arc<str>,
     /// How fast dots move along the lines; none while no dots do.
     pub dots: Option<DotSpeed>,
@@ -193,6 +196,48 @@ pub enum SpeedCorner {
 pub struct Speeds {
     pub corner: SpeedCorner,
     pub rates: Option<Rates>,
+}
+
+/// The PC's connections, and the countries that they reach.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Traffic {
+    pub connections: usize,
+    /// 0 while no location is known.
+    pub countries: usize,
+}
+
+impl Traffic {
+    /// The words that follow the two numbers.
+    fn words(self) -> (&'static str, &'static str) {
+        let word = |count, one, more| if count == 1 { one } else { more };
+        (
+            word(self.connections, "connection", "connections"),
+            word(self.countries, "country", "countries"),
+        )
+    }
+}
+
+impl std::fmt::Display for Traffic {
+    fn fmt(&self, text: &mut std::fmt::Formatter) -> std::fmt::Result {
+        let (connections, countries) = self.words();
+        write!(text, "{} {connections}", self.connections)?;
+        if self.countries > 0 {
+            write!(text, " · {} {countries}", self.countries)?;
+        }
+        Ok(())
+    }
+}
+
+/// What the person does now. The help on the map is about that alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Help {
+    /// Zooms with the mouse.
+    Scroll,
+    /// Zooms with the keyboard.
+    Keys,
+    Drag,
+    /// Has the map on the desktop in front, to move it.
+    Moving,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -288,6 +333,16 @@ impl Map {
         true
     }
 
+    pub fn set_help(&self, help: Option<Help>) -> bool {
+        let mut state = self.state.borrow_mut();
+        if state.help == help {
+            return false;
+        }
+        state.help = help;
+        state.revision += 1;
+        true
+    }
+
     pub fn set_hint(&self, hint: &str) -> bool {
         let mut state = self.state.borrow_mut();
         if *state.hint == *hint {
@@ -358,7 +413,7 @@ impl Map {
     pub fn rates(&self) -> Option<Rates> {
         self.state.borrow().speeds.rates
     }
-    pub fn set_traffic(&self, traffic: Arc<str>) -> bool {
+    pub fn set_traffic(&self, traffic: Option<Traffic>) -> bool {
         let mut state = self.state.borrow_mut();
         if state.traffic == traffic {
             return false;
@@ -367,8 +422,8 @@ impl Map {
         state.revision += 1;
         true
     }
-    pub(crate) fn traffic_description(&self) -> Arc<str> {
-        Arc::clone(&self.state.borrow().traffic)
+    pub fn traffic(&self) -> Option<Traffic> {
+        self.state.borrow().traffic
     }
 
     pub fn appearance(&self) -> Appearance {
@@ -433,6 +488,7 @@ impl Map {
             prepared.dots = None;
         }
         prepared.appearance.translucent = false;
+        prepared.help = None;
         prepared.hint = Arc::default();
         let size = dips(width, height, dpi);
         prepared
@@ -769,11 +825,9 @@ impl Map {
             pointed,
             appearance: state.appearance,
             speeds: state.speeds,
-            traffic: Arc::clone(if state.note.is_empty() {
-                &state.traffic
-            } else {
-                &state.note
-            }),
+            traffic: state.traffic,
+            note: Arc::clone(&state.note),
+            help: state.help,
             hint: Arc::clone(&state.hint),
             dots: (state.dots != Dots::Off).then_some(state.dot_speed),
             revision: state.revision,

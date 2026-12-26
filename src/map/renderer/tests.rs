@@ -217,7 +217,9 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
     model.sampled = Duration::from_secs(10);
     let model = Arc::new(model);
     let mut prepared = Prepared {
-        traffic: Arc::from(""),
+        traffic: None,
+        note: Arc::from(""),
+        help: None,
         hint: Arc::from(""),
         viewport,
         world: Some(world),
@@ -414,7 +416,11 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         received: 1024.0 * 1024.0,
         sent: 512.0 * 1024.0,
     });
-    prepared.traffic = Arc::from("48 connections · 13 countries");
+    prepared.traffic = Some(crate::map::Traffic {
+        connections: 48,
+        countries: 13,
+    });
+    prepared.help = Some(crate::map::Help::Moving);
     for corner in [
         crate::map::SpeedCorner::Top,
         crate::map::SpeedCorner::Bottom,

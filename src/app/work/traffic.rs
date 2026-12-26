@@ -1,19 +1,12 @@
 use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
-    sync::Arc,
 };
 
-use crate::{connections::Snapshot, geolocation::Location};
+use crate::{connections::Snapshot, geolocation::Location, map::Traffic};
 
-/// The text under the speeds: the PC's connections and countries.
-pub(super) fn describe(
-    snapshot: &Snapshot,
-    locations: &HashMap<IpAddr, Option<Location>>,
-) -> Arc<str> {
-    let count = |count: usize, one: &str, more: &str| {
-        format!("{count} {}", if count == 1 { one } else { more })
-    };
+/// Counts the PC's connections and their countries for the map.
+pub(super) fn count(snapshot: &Snapshot, locations: &HashMap<IpAddr, Option<Location>>) -> Traffic {
     let remote: Vec<_> = snapshot
         .observations
         .iter()
@@ -25,12 +18,10 @@ pub(super) fn describe(
         .filter_map(|address| locations.get(address)?.as_ref())
         .map(|location| &location.code)
         .collect();
-    let mut text = count(remote.len(), "connection", "connections");
-    if !countries.is_empty() {
-        text += " · ";
-        text += &count(countries.len(), "country", "countries");
+    Traffic {
+        connections: remote.len(),
+        countries: countries.len(),
     }
-    text.into()
 }
 
 #[cfg(test)]
@@ -66,15 +57,10 @@ mod tests {
             ("8.8.8.8".parse().unwrap(), place("US")),
             ("1.1.1.1".parse().unwrap(), None),
         ]);
-        assert_eq!(&*describe(&snapshot, &HashMap::new()), "4 connections");
-        assert_eq!(
-            &*describe(&snapshot, &locations),
-            "4 connections · 1 country"
-        );
+        let text = |locations: &_| count(&snapshot, locations).to_string();
+        assert_eq!(text(&HashMap::new()), "4 connections");
+        assert_eq!(text(&locations), "4 connections · 1 country");
         locations.insert("9.9.9.9".parse().unwrap(), place("CH"));
-        assert_eq!(
-            &*describe(&snapshot, &locations),
-            "4 connections · 2 countries"
-        );
+        assert_eq!(text(&locations), "4 connections · 2 countries");
     }
 }

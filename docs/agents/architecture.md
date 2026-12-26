@@ -467,8 +467,10 @@ colors. The existing startup worker reads native Windows UISettings colors and
 then waits on a bounded change channel; shutdown disconnects that wait. Host's
 contrast/motion queries preserve that palette and request color refresh through
 Work. This uses Windows color APIs, without loading XAML or another UI framework.
-Renderer retains speed text layouts until rates or available width change, uses
-the authoritative whole-PC snapshot rates, and applies the committed corner.
+Renderer draws the numbers and the help once each and keeps the pictures until
+what they say, the appearance or the DPI changes. It uses the authoritative
+whole-PC snapshot rates and applies the committed corner. Host decides which help
+shows and for how long.
 Map HelpText includes the viewport's own geographic
 centre and zoom, so native accessibility reflects navigation independently of
 changing connection descriptions.

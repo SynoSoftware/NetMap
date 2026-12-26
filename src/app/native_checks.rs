@@ -368,7 +368,10 @@ pub(crate) fn prepared_located_scene(
     let id = app.scene_generation.get() + 1;
     app.scene_generation.set(id);
     let reply = work::Reply::Scene {
-        traffic: Arc::from(""),
+        traffic: crate::map::Traffic {
+            connections: snapshot.observations.len(),
+            countries: 0,
+        },
         id,
         model: Arc::clone(&model),
         at: snapshot.interval.end,

@@ -3,7 +3,7 @@
 // If a copy was not distributed with this file, obtain one at https://mozilla.org/MPL/2.0/.
 
 use super::*;
-use crate::map::{Capture, Command, Direction, Input, Update};
+use crate::map::{Capture, Command, Direction, Help, Input, Update};
 use windows::Win32::{
     Foundation::POINT,
     Graphics::Gdi::{ClientToScreen, ScreenToClient},
@@ -16,8 +16,57 @@ use windows_numerics::Vector2;
 
 /// The height, in DIPs, of the strip where a title bar would be.
 const TITLE: f32 = 32.0;
+/// The part of a zoom step that a wheel notch takes with Ctrl.
+const FINE: f64 = 0.1;
+/// How long the help stays after the person's last step, in milliseconds.
+const HELP: u32 = 1500;
 
 impl Host {
+    /// Shows the help for what the person does, for a moment.
+    fn show_help(&self, help: Help) {
+        // On the desktop there is no window to drag.
+        let help = match help {
+            Help::Drag if self.moving() => Help::Moving,
+            help => help,
+        };
+        self.set_help(Some(help));
+        self.time_help();
+    }
+
+    pub(super) fn set_help(&self, help: Option<Help>) {
+        if self.app.map.set_help(help) {
+            self.apply_map_update(Update {
+                changed: true,
+                capture: self.app.map.capture(),
+            });
+        }
+    }
+
+    /// Lets the help go after a moment without another step.
+    fn time_help(&self) {
+        // SAFETY: The timer belongs to our own window.
+        unsafe {
+            SetTimer(Some(self.window.get()), HELP_TIMER, HELP, None);
+        }
+    }
+
+    fn keep_help(&self) {
+        // SAFETY: Ends only our own window's timer.
+        unsafe {
+            let _ = KillTimer(Some(self.window.get()), HELP_TIMER);
+        }
+    }
+
+    pub(super) fn clear_help(&self) {
+        // The timer comes again while the person holds the map.
+        if self.app.map.pressed() {
+            return;
+        }
+        self.keep_help();
+        // On the desktop, the person must always see how to finish.
+        self.set_help(self.moving().then_some(Help::Moving));
+    }
+
     /// Shows the pointed place's card beside the pointer, or beside the place
     /// itself when the keyboard chose it.
     pub(super) fn refresh_card(&self) {
@@ -81,7 +130,13 @@ impl Host {
     }
 
     pub(super) fn navigate(&self, command: Command) {
-        if self.map_window.get().is_invalid() || !self.app.map.available(command) {
+        if self.map_window.get().is_invalid() {
+            return;
+        }
+        if !matches!(command, Command::Pan(_)) {
+            self.show_help(Help::Keys);
+        }
+        if !self.app.map.available(command) {
             return;
         }
         let update = match command {
@@ -245,10 +300,14 @@ impl Host {
         self.pointing.set(false);
         self.app.hover_map(None);
         self.refresh_card();
+        self.keep_help();
         let mut at = POINT::default();
         // SAFETY: Windows runs the drag for our live window until the button is
         // up. No model borrow spans it.
         unsafe {
+            // Windows holds back other messages until the pointer moves, so the
+            // help is drawn first.
+            let _ = UpdateWindow(self.map_window.get());
             let _ = GetCursorPos(&mut at);
             SendMessageW(
                 self.window.get(),
@@ -259,6 +318,7 @@ impl Host {
                 )),
             );
         }
+        self.time_help();
     }
 
     pub(super) fn map_input(
@@ -274,6 +334,7 @@ impl Host {
                 if self.map_window.get() != window {
                     return Some(LRESULT(0));
                 }
+                self.show_help(Help::Drag);
                 // The whole world leaves nothing to pan. Over a closer view, the
                 // top of the window or Shift still moves the window.
                 if !self.moving()
@@ -300,25 +361,37 @@ impl Host {
                 position: self.map_point(window, lparam, false),
                 left_down: wparam.0 & MK_LBUTTON.0 as usize != 0,
             }),
-            WM_LBUTTONUP => Some(Input::Release(self.map_point(window, lparam, false))),
+            WM_LBUTTONUP => {
+                self.time_help();
+                Some(Input::Release(self.map_point(window, lparam, false)))
+            }
             WM_MOUSELEAVE => {
                 self.pointing.set(false);
                 self.app.hover_map(None);
                 self.refresh_card();
                 return Some(LRESULT(0));
             }
-            WM_LBUTTONDBLCLK => Some(Input::Zoom {
-                steps: 1.0,
-                anchor: self.map_point(window, lparam, false),
-            }),
+            WM_LBUTTONDBLCLK => {
+                self.show_help(Help::Scroll);
+                Some(Input::Zoom {
+                    steps: 1.0,
+                    anchor: self.map_point(window, lparam, false),
+                })
+            }
             WM_MOUSEWHEEL => {
                 let anchor = self.map_point(window, lparam, true);
                 let size = self.app.map.viewport().size;
                 if anchor.X < 0.0 || anchor.Y < 0.0 || anchor.X >= size.X || anchor.Y >= size.Y {
                     return None;
                 }
+                self.show_help(Help::Scroll);
+                // Windows sends a touchpad pinch as a wheel with MK_CONTROL. Only
+                // the key itself asks for fine steps, so a pinch keeps its speed.
+                // SAFETY: Reads this UI thread's keyboard state.
+                let fine = unsafe { GetKeyState(i32::from(VK_CONTROL.0)) } < 0;
+                let notches = f64::from((wparam.0 >> 16) as i16) / 120.0;
                 Some(Input::Zoom {
-                    steps: f64::from((wparam.0 >> 16) as i16) / 120.0,
+                    steps: if fine { FINE * notches } else { notches },
                     anchor,
                 })
             }

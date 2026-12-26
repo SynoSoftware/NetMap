@@ -127,7 +127,7 @@ pub(super) fn run(
             prepared = Arc::new(model);
         }
         if !reporter.send(Reply::Scene {
-            traffic: super::traffic::describe(&request.snapshot, &cache),
+            traffic: super::traffic::count(&request.snapshot, &cache),
             id: request.id,
             model: Arc::clone(&prepared),
             at: request.snapshot.interval.end,
