@@ -25,32 +25,24 @@ pub(super) fn collect(
     consumers
         .send(consumer)
         .map_err(|_| "Trace worker unavailable")?;
-    let mut next = Instant::now();
     let defaults = crate::app::settings::Preferences::default();
     let mut highlight = Highlight {
         bright: Duration::from_secs(defaults.bright_seconds),
         fade: Duration::from_secs(defaults.fade_seconds),
     };
-    let mut next_accumulate = Instant::now();
     while !retired.load(Ordering::Acquire) {
-        collector.poll();
-        if Instant::now() >= next_accumulate {
-            collector.accumulate().map_err(|error| error.to_string())?;
-            next_accumulate = Instant::now() + Collector::ACCUMULATE_INTERVAL;
-        }
-        if Instant::now() >= next {
-            // All clients use this user's canonical committed preferences. The
-            // pipe stays read-only; no viewer can mutate collection policy.
+        // All clients use this user's canonical committed preferences. The
+        // pipe stays read-only; no viewer can mutate collection policy.
+        let sample = collector.collect(|| {
             highlight = refresh_highlight(&data, highlight);
-            let publication = collector
-                .sample(highlight)
-                .map_err(|error| error.to_string())?;
+            highlight
+        });
+        if let Some(publication) = sample.map_err(|error| error.to_string())? {
             let previous = latest
                 .lock()
                 .map_err(|_| "Collector publication unavailable")?
                 .replace(publication);
             drop(previous);
-            next = Instant::now() + Duration::from_secs(2);
         }
         thread::sleep(Collector::POLL_INTERVAL);
     }

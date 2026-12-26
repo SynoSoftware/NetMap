@@ -3,7 +3,7 @@ use std::{
     io,
     net::IpAddr,
     sync::{Arc, mpsc::Receiver},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use super::{
@@ -60,7 +60,7 @@ pub(crate) struct Collector {
     pending: VecDeque<etw::Record>,
     last_losses: u64,
     discarded: u64,
-    loss_boundary: std::time::Duration,
+    loss_boundary: Duration,
     /// The worst coverage since the last publication.
     coverage: Coverage,
     /// Events and buffers that Windows lost, from the last statistics.
@@ -69,11 +69,14 @@ pub(crate) struct Collector {
     consumer_losses: u64,
     /// Measures the total while there is no trace.
     adapters: Adapters,
+    next_accumulate: Instant,
+    next_sample: Instant,
 }
 
 impl Collector {
-    pub const ACCUMULATE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
-    pub const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(10);
+    const ACCUMULATE_INTERVAL: Duration = Duration::from_millis(250);
+    const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+    pub const POLL_INTERVAL: Duration = Duration::from_millis(10);
     #[cfg(test)]
     pub(crate) fn trace_name(&self) -> Option<String> {
         self.trace.as_ref().map(|trace| trace.session.trace_name())
@@ -92,6 +95,7 @@ impl Collector {
         // Without tracing rights the tables still give the connections, and
         // the network adapters give the total.
         let (trace, consumer) = Trace::start(clock).ok().unzip();
+        let now = Instant::now();
         let collector = Self {
             clock,
             model,
@@ -100,11 +104,13 @@ impl Collector {
             trace,
             last_losses: 0,
             discarded: 0,
-            loss_boundary: std::time::Duration::ZERO,
+            loss_boundary: Duration::ZERO,
             coverage: Coverage::Complete,
             native_losses: 0,
             consumer_losses: 0,
             adapters: Adapters::default(),
+            next_accumulate: now,
+            next_sample: now,
         };
         Ok((collector, consumer))
     }
@@ -120,6 +126,32 @@ impl Collector {
         // earlier count.
         let _ = self.read_statistics();
         self.trace = None;
+    }
+
+    /// Does the work that is due; call it every `POLL_INTERVAL`. It gives a
+    /// publication when a sample is due, at once for a new collector, and asks
+    /// for the highlight only then.
+    pub fn collect(
+        &mut self,
+        highlight: impl FnOnce() -> Highlight,
+    ) -> io::Result<Option<Publication>> {
+        self.poll();
+        // Both intervals count from the end of the work, also when it failed.
+        if Instant::now() >= self.next_sample {
+            let publication = self.sample(highlight());
+            let now = Instant::now();
+            self.next_accumulate = now + Self::ACCUMULATE_INTERVAL;
+            self.next_sample = now + Self::SAMPLE_INTERVAL;
+            return publication.map(Some);
+        }
+        if Instant::now() >= self.next_accumulate {
+            let accumulated = self.accumulate();
+            self.next_accumulate = Instant::now() + Self::ACCUMULATE_INTERVAL;
+            accumulated.map_err(|error| {
+                io::Error::other(format!("Traffic collection update failed: {error}"))
+            })?;
+        }
+        Ok(None)
     }
 
     pub fn poll(&mut self) {
@@ -145,7 +177,7 @@ impl Collector {
         }
     }
 
-    pub fn accumulate(&mut self) -> io::Result<()> {
+    fn accumulate(&mut self) -> io::Result<()> {
         let before = Census::read(self.clock);
         if let Ok(census) = &before {
             self.processes.observe(census);
@@ -258,7 +290,7 @@ impl Collector {
         })
     }
 
-    fn accept_network(&mut self, pending: Vec<etw::Record>, cutoff: std::time::Duration) {
+    fn accept_network(&mut self, pending: Vec<etw::Record>, cutoff: Duration) {
         // A late batch can describe a complete TCP lifetime before the latest
         // empty table capture. Settle its exact lifecycle bounds before bytes:
         // an inferred close interval alone cannot safely assign those transfers.
@@ -357,7 +389,7 @@ impl Collector {
 mod tests {
     use super::*;
     use crate::connections::{Bytes, Endpoint, Window};
-    use std::{collections::HashMap, time::Duration};
+    use std::collections::HashMap;
 
     fn source() -> Collector {
         Collector {
@@ -373,6 +405,8 @@ mod tests {
             native_losses: 0,
             consumer_losses: 0,
             adapters: Adapters::default(),
+            next_accumulate: Instant::now(),
+            next_sample: Instant::now(),
         }
     }
 
@@ -385,6 +419,23 @@ mod tests {
             events,
             control,
         }
+    }
+
+    #[test]
+    fn a_new_collector_samples_at_once_and_then_waits_for_the_next_interval() {
+        let highlight = Highlight {
+            bright: Duration::from_secs(10),
+            fade: Duration::from_secs(20),
+        };
+        let mut source = source();
+        assert!(source.collect(|| highlight).unwrap().is_some());
+        // The sample did a pass, so the next one also waits for its interval.
+        assert_eq!(
+            source.next_sample - source.next_accumulate,
+            Collector::SAMPLE_INTERVAL - Collector::ACCUMULATE_INTERVAL
+        );
+        let early = source.collect(|| panic!("No sample is due"));
+        assert!(early.unwrap().is_none());
     }
 
     #[test]

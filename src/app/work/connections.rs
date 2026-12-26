@@ -16,6 +16,20 @@ pub(crate) enum Source {
     Broker(GUID),
 }
 
+/// The source that the worker reads now. Each one measures the processor use
+/// from its own start.
+enum Active {
+    Local {
+        generation: u64,
+        collector: Box<Collector>,
+        meter: Meter,
+    },
+    Broker {
+        client: pipe::Client,
+        meter: Meter,
+    },
+}
+
 type Latest = Arc<Mutex<Option<Result<ConnectionUpdate, String>>>>;
 
 /// One worker chooses the available source. Both roles use the same Collector;
@@ -28,31 +42,30 @@ pub(super) fn run(
     reporter: Reporter,
     retired: Arc<AtomicBool>,
 ) {
-    let mut collector: Option<Collector> = None;
-    let mut client: Option<pipe::Client> = None;
-    let mut meter = Meter::default();
+    let mut active: Option<Active> = None;
+    // It only counts up, so a late failure of an earlier trace never matches
+    // the collector in use.
     let mut generation = 0u64;
-    let mut source = None;
     let mut last_broker = None;
     let mut next_probe = Instant::now();
-    let mut next_sample = Instant::now();
-    let mut next_accumulate = Instant::now();
     while !retired.load(Ordering::Acquire) {
         while let Ok(command) = requests.try_recv() {
-            command.apply(&mut highlight, source, collector.as_mut());
+            command.apply(&mut highlight, active.as_mut());
         }
-        if client.is_none() && Instant::now() >= next_probe {
+        if !matches!(active, Some(Active::Broker { .. })) && Instant::now() >= next_probe {
             next_probe = Instant::now() + Duration::from_secs(5);
-            if let Ok(connected) = pipe::Client::connect(&retired) {
-                // Drop the owned local trace before subscribing to the shared
-                // source. Its consumer can finish on its registered worker.
-                collector.take();
-                client = Some(connected);
-                meter = Meter::default();
+            if let Ok(client) = pipe::Client::connect(&retired) {
+                // This drops the owned local trace before the first read from
+                // the shared source. Its consumer can finish on its registered
+                // worker.
+                active = Some(Active::Broker {
+                    client,
+                    meter: Meter::default(),
+                });
             }
         }
-        if let Some(connected) = client.as_mut() {
-            match connected.read(&retired) {
+        if let Some(Active::Broker { client, meter }) = &mut active {
+            match client.read(&retired) {
                 Ok(received) => {
                     #[cfg(test)]
                     crate::host::native_broker::received(received.epoch, received.sequence);
@@ -62,34 +75,33 @@ pub(super) fn run(
                         continue;
                     }
                     last_broker = Some((received.epoch, received.sequence));
-                    let current = Source::Broker(received.epoch);
-                    source = Some(current);
                     let update = ConnectionUpdate {
                         publication: received.publication,
-                        source: current,
-                        usage: meter.sample(Some(connected.server())),
+                        source: Source::Broker(received.epoch),
+                        usage: meter.sample(Some(client.server())),
                     };
                     publish(&latest, &reporter, Ok(update));
                 }
                 Err(error) => {
-                    client.take();
-                    meter = Meter::default();
+                    active = None;
                     publish(
                         &latest,
                         &reporter,
                         Err(format!("Shared collection disconnected: {error}")),
                     );
-                    next_sample = Instant::now();
                 }
             }
             continue;
         }
-        if collector.is_none() {
+        if active.is_none() {
             match Collector::new() {
-                Ok((value, consumer)) => {
+                Ok((collector, consumer)) => {
                     generation = generation.wrapping_add(1);
-                    source = Some(Source::Local(generation));
-                    collector = Some(value);
+                    active = Some(Active::Local {
+                        generation,
+                        collector: Box::new(collector),
+                        meter: Meter::default(),
+                    });
                     if let Some(consumer) = consumer
                         && consumers.send((generation, consumer)).is_err()
                     {
@@ -102,34 +114,27 @@ pub(super) fn run(
                 }
             }
         }
-        if let Some(collector) = collector.as_mut() {
-            collector.poll();
-            if Instant::now() >= next_accumulate {
-                if let Err(error) = collector.accumulate() {
-                    publish(
-                        &latest,
-                        &reporter,
-                        Err(format!("Traffic collection update failed: {error}")),
-                    );
-                }
-                next_accumulate = Instant::now() + Collector::ACCUMULATE_INTERVAL;
-            }
-            if Instant::now() >= next_sample {
-                let current = Source::Local(generation);
-                let result = collector
-                    .sample(highlight)
-                    .map(|publication| ConnectionUpdate {
-                        publication,
-                        source: current,
-                        usage: meter.sample(None),
-                    })
-                    .map_err(|error| error.to_string());
+        if let Some(Active::Local {
+            generation,
+            collector,
+            meter,
+        }) = &mut active
+        {
+            let result = match collector.collect(|| highlight) {
+                Ok(None) => None,
+                Ok(Some(publication)) => Some(Ok(ConnectionUpdate {
+                    publication,
+                    source: Source::Local(*generation),
+                    usage: meter.sample(None),
+                })),
+                Err(error) => Some(Err(error.to_string())),
+            };
+            if let Some(result) = result {
                 publish(&latest, &reporter, result);
-                next_sample = Instant::now() + Duration::from_secs(2);
             }
         }
         match requests.recv_timeout(Collector::POLL_INTERVAL) {
-            Ok(command) => command.apply(&mut highlight, source, collector.as_mut()),
+            Ok(command) => command.apply(&mut highlight, active.as_mut()),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
             Err(mpsc::RecvTimeoutError::Timeout) => {}
         }
@@ -137,20 +142,20 @@ pub(super) fn run(
 }
 
 impl ConnectionCommand {
-    fn apply(
-        self,
-        highlight: &mut Highlight,
-        source: Option<Source>,
-        collector: Option<&mut Collector>,
-    ) {
+    fn apply(self, highlight: &mut Highlight, active: Option<&mut Active>) {
         match self {
             Self::Configure(value) => *highlight = value,
-            Self::Failed(generation, error) if source == Some(Source::Local(generation)) => {
-                if let Some(collector) = collector {
+            Self::Failed(failed, error) => {
+                if let Some(Active::Local {
+                    generation,
+                    collector,
+                    ..
+                }) = active
+                    && *generation == failed
+                {
                     collector.source_failed(error);
                 }
             }
-            _ => {}
         }
     }
 }
