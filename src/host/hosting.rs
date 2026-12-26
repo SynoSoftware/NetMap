@@ -62,7 +62,7 @@ impl Host {
 
     /// Closes the window. A map on the desktop stays there.
     pub(super) fn close_map(&self) {
-        self.app.hover_map(None);
+        self.point_at(None);
         if self.moving() {
             self.end_moving();
             return;
@@ -490,8 +490,7 @@ impl Host {
     /// Opens NetMap's menu at a screen point: from the opened map, or from the
     /// notification area.
     pub(super) fn open_menu(&self, at: POINT, on_map: bool) {
-        self.app.hover_map(None);
-        self.refresh_card();
+        self.point_at(None);
         // Read once, because each row stands for a place in this list.
         let (displays, _) = desktop::monitors();
         let opened = menu::open(

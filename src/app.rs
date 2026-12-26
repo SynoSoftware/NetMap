@@ -18,7 +18,7 @@ use crate::{
     geolocation::{Report, dataset::Error as DatasetError},
     host,
     map::{
-        Frame, Map, SpeedCorner, Update,
+        Frame, Input, Map, SpeedCorner, Update,
         model::{DestinationKey, Model},
     },
 };
@@ -544,16 +544,24 @@ impl Application {
             .take_if(|key| !self.map.holds(key));
     }
 
-    pub fn hover_map(&self, position: Option<windows_numerics::Vector2>) {
-        self.set_pointed(position.and_then(|point| self.map.hit(point)));
+    /// Points at the place under `position`, if any. Returns whether the pointed
+    /// place changed, so the window must draw the map again.
+    pub fn hover_map(&self, position: Option<windows_numerics::Vector2>) -> bool {
+        let pointed = position.and_then(|point| self.map.hit(point));
+        let changed = *self.pointed.borrow() != pointed;
+        self.pointed.replace(pointed);
+        changed
     }
 
-    fn set_pointed(&self, pointed: Option<DestinationKey>) {
-        if *self.pointed.borrow() == pointed {
-            return;
+    /// Gives the map an input. The pointing ends when that changes the view, because
+    /// the place then moves away. `zoom_pointed` and `point_next` change the view
+    /// for a place, so they keep it.
+    pub fn navigate(&self, input: Input) -> Update {
+        let update = self.map.input(input);
+        if update.changed {
+            self.pointed.take();
         }
-        self.pointed.replace(pointed);
-        self.refresh_presentation(true);
+        update
     }
 
     pub fn discover_desktop(&self) {
@@ -584,6 +592,8 @@ impl Application {
         self.desktop.borrow_mut().take()
     }
 
+    /// Points at the next place and brings it into view. The update is only about
+    /// the view, which often shows that place already.
     pub fn point_next(&self, backwards: bool) -> Update {
         let next = self.map.cycle(self.pointed.borrow().as_ref(), backwards);
         let Some(next) = next else {
@@ -592,10 +602,12 @@ impl Application {
                 capture: crate::map::Capture::Keep,
             };
         };
-        self.set_pointed(Some(next.clone()));
-        self.map.reveal(&next)
+        let update = self.map.reveal(&next);
+        self.pointed.replace(Some(next));
+        update
     }
 
+    /// Zooms at the pointed place, or without one at the middle of the view.
     pub fn zoom_pointed(&self, steps: f64) -> Update {
         self.map.zoom_pointed(self.pointed.borrow().as_ref(), steps)
     }
@@ -950,15 +962,14 @@ mod tests {
         assert_eq!(app.map.unlocated(), model.unlocated);
     }
 
-    #[test]
-    fn origin_transitions_clear_the_pointed_place() {
+    /// A model with one connection, to a place in the United States.
+    fn one_place() -> Model {
         use crate::{
             connections::*,
             geography::Point,
             geolocation::Location,
             map::model::{Located, Model},
         };
-        let app = Application::new(PathBuf::new());
         let world = World::decode(&[0; 8]).unwrap();
         let location = Location {
             code: "US".into(),
@@ -980,7 +991,7 @@ mod tests {
             bytes: Bytes::default(),
             rates: None,
         };
-        let model = Model::arrange(
+        Model::arrange(
             &world,
             [Located {
                 observation: &observation,
@@ -989,7 +1000,41 @@ mod tests {
             true,
             0.0,
             1.0,
-        );
+        )
+    }
+
+    #[test]
+    fn a_moved_view_ends_the_pointing_unless_the_keys_zoom_at_the_place() {
+        use crate::map::Direction;
+        let app = Application::new(PathBuf::new());
+        app.map.resize(1280, 720, 96);
+        let model = one_place();
+        let key = model.destinations[0].landing.key.clone();
+        app.map.set_model(Arc::new(model), Instant::now());
+        let point = || {
+            app.pointed.replace(Some(key.clone()));
+        };
+        let pointed = || app.pointed.borrow().is_some();
+
+        point();
+        assert!(app.zoom_pointed(1.0).changed && pointed());
+        for input in [Input::Pan(Direction::Left), Input::Fit] {
+            point();
+            assert!(app.navigate(input).changed && !pointed());
+        }
+        // A pan stops when a pole is in the middle, and then changes nothing.
+        for _ in 0..8 {
+            app.navigate(Input::Pan(Direction::Up));
+        }
+        point();
+        assert!(!app.navigate(Input::Pan(Direction::Up)).changed && pointed());
+    }
+
+    #[test]
+    fn origin_transitions_clear_the_pointed_place() {
+        use crate::geography::Point;
+        let app = Application::new(PathBuf::new());
+        let model = one_place();
         for longitude in [20.0, -40.0] {
             app.pointed
                 .replace(Some(model.destinations[0].landing.key.clone()));

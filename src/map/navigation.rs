@@ -44,7 +44,8 @@ pub enum Input {
         steps: f64,
         anchor: Vector2,
     },
-    Command(Command),
+    Fit,
+    Pan(Direction),
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -56,10 +57,6 @@ pub enum Capture {
 
 /// How much closer the map comes with one step of a zoom.
 const ZOOM_STEP: f64 = 1.25;
-
-fn zoom_factor(steps: f64) -> f32 {
-    ZOOM_STEP.powf(steps) as f32
-}
 
 #[derive(Default)]
 pub struct Navigation {
@@ -194,7 +191,7 @@ impl Navigation {
             }
             Input::Zoom { steps, anchor } => {
                 self.end(view, false);
-                view.zoom_at(zoom_factor(steps), anchor);
+                view.zoom_at(ZOOM_STEP.powf(steps) as f32, anchor);
                 return Capture::Release;
             }
             Input::Reveal(point) => {
@@ -202,22 +199,20 @@ impl Navigation {
                 view.reveal(point);
                 return Capture::Release;
             }
-            Input::Command(command) if Self::available(view, command) => {
+            Input::Fit => {
                 self.end(view, false);
-                match command {
-                    Command::ZoomIn => view.zoom_at(zoom_factor(1.0), view.offset),
-                    Command::ZoomOut => view.zoom_at(zoom_factor(-1.0), view.offset),
-                    Command::Fit => view.fit(),
-                    Command::Pan(direction) => {
-                        let delta = match direction {
-                            Direction::Left => Vector2::new(view.offset.X / 4.0, 0.0),
-                            Direction::Right => Vector2::new(-view.offset.X / 4.0, 0.0),
-                            Direction::Up => Vector2::new(0.0, view.offset.Y / 4.0),
-                            Direction::Down => Vector2::new(0.0, -view.offset.Y / 4.0),
-                        };
-                        view.pan(delta);
-                    }
-                }
+                view.fit();
+                return Capture::Release;
+            }
+            Input::Pan(direction) => {
+                self.end(view, false);
+                let delta = match direction {
+                    Direction::Left => Vector2::new(view.offset.X / 4.0, 0.0),
+                    Direction::Right => Vector2::new(-view.offset.X / 4.0, 0.0),
+                    Direction::Up => Vector2::new(0.0, view.offset.Y / 4.0),
+                    Direction::Down => Vector2::new(0.0, -view.offset.Y / 4.0),
+                };
+                view.pan(delta);
                 return Capture::Release;
             }
             _ => {}
@@ -418,12 +413,13 @@ mod tests {
         navigation.input(&mut view, Input::Zoom { steps: 0.5, anchor });
         assert!((view.zoom - 4.0 * 1.25f32.sqrt()).abs() < 0.00001);
         assert!((view.to_screen(point) - anchor).length_squared() < 0.0001);
+        let anchor = view.offset;
         for _ in 0..30 {
-            navigation.input(&mut view, Input::Command(Command::ZoomIn));
+            navigation.input(&mut view, Input::Zoom { steps: 1.0, anchor });
         }
         assert_eq!(view.zoom, MAX_ZOOM);
         assert!(!Navigation::available(&view, Command::ZoomIn));
-        navigation.input(&mut view, Input::Command(Command::Fit));
+        navigation.input(&mut view, Input::Fit);
         assert!(view.fitted());
         assert!(!Navigation::available(&view, Command::Fit));
         assert!(!Navigation::available(&view, Command::ZoomOut));

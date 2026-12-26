@@ -35,7 +35,7 @@ impl Host {
 
     pub(super) fn set_help(&self, help: Option<Help>) {
         if self.app.map.set_help(help) {
-            self.redraw_map();
+            self.redraw_window();
         }
     }
 
@@ -139,14 +139,43 @@ impl Host {
         let update = match command {
             Command::ZoomIn => self.app.zoom_pointed(1.0),
             Command::ZoomOut => self.app.zoom_pointed(-1.0),
-            _ => self.app.map.input(Input::Command(command)),
+            Command::Fit => self.app.navigate(Input::Fit),
+            Command::Pan(direction) => self.app.navigate(Input::Pan(direction)),
         };
         self.apply_map_update(update);
         self.focus_map();
     }
 
-    /// Draws the map again after something that it shows changed.
+    /// Points at the place under a point of the window, in DIPs, or at none.
+    pub(super) fn point_at(&self, position: Option<Vector2>) {
+        if self.app.hover_map(position) {
+            self.redraw_window();
+        } else {
+            // The card follows the pointer also over the same place.
+            self.refresh_card();
+        }
+    }
+
+    /// Draws the open window again after a change that the desktop does not show:
+    /// the pointed place, the help, the hint or the corner of the speeds.
+    pub(super) fn redraw_window(&self) {
+        let map = self.map_window.get();
+        if map.is_invalid() {
+            return;
+        }
+        // SAFETY: Redraws only this live map; no state borrow spans the call.
+        unsafe {
+            let _ = InvalidateRect(Some(map), None, false);
+        }
+        self.describe_map();
+        self.refresh_card();
+    }
+
+    /// Draws the map again, in the window and on the desktop, after something that
+    /// both show changed.
     pub(super) fn redraw_map(&self) {
+        // The capture belongs here: an origin that changes during a drag ends the
+        // drag, and only this call then gives up the mouse.
         self.apply_map_update(Update {
             changed: true,
             capture: self.app.map.capture(),
@@ -168,12 +197,7 @@ impl Host {
             return;
         }
         if update.changed {
-            // SAFETY: Redraw only this live map; no state borrow spans the call.
-            unsafe {
-                let _ = InvalidateRect(Some(map), None, false);
-            }
-            self.describe_map();
-            self.refresh_card();
+            self.redraw_window();
             if self.map_window.get() != map {
                 return;
             }
@@ -192,7 +216,7 @@ impl Host {
                     if self.map_window.get() != map {
                         return;
                     }
-                    let update = self.app.map.input(Input::Captured {
+                    let update = self.app.navigate(Input::Captured {
                         id,
                         success: GetCapture() == map,
                     });
@@ -251,9 +275,7 @@ impl Host {
         // near a still pointer. Only a real move points.
         if self.pointer.replace(at) != at || self.pointing.get() {
             self.pointing.set(true);
-            self.app
-                .hover_map(Some(self.map_point(window, lparam, false)));
-            self.refresh_card();
+            self.point_at(Some(self.map_point(window, lparam, false)));
         }
     }
 
@@ -291,7 +313,7 @@ impl Host {
             VK_DOWN if control => Some(Command::Pan(Direction::Down)),
             VK_ESCAPE => {
                 if self.app.map.pressed() {
-                    let update = self.app.map.input(Input::Cancel);
+                    let update = self.app.navigate(Input::Cancel);
                     self.apply_map_update(update);
                 } else {
                     self.close_map();
@@ -303,6 +325,10 @@ impl Host {
                 let update = self
                     .app
                     .point_next(matches!(VIRTUAL_KEY(key), VK_LEFT | VK_UP));
+                if !update.changed {
+                    // The place was in view already, so only the pointing changed.
+                    self.redraw_window();
+                }
                 self.apply_map_update(update);
                 return true;
             }
@@ -337,8 +363,7 @@ impl Host {
     /// Lets Windows move the window with the pointer, as by a title bar.
     fn drag_window(&self) {
         self.pointing.set(false);
-        self.app.hover_map(None);
-        self.refresh_card();
+        self.point_at(None);
         self.keep_help();
         let mut at = POINT::default();
         // SAFETY: Windows runs the drag for our live window until the button is
@@ -406,8 +431,7 @@ impl Host {
             }
             WM_MOUSELEAVE => {
                 self.pointing.set(false);
-                self.app.hover_map(None);
-                self.refresh_card();
+                self.point_at(None);
                 return Some(LRESULT(0));
             }
             WM_LBUTTONDBLCLK => {
@@ -447,15 +471,10 @@ impl Host {
             _ => None,
         };
         input.map(|input| {
-            let before = self.app.map.viewport();
             let panning = self.app.map.panning();
-            let update = self.app.map.input(input);
-            let view = self.app.map.viewport();
+            let update = self.app.navigate(input);
             if message == WM_MOUSEMOVE && !self.app.map.pressed() {
                 self.follow_pointer(window, lparam);
-            } else if view != before {
-                // The place under the pointer has moved away.
-                self.app.hover_map(None);
             }
             self.apply_map_update(update);
             if panning && !self.app.map.panning() {

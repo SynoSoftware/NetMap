@@ -46,9 +46,6 @@ impl Application {
                 }
             }
         }
-        if let Some(description) = self.pointed_description() {
-            status = format!("{description}. {status}");
-        }
         self.cities
             .borrow()
             .status()

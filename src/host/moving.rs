@@ -103,7 +103,7 @@ impl Host {
         if self.moving() {
             return;
         }
-        self.app.hover_map(None);
+        self.point_at(None);
         if let Err(error) = self.cover(screen) {
             self.hosting_error("The map couldn't be moved", &error.to_string());
             return;
@@ -214,7 +214,7 @@ impl Host {
 
     pub(super) fn show_hint(&self, hint: &str) {
         if self.app.map.set_hint(hint) {
-            self.redraw_map();
+            self.redraw_window();
         }
     }
 

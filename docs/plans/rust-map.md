@@ -1566,7 +1566,8 @@ restore the view from before that change.
 - Preserve marker-first hit testing: the nearest light within 12 DIPs, then the
   nearest arc within 4 DIPs. Preserve
   descriptions and accessible keyboard help. Pointing enlarges a light and
-  leaves its arc unchanged. Zooming or panning ends the pointing. Countries
+  leaves its arc unchanged. The mouse zoom, a pan and showing the whole world end
+  the pointing. Plus and Minus zoom at the pointed place and keep it. Countries
   themselves do not acquire new hover or selection states.
 - Zooming and fitting need no buttons: the wheel, the keys and Ctrl+0 do it.
 
