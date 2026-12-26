@@ -64,7 +64,7 @@ one pending UI preparation, rather than reproducing a binding framework in Rust.
 | `CanvasPathBuilder` / `CanvasGeometry` | `ID2D1PathGeometry`, geometry sink and transformed geometry; retain the source's coordinate system and alternate-fill rules. |
 | `CanvasCachedGeometry` | `ID2D1GeometryRealization` filled/stroked realizations through `ID2D1DeviceContext1` or later, with the same scale-aware tolerance and lifetime. |
 | `CanvasCommandList`, Crop and GaussianBlur | Direct2D command lists and native effects, preserving the shared glow cache and its invalidation inputs. |
-| Arc compositing layer | Native Direct2D layer with group opacity and radial opacity brush, so the source's 80% cap and origin mask apply after the arcs are combined. |
+| Arc compositing layer | Native Direct2D layer with group opacity and radial opacity brush, so the source's 80% cap and origin mask apply after the arcs are combined. Each copy of the world has its own layer and origin mask. It draws the part of the shared glow within 180° of its origin. |
 | Marker sprite batch | `ID2D1SpriteBatch` through `ID2D1DeviceContext3` or later; reuse light bitmaps and restore drawing state after the batch. |
 | `DispatcherQueueTimer` / `Invalidate` | UI-thread invalidation and one shared timer while the specified establishment fade or pending rebuild work needs frames. Coalesce invalidations; retain direct redraw on navigation. |
 | XAML text, theme brushes, Fit button and flyout | DirectWrite map text, the source palette roles, a focusable native Fit command and native popup/menu commands. Port the visual placement and semantics without requiring WinUI. |

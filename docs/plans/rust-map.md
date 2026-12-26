@@ -79,7 +79,7 @@ Lead owns `app.rs`, `app/status.rs`, `app/work.rs`, capture integration, documen
 and all builds/runs. The status-bar implementer owns `host.rs` and `host/status.rs`;
 it consumes `Application::status_bar() -> app::status::Summary` and invokes the
 existing `IDM_CANCEL_CITY` command. The download implementer owns `geolocation/dataset.rs`
-and `app/work/http.rs` and reports required Application/Work changes to lead.
+and `http.rs` and reports required Application/Work changes to lead.
 A separate read-only reviewer traces UI waits and long work, without broad
 architecture redesign or duplicate review of unchanged subsystems. One coherent
 build/check batch follows compatible fixes; existing evidence remains preserved.
@@ -1218,8 +1218,9 @@ NetMap has three menus, because a menu holds what the person can use at that pla
 
 The menus follow Fluent 2. Each always has the same rows, so nothing moves:
 
-- A command starts with a verb. One without anything to do now is disabled, and
-  one that asks for more ends with an ellipsis. It closes the menu.
+- A command starts with a verb. One without anything to do now is disabled, also
+  when that changes while the menu is open, and one that asks for more ends with
+  an ellipsis. It closes the menu.
 - A setting names what it shows. A check mark shows what is on, and a bullet the one choice
   of several. It keeps the menu open, so the person can compare the choices, until
   Esc or a click elsewhere.
@@ -1351,8 +1352,9 @@ argument `--sign-in`, opens no window.
 
 One NetMap runs in each sign-in session. Another start opens the map of the one
 that runs. While Windows signs a person in, Explorer can refuse the icon or the
-map for some seconds. NetMap then tries again out of sight for 15 seconds before
-it opens the map in a window.
+map for some seconds. NetMap then tries again out of sight for 15 seconds. If no
+display has the map after that, it opens the map in a window. An icon that
+Explorer refused appears when Explorer starts again.
 
 ### Responsiveness and exit
 
@@ -1433,7 +1435,10 @@ activation is a Windows launch/lifetime path using the same compiled map modules
   clearing the last one turns it off. An unplugged monitor keeps its choice.
   Each monitor shows the whole map at its own size, and all show the same view.
   Independent maps for each monitor are out of scope. Verify mixed DPI, negative
-  monitor coordinates, taskbar placement and monitor removal.
+  monitor coordinates, taskbar placement and monitor removal. A display that
+  Windows can't describe is left out of the menu and the screen saver. The
+  background map tries again until Windows describes it, within the same 15
+  seconds.
 - Recover desktop attachment after Explorer recreates its windows. Restore
   native window/tray resources as necessary while retaining plain map state.
   Exiting removes only NetMap's windows; the person's existing wallpaper stays
@@ -1443,10 +1448,11 @@ The [host implementation guidelines](../agents/architecture.md#stage-2-hosts)
 own Explorer attachment and native target replacement. This stage is accepted
 only after desktop placement, input and DPI work on the target Windows 11 build.
 
-If background attachment fails, keep the normal window usable and show a clear
-failure through the tray. Do not silently substitute a topmost overlay, static
-wallpaper generator or a separate wallpaper engine. Desktop mode is not accepted
-until it actually works.
+If no display accepts the background map, open the normal window and show a clear
+failure through the tray. If only some displays refuse it, leave the window as it
+is and name those screens in the message. Do not silently substitute a topmost
+overlay, static wallpaper generator or a separate wallpaper engine. Desktop mode
+is not accepted until it actually works.
 
 ### Windows screensaver
 
@@ -1482,16 +1488,15 @@ retention and reuses the normal map and geolocation pipeline. Missing
 measurements must not suppress other known activity in a shared destination.
 Under partial coverage, positive captured rates are lower bounds; absent
 measurements remain unavailable. Byte conservation includes unknown-owner activity
-exactly once, separately from process totals. Avoid double-counting country and
-coordinate representations.
+exactly once. Avoid double-counting country and coordinate representations.
 
 Event ingestion and identity settlement must keep pace independently of the
 two-second presentation cadence. Draining native events or resolving a partial
 batch must not reset the pending byte interval. Publication retains the worst
-coverage and all loss deltas across its accumulation passes; a later clean pass
-cannot erase a gap. A connection that a later table still lists gets its traffic
-again from then on. Transient trace-statistics failures and old malformed records
-must not permanently poison later clean measurement intervals.
+coverage across its accumulation passes; a later clean pass cannot erase a gap.
+A connection that a later table still lists gets its traffic again from then on.
+Transient trace-statistics failures and old malformed records must not
+permanently poison later clean measurement intervals.
 
 ## Map parity requirements
 
@@ -1641,8 +1646,7 @@ two seconds, independently of rendering and input.
   connection first discovered in the startup table. Repeated evidence about one
   incarnation does not create duplicate observations, and late events for an
   ended incarnation must not change its live successor.
-- A process's creation time may be unavailable; it stays unknown, and PID alone
-  is not a durable process-instance identity. When loss or missing evidence
+- PID alone is not a durable process-instance identity. When loss or missing evidence
   prevents reliable correlation, expose that uncertainty rather than inheriting
   a prior observation's counters or selection. UDP identity describes the
   observed endpoint flow within its inactivity window, not a proven socket
@@ -1660,11 +1664,11 @@ two seconds, independently of rendering and input.
   when coverage remains valid; retention does not replay the final transfer.
   Retiring a completed observation removes lookup and exact-row selection interest
   without indefinite pinning. Fading a live TCP mark does not remove its facts.
-  Summary counts distinguish retained ended TCP from current TCP and
+  Each observation says whether it is current TCP, retained ended TCP or
   observed UDP. Coalescing presentation snapshots must not lose accepted bytes.
 - Loopback, private, LAN, link-local and unknown-location endpoints remain in
-  observations and totals with their unplottable reason. Access-denied process
-  metadata does not discard an otherwise valid connection.
+  observations and totals with their unplottable reason. NetMap reads no process
+  names, so a protected process does not hide its connections.
 - Missing rates stay distinct from zero. Connection count and established TCP
   state are not bandwidth measurements. The spoken status distinguishes
   warming up, complete collection, restricted access and observed event loss.
