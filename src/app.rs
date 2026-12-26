@@ -97,11 +97,7 @@ struct Scene {
 struct SceneKey {
     snapshot: usize,
     world: usize,
-    version: u64,
-    cities: bool,
-    meridian: f32,
-    scale: f32,
-    shown: windows_numerics::Vector2,
+    arrangement: work::scene::Arrangement,
 }
 
 /// A request to start the capture. `ask` says that the person made it, and so
@@ -286,7 +282,6 @@ impl Application {
                         ..Model::default()
                     };
                     redraw |= self.map.set_model(Arc::new(empty), publication.sampled);
-                    redraw |= self.map.set_traffic(None);
                 }
                 self.usage.set(usage.or(self.usage.get()));
                 self.connections.replace(Some((source, publication)));
@@ -298,18 +293,12 @@ impl Application {
             work::Reply::Connections(Err(error)) => {
                 self.collection_error.replace(Some(error));
             }
-            work::Reply::Scene {
-                id,
-                model,
-                traffic,
-                sampled,
-            } => {
+            work::Reply::Scene { id, model, sampled } => {
                 let current = self.scene.get().filter(|scene| scene.id == id);
                 #[cfg(test)]
                 native_checks::observed_scene(id, current.is_some(), Arc::as_ptr(&model) as usize);
                 if let Some(scene) = current {
                     redraw |= self.map.set_model(model, sampled);
-                    redraw |= self.map.set_traffic(Some(traffic));
                     self.scene.set(Some(Scene {
                         presented: true,
                         ..scene
@@ -318,7 +307,6 @@ impl Application {
                 }
             }
             work::Reply::Preferences(result) => {
-                self.scene.set(None);
                 let loaded = self.settings.borrow_mut().loaded(result);
                 if let Err(problem) = loaded {
                     self.report(problem);
@@ -451,18 +439,17 @@ impl Application {
             return;
         };
         self.map.settle();
-        let shown = self.map.shown();
-        let scale = self.map.fitted_scale();
-        let meridian = self.map.viewport().meridian;
-        let cities = self.settings.borrow().committed.detail == settings::Detail::Cities;
+        let arrangement = work::scene::Arrangement {
+            version,
+            cities: self.settings.borrow().committed.detail == settings::Detail::Cities,
+            meridian: self.map.viewport().meridian,
+            scale: self.map.fitted_scale(),
+            shown: self.map.shown(),
+        };
         let key = SceneKey {
             snapshot: Arc::as_ptr(&snapshot) as usize,
             world: Arc::as_ptr(&world) as usize,
-            version,
-            cities,
-            meridian,
-            scale,
-            shown,
+            arrangement,
         };
         if self.scene.get().is_some_and(|scene| scene.key == key) {
             return;
@@ -474,11 +461,7 @@ impl Application {
             world,
             snapshot,
             sampled,
-            cities,
-            meridian,
-            scale,
-            shown,
-            version,
+            arrangement,
         });
         match result {
             Ok(()) => {

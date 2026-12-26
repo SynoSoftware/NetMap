@@ -267,7 +267,7 @@ impl Texts {
         self.apply_appearance(prepared.appearance);
         let numbers = Subject::Numbers {
             rates: prepared.speeds.rates,
-            traffic: prepared.traffic,
+            traffic: prepared.model.traffic,
             note: Arc::clone(&prepared.note),
             usage: prepared.usage,
         };

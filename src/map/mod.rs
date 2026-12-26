@@ -70,7 +70,6 @@ struct State {
     highlight: Option<Highlight>,
     appearance: Appearance,
     speeds: Speeds,
-    traffic: Option<Traffic>,
     note: Arc<str>,
     usage: Option<Usage>,
     help: Option<Help>,
@@ -122,8 +121,7 @@ pub struct Prepared {
     pub pointed: Option<model::DestinationKey>,
     pub appearance: Appearance,
     pub speeds: Speeds,
-    pub traffic: Option<Traffic>,
-    /// Takes the place of the traffic, unless it is empty.
+    /// Takes the place of the model's traffic, unless it is empty.
     pub note: Arc<str>,
     /// How busy the processor is; none unless the person asked for it.
     pub usage: Option<Usage>,
@@ -406,9 +404,6 @@ impl Map {
     pub fn rates(&self) -> Option<Rates> {
         self.state.borrow().speeds.rates
     }
-    pub fn set_traffic(&self, traffic: Option<Traffic>) -> bool {
-        self.change(|state| &mut state.traffic, traffic)
-    }
     pub fn set_usage(&self, usage: Option<Usage>) -> bool {
         self.change(|state| &mut state.usage, usage)
     }
@@ -416,7 +411,7 @@ impl Map {
         self.state.borrow().usage
     }
     pub fn traffic(&self) -> Option<Traffic> {
-        self.state.borrow().traffic
+        self.state.borrow().model.traffic
     }
 
     pub fn appearance(&self) -> Appearance {
@@ -776,7 +771,6 @@ impl Map {
             pointed,
             appearance: state.appearance,
             speeds: state.speeds,
-            traffic: state.traffic,
             note: Arc::clone(&state.note),
             usage: state.usage,
             help: state.help,

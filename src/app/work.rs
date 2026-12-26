@@ -40,7 +40,7 @@ use crate::{
         dataset::{self, Phase},
     },
     http,
-    map::{Traffic, Usage},
+    map::Usage,
 };
 
 mod appearance;
@@ -79,7 +79,6 @@ pub enum Reply {
     Scene {
         id: u64,
         model: Arc<crate::map::model::Model>,
-        traffic: Traffic,
         sampled: Instant,
     },
     OriginAddress {

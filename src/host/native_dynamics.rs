@@ -429,7 +429,7 @@ fn navigation(host: &Host) -> Result<()> {
                 .groups
                 .iter()
                 .filter(|group| group.city == cities)
-                .map(|group| group.observations.len())
+                .map(|group| group.observations)
                 .sum::<usize>()
                 == 128,
             "Dense supplied facts did not conserve each country/city membership family",
@@ -573,15 +573,23 @@ fn navigation(host: &Host) -> Result<()> {
                 "Accepted facts cancelled the active production drag",
             )?;
             present_model(&presents, &next)?;
+            let connections = |model: &Model, longitude, latitude| {
+                let point = Point {
+                    longitude,
+                    latitude,
+                };
+                let groups = model.groups.iter();
+                groups
+                    .filter(|group| group.city && group.point == point)
+                    .map(|group| group.observations)
+                    .sum::<usize>()
+            };
+            // One connection leaves the place in Canada, and one joins Norway.
             require(
-                !next
-                    .groups
-                    .iter()
-                    .any(|group| group.observations.contains(&ObservationId(1000)))
-                    && next
-                        .groups
-                        .iter()
-                        .any(|group| group.observations.contains(&ObservationId(2000))),
+                connections(&model, -110.0, 72.0) == 5
+                    && connections(&next, -110.0, 72.0) == 4
+                    && connections(&model, 8.0, 61.0) == 4
+                    && connections(&next, 8.0, 61.0) == 5,
                 "Accepted membership change was not arranged",
             )?;
         }

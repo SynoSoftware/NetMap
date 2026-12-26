@@ -207,7 +207,6 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
     model.sampled = Duration::from_secs(10);
     let model = Arc::new(model);
     let mut prepared = Prepared {
-        traffic: None,
         note: Arc::from(""),
         usage: None,
         help: None,
@@ -366,7 +365,7 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
         pixel(&renderer, interior.X as u32, interior.Y as u32),
         "An idle country highlight must disappear at its deadline"
     );
-    prepared.model = Arc::clone(&city_model);
+    prepared.model = city_model;
     prepared.origin = origin;
     prepared.now = Duration::from_secs(10);
 
@@ -401,15 +400,29 @@ fn native_active_and_idle_marks_draw_and_static_modes_stop_animation() {
     );
     prepared.appearance.animations = false;
     prepared.dots = None;
-    prepared.model = city_model;
+    let mut counted = Model::arrange(
+        prepared.world.as_ref().unwrap(),
+        observations
+            .iter()
+            .zip(&locations)
+            .map(|(observation, location)| Located {
+                observation,
+                location: Some(location),
+            }),
+        true,
+        0.0,
+        viewport.scale,
+    );
+    counted.sampled = Duration::from_secs(10);
+    counted.traffic = Some(crate::map::Traffic {
+        connections: 48,
+        countries: 13,
+    });
+    prepared.model = Arc::new(counted);
     prepared.now = Duration::from_secs(10);
     prepared.speeds.rates = Some(Rates {
         received: 1024.0 * 1024.0,
         sent: 512.0 * 1024.0,
-    });
-    prepared.traffic = Some(crate::map::Traffic {
-        connections: 48,
-        countries: 13,
     });
     prepared.usage = Some(crate::map::Usage {
         pc: 0.12,

@@ -88,7 +88,7 @@ impl Application {
                 .locations
                 .borrow()
                 .as_ref()
-                .is_some_and(|report| report.version == key.version)
+                .is_some_and(|report| report.version == key.arrangement.version)
         {
             return None;
         }

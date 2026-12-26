@@ -17,17 +17,24 @@ use crate::{
 };
 use windows_numerics::Vector2;
 
+/// What decides where the places are, besides the connections and the world.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct Arrangement {
+    /// Of the location data.
+    pub version: u64,
+    pub cities: bool,
+    pub meridian: f32,
+    pub scale: f32,
+    pub shown: Vector2,
+}
+
 pub(crate) struct Request {
     pub id: u64,
     pub source: Source,
     pub world: Arc<World>,
     pub snapshot: Arc<Snapshot>,
     pub sampled: std::time::Instant,
-    pub cities: bool,
-    pub meridian: f32,
-    pub scale: f32,
-    pub shown: Vector2,
-    pub version: u64,
+    pub arrangement: Arrangement,
 }
 
 // Location/cache/model work stays on this registered worker. The cache is
@@ -40,7 +47,6 @@ pub(super) fn run(
     cancelled: Arc<AtomicBool>,
 ) {
     let mut cache: HashMap<IpAddr, Option<Location>> = HashMap::new();
-    let mut version = None;
     let mut previous: Option<Request> = None;
     let mut prepared = Arc::new(Model::default());
     while let Ok(request) = requests.recv() {
@@ -52,28 +58,32 @@ pub(super) fn run(
         let retained = previous.as_ref().is_some_and(|old| {
             Arc::ptr_eq(&old.world, &request.world)
                 && old.source == request.source
-                && old.cities == request.cities
-                && old.meridian == request.meridian
-                && old.scale == request.scale
-                && old.shown == request.shown
-                && old.version == request.version
+                && old.arrangement == request.arrangement
         });
+        let Arrangement {
+            version,
+            cities,
+            meridian,
+            scale,
+            shown,
+        } = request.arrangement;
         let addresses: HashSet<_> = request
             .snapshot
             .observations
             .iter()
             .map(|observation| observation.tuple.remote.address())
             .collect();
-        if version != Some(request.version) {
+        if previous
+            .as_ref()
+            .is_none_or(|old| old.arrangement.version != version)
+        {
             cache.clear();
-            version = Some(request.version);
         }
         cache.retain(|address, _| addresses.contains(address));
         let Ok(geo) = geolocation.lock() else {
             break;
         };
-        let actual_version = geo.report().version;
-        if actual_version != request.version {
+        if geo.report().version != version {
             continue;
         }
         for address in addresses {
@@ -103,19 +113,15 @@ pub(super) fn run(
                         .get(&observation.tuple.remote.address())
                         .and_then(Option::as_ref),
                 }),
-            request.cities,
-            request.meridian,
-            request.scale,
+            cities,
+            meridian,
+            scale,
         );
-        model.merge(
-            request.meridian,
-            request.shown,
-            retained.then_some(prepared.as_ref()),
-        );
+        model.merge(meridian, shown, retained.then_some(prepared.as_ref()));
         model.sampled = request.snapshot.interval.end;
+        model.traffic = Some(super::traffic::count(&request.snapshot, &cache));
         prepared = Arc::new(model);
         if !reporter.send(Reply::Scene {
-            traffic: super::traffic::count(&request.snapshot, &cache),
             id: request.id,
             model: Arc::clone(&prepared),
             sampled: request.sampled,

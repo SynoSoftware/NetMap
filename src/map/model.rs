@@ -2,9 +2,9 @@
 // This Source Code Form is subject to the Mozilla Public License, v. 2.0.
 // If a copy was not distributed with this file, obtain one at https://mozilla.org/MPL/2.0/.
 
-use super::viewport::project;
+use super::{Traffic, viewport::project};
 use crate::{
-    connections::{Observation, ObservationId, Rates},
+    connections::{Observation, Rates},
     geography::{Area, Point, World},
     geolocation::Location,
 };
@@ -62,7 +62,8 @@ pub struct Group {
     pub city: bool,
     pub point: Point,
     pub estimated: bool,
-    pub observations: Vec<ObservationId>,
+    /// How many it holds.
+    pub observations: usize,
     pub active: usize,
     pub rates: Option<Rates>,
     pub partial: bool,
@@ -76,7 +77,7 @@ impl Group {
             city,
             point,
             estimated,
-            observations: Vec::new(),
+            observations: 0,
             active: 0,
             rates: None,
             partial: false,
@@ -85,7 +86,7 @@ impl Group {
     }
 
     fn add(&mut self, observation: &Observation, location: &Location) {
-        self.observations.push(observation.id);
+        self.observations += 1;
         self.estimated |= location.point.is_none();
         self.introduced = self.introduced.max(observation.introduced);
         if observation.rates.is_some_and(|rates| rates.total() > 0.0) {
@@ -161,6 +162,8 @@ pub struct Model {
     pub unlocated: usize,
     /// The end of the sample it shows, on the collection clock.
     pub sampled: Duration,
+    /// The counts of that sample; none before the first one.
+    pub traffic: Option<Traffic>,
 }
 
 impl Model {
@@ -302,7 +305,7 @@ impl Model {
         }
         let connections = |index: usize| {
             let placement: &Placement = &placements[index];
-            self.groups[placement.group].observations.len() as f64 * placement.share
+            self.groups[placement.group].observations as f64 * placement.share
         };
         let mut unplaced: Vec<_> = (0..placements.len())
             .filter(|&index| landing[index].is_none())
@@ -388,7 +391,7 @@ impl Model {
             partial: false,
         };
         for group in self.groups_of(destination) {
-            facts.connections += group.observations.len();
+            facts.connections += group.observations;
             facts.active += group.active;
             facts.partial |= group.partial;
             if let Some(rates) = group.rates {
@@ -534,7 +537,7 @@ fn reach(regions: &[Region], connections: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connections::{Bytes, Endpoint, Life, Tuple};
+    use crate::connections::{Bytes, Endpoint, Life, ObservationId, Tuple};
 
     // One place per longitude, holding the given number of connections.
     fn places(counts: &[(f64, usize)]) -> Model {
@@ -551,7 +554,7 @@ mod tests {
                 point: Some(point),
             };
             let mut group = Group::new(&location, point, true, false);
-            group.observations = (0..count as u64).map(ObservationId).collect();
+            group.observations = count;
             group.rates = Some(Rates {
                 received: 1.0,
                 sent: 2.0,

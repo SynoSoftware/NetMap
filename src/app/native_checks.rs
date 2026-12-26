@@ -337,6 +337,10 @@ pub(crate) fn prepared_located_scene(
     );
     let sampled = app.connections.borrow().as_ref().unwrap().1.sampled;
     model.sampled = snapshot.interval.end;
+    model.traffic = Some(crate::map::Traffic {
+        connections: snapshot.observations.len(),
+        countries: 0,
+    });
     let model = Arc::new(model);
     let id = app.scene_generation.get() + 1;
     app.scene_generation.set(id);
@@ -345,19 +349,17 @@ pub(crate) fn prepared_located_scene(
         key: SceneKey {
             snapshot: Arc::as_ptr(snapshot) as usize,
             world: Arc::as_ptr(&world) as usize,
-            version: location_report(app).map_or(0, |report| report.version),
-            cities,
-            meridian: viewport.meridian,
-            scale: app.map.fitted_scale(),
-            shown: app.map.shown(),
+            arrangement: work::scene::Arrangement {
+                version: location_report(app).map_or(0, |report| report.version),
+                cities,
+                meridian: viewport.meridian,
+                scale: app.map.fitted_scale(),
+                shown: app.map.shown(),
+            },
         },
         presented: false,
     }));
     let reply = work::Reply::Scene {
-        traffic: crate::map::Traffic {
-            connections: snapshot.observations.len(),
-            countries: 0,
-        },
         id,
         model: Arc::clone(&model),
         sampled,

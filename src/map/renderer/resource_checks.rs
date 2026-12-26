@@ -591,7 +591,6 @@ impl Scene {
         let preparation_ms = started.elapsed().as_secs_f64() * 1000.0;
         let preparation_cpu_ms = cpu(true) - before;
         let prepared = Prepared {
-            traffic: None,
             note: Arc::from(""),
             usage: None,
             help: None,
@@ -632,9 +631,7 @@ impl Scene {
         );
         let countries = || model.groups.iter().filter(|group| !group.city);
         assert_eq!(
-            countries()
-                .map(|group| group.observations.len())
-                .sum::<usize>(),
+            countries().map(|group| group.observations).sum::<usize>(),
             self.count
         );
         assert_eq!(
@@ -680,7 +677,7 @@ impl Scene {
             assert!((destination.share - expected.share).abs() < 0.000001);
             assert_eq!(destination.area.as_deref().unwrap_or(""), expected.area);
             assert_eq!(group.estimated, expected.estimated);
-            assert_eq!(group.observations.len(), expected.count);
+            assert_eq!(group.observations, expected.count);
             assert_eq!(group.active, expected.active);
             assert_eq!(group.rates, Some(expected.rates));
         }
