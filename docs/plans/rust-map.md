@@ -1433,7 +1433,8 @@ Event ingestion and identity settlement must keep pace independently of the
 two-second presentation cadence. Draining native events or resolving a partial
 batch must not reset the pending byte interval. Publication retains the worst
 coverage and all loss deltas across its accumulation passes; a later clean pass
-cannot erase a gap. Transient trace-statistics failures and old malformed records
+cannot erase a gap. A connection that a later table still lists gets its traffic
+again from then on. Transient trace-statistics failures and old malformed records
 must not permanently poison later clean measurement intervals.
 
 ## Map parity requirements

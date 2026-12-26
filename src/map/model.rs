@@ -100,7 +100,7 @@ impl Group {
             });
             total.received += rates.received;
             total.sent += rates.sent;
-        } else if observation.unmeasured() {
+        } else {
             self.partial = true;
         }
     }

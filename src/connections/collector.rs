@@ -241,17 +241,22 @@ impl Collector {
         let mut rows = Vec::with_capacity(captured.len());
         let mut complete = before.is_some() && after.is_some();
         for row in captured {
-            let process = before
-                .zip(after)
-                .and_then(|(first, second)| first.stable(second, row.pid))
-                .and_then(|sequence| self.processes.sequence(row.pid, sequence));
-            if row.pid != 0 && process.is_none() {
-                complete = false;
+            // Windows keeps a connection for minutes after its program closed
+            // it, and then names no owner. The connection itself has ended.
+            if row.pid == 0 {
                 continue;
             }
+            let Some(process) = before
+                .zip(after)
+                .and_then(|(first, second)| first.stable(second, row.pid))
+                .and_then(|sequence| self.processes.sequence(row.pid, sequence))
+            else {
+                complete = false;
+                continue;
+            };
             rows.push(TcpRow {
                 tuple: Tuple {
-                    process,
+                    process: Some(process),
                     local: row.local,
                     remote: row.remote,
                 },
@@ -462,7 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn ownerless_table_rows_do_not_invent_processes_or_fail_identity_capture() {
+    fn closed_connections_without_an_owner_are_left_out_of_a_complete_capture() {
         let mut source = source();
         let census = Census {
             window: Window {
@@ -481,12 +486,11 @@ mod tests {
         };
         let (rows, complete) = source.table_rows(&[row(0), row(42)], Some(&census), Some(&census));
         assert!(complete);
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].tuple.process, None);
-        assert_eq!(rows[1].tuple.process.unwrap().pid, 42);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tuple.process.unwrap().pid, 42);
         let (rows, complete) = source.table_rows(&[row(0), row(99)], Some(&census), Some(&census));
         assert!(!complete);
-        assert_eq!(rows.len(), 1);
+        assert!(rows.is_empty());
         assert!(!source.table_rows(&[row(0)], None, Some(&census)).1);
     }
 

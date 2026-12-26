@@ -107,12 +107,6 @@ pub enum Life {
 }
 
 impl Life {
-    /// Whether a complete capture measures its traffic. Windows gives closing
-    /// TCP connections no owner, and their traffic is observed separately.
-    fn measurable(self, tuple: &Tuple) -> bool {
-        tuple.process.is_some() || matches!(self, Self::ObservedTraffic { .. })
-    }
-
     fn ended(self) -> bool {
         matches!(self, Self::EndedTcp | Self::ExpiredUdp { .. })
     }
@@ -258,13 +252,6 @@ pub struct Observation {
     pub rates: Option<Rates>,
 }
 
-impl Observation {
-    /// Whether it can have traffic that its rates leave out.
-    pub fn unmeasured(&self) -> bool {
-        self.rates.is_none() && self.life.measurable(&self.tuple)
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub counts: Counts,
@@ -348,7 +335,10 @@ struct Record {
     pending: Bytes,
     total: Bytes,
     uncertain: bool,
-    gap: bool,
+    /// Through when lost evidence can hide that another connection replaced
+    /// this one. Until a later capture shows the connection, none of its
+    /// traffic is certain.
+    gap: Option<Duration>,
 }
 
 impl Record {
@@ -358,11 +348,11 @@ impl Record {
     }
 
     fn contains(&self, at: Duration) -> bool {
-        !self.gap && at > self.birth.upper() && self.end.is_none_or(|end| at <= end.begin)
+        self.gap.is_none() && at > self.birth.upper() && self.end.is_none_or(|end| at <= end.begin)
     }
 
     fn can_close(&self, at: Duration) -> bool {
-        !self.gap
+        self.gap.is_none()
             && self.birth.lower().is_none_or(|birth| at > birth)
             && at >= self.evidence
             && self
@@ -480,7 +470,7 @@ impl Model {
             pending: Bytes::default(),
             total: Bytes::default(),
             uncertain: false,
-            gap: false,
+            gap: None,
         };
         if let Some(capture) = absence.filter(|capture| capture.begin > birth.upper()) {
             record.end_tcp(Window {
@@ -588,14 +578,15 @@ impl Model {
     }
 
     /// Lost lifecycle evidence can conceal a same-tuple TCP replacement.
-    /// Preserve published identities without attaching later traffic to them;
-    /// new, independently established incarnations have their own records.
+    /// Preserve published identities without attaching later traffic to them
+    /// until a later capture lists the connection; new, independently
+    /// established incarnations have their own records.
     pub fn gap(&mut self, through: Duration) {
         for ((protocol, tuple), history) in &mut self.histories {
             if *protocol == Protocol::Tcp && tuple.process.is_some() {
                 for record in &mut history.records {
-                    if record.birth.lower().is_none_or(|birth| birth <= through) {
-                        record.gap = true;
+                    if record.birth.upper() <= through {
+                        record.gap = Some(through);
                     }
                 }
             }
@@ -690,7 +681,7 @@ impl Model {
         if matching.is_empty()
             && records
                 .iter()
-                .any(|record| record.gap && record.overlaps(Window::point(at)))
+                .any(|record| record.gap.is_some() && record.overlaps(Window::point(at)))
         {
             self.record_ambiguity(None, Bytes::default());
             return;
@@ -763,7 +754,7 @@ impl Model {
         if matching.is_empty()
             && records
                 .iter()
-                .any(|record| record.gap && record.overlaps(Window::point(at)))
+                .any(|record| record.gap.is_some() && record.overlaps(Window::point(at)))
         {
             self.unowned(key, at, bytes, None);
             return;
@@ -884,6 +875,15 @@ impl Model {
                 if !matches!(record.state, State::EndedTcp) {
                     record.evidence = record.evidence.max(table.capture.begin);
                     record.state = State::Tcp(row.state);
+                    if record
+                        .gap
+                        .is_some_and(|through| through < table.capture.begin)
+                    {
+                        // Its traffic is certain again, but only from here on.
+                        record.birth = Birth::observed(table.capture);
+                        record.gap = None;
+                        record.uncertain = true;
+                    }
                 }
             } else if matching.is_empty() {
                 let record =
@@ -970,12 +970,10 @@ impl Model {
                 } else {
                     std::mem::take(&mut record.pending)
                 };
-                let rates = (life.measurable(&tuple)
-                    && (complete || bytes.active())
-                    && !record.uncertain
-                    && !record.gap)
-                    .then(|| bytes.rates(elapsed))
-                    .flatten();
+                let rates =
+                    ((complete || bytes.active()) && !record.uncertain && record.gap.is_none())
+                        .then(|| bytes.rates(elapsed))
+                        .flatten();
                 if rates.is_some_and(|rates| rates.received > 0.0 || rates.sent > 0.0) {
                     counts.transferring += 1;
                 }

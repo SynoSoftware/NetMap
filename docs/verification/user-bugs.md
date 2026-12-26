@@ -217,7 +217,9 @@ findings remain in that scope.
 
 Settled findings:
 
-- PID 0 TCP table observations now remain explicit ownerless facts. They do not
+- (No longer so: since 2026-12-25 NetMap leaves out PID 0 rows, because Windows
+  lists connections there that their program already closed.)
+  PID 0 TCP table observations now remain explicit ownerless facts. They do not
   invent a process identity, fabricate zero rates or make an otherwise complete
   identity census incomplete. Endpoint-only measured traffic with the same
   endpoints retains its separate bytes and retirement. Pipe v5 accepts those

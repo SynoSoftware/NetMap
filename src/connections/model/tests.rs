@@ -66,74 +66,6 @@ fn scan(begin: u64, end: u64, present: bool, complete: bool) -> Table {
 }
 
 #[test]
-fn ownerless_tcp_rows_and_endpoint_traffic_keep_separate_facts_and_retirement() {
-    let mut model = Model::new(time(0));
-    let ownerless = Tuple {
-        process: None,
-        ..tuple()
-    };
-    model.reconcile(Table {
-        capture: Window {
-            begin: time(1),
-            end: time(2),
-        },
-        complete: true,
-        rows: vec![TcpRow {
-            tuple: ownerless,
-            state: TcpState::TimeWait,
-        }],
-    });
-    model.event(Event::Transfer {
-        tuple: ownerless,
-        protocol: Protocol::Tcp,
-        at: time(3),
-        bytes: Bytes {
-            received: 512,
-            sent: 0,
-        },
-    });
-    let first = publish(&mut model, 4);
-    assert_eq!(first.coverage, Coverage::Complete);
-    assert_eq!(first.observations.len(), 2);
-    let tcp = first
-        .observations
-        .iter()
-        .find(|row| row.life == Life::Tcp(TcpState::TimeWait))
-        .unwrap();
-    assert_eq!(tcp.tuple.process, None);
-    assert_eq!(tcp.bytes, Bytes::default());
-    assert_eq!(tcp.rates, None);
-    let traffic = first
-        .observations
-        .iter()
-        .find(|row| matches!(row.life, Life::ObservedTraffic { .. }))
-        .unwrap();
-    assert_eq!(traffic.bytes.received, 512);
-    model.reconcile(Table {
-        capture: Window {
-            begin: time(5),
-            end: time(6),
-        },
-        complete: true,
-        rows: vec![],
-    });
-    let ended = publish(&mut model, 7);
-    assert!(
-        ended
-            .observations
-            .iter()
-            .any(|row| row.id == tcp.id && row.life == Life::EndedTcp)
-    );
-    assert!(
-        ended
-            .observations
-            .iter()
-            .any(|row| row.id == traffic.id && matches!(row.life, Life::ObservedTraffic { .. }))
-    );
-    assert!(publish(&mut model, 40).observations.is_empty());
-}
-
-#[test]
 fn unassigned_traffic_preserves_its_remote_endpoint_bytes_and_partial_rate_without_a_fake_owner() {
     let mut model = Model::new(time(0));
     let tuple = tuple();
@@ -438,6 +370,33 @@ fn a_trace_gap_never_assigns_unseen_tcp_replacements_to_the_previous_incarnation
             sent: 140
         }
     );
+}
+
+#[test]
+fn a_connection_that_a_later_capture_lists_gets_its_traffic_again_after_a_gap() {
+    let mut model = Model::new(time(0));
+    open(&mut model, 1);
+    let id = publish(&mut model, 2).observations[0].id;
+    // The capture that ran while events were lost proves nothing after it.
+    model.gap(time(5));
+    model.reconcile(scan(3, 4, true, true));
+    transfer(&mut model, Protocol::Tcp, 6, 90, 10);
+    assert_eq!(publish(&mut model, 7).unattributed.received, 90);
+    model.reconcile(scan(8, 9, true, true));
+    // Traffic from the gap that arrives late stays without an owner.
+    transfer(&mut model, Protocol::Tcp, 4, 70, 30);
+    let healed = publish(&mut model, 10);
+    assert_eq!(healed.unattributed.received, 70);
+    transfer(&mut model, Protocol::Tcp, 11, 500, 100);
+    let next = publish(&mut model, 12);
+    let row = next
+        .observations
+        .iter()
+        .find(|row| row.tuple.process.is_some())
+        .unwrap();
+    assert_eq!((row.id, row.bytes.received), (id, 500));
+    assert!(row.rates.is_some());
+    assert_eq!(next.unattributed, Bytes::default());
 }
 
 #[test]
