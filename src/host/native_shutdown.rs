@@ -1,49 +1,33 @@
 //! Opt-in checks of the real Host close path and registered Work finalization.
 
-use super::*;
-use crate::app::{
-    native_checks as facts,
-    work::native_shutdown::{self, Kind, Ready},
+use super::{
+    native_support::{dispatch, failure, require, run},
+    *,
 };
+use crate::app::work::native_shutdown::{self, Kind, Ready};
 use std::time::{Duration, Instant};
 
 const TIMER: usize = 0x4e53;
-thread_local! { static REQUESTED: Cell<Option<Kind>> = const { Cell::new(None) }; }
-
-pub(super) fn requested() -> bool {
-    REQUESTED.get().is_some()
-}
-
-struct Scope;
-impl Drop for Scope {
-    fn drop(&mut self) {
-        REQUESTED.set(None);
-    }
-}
 
 #[test]
 #[ignore = "Creates owned native windows and loopback HTTP; run alone with a process watchdog"]
 fn native_close_cancels_an_outstanding_http_body_read() -> Result<()> {
-    REQUESTED.set(Some(Kind::HttpRead));
-    let _scope = Scope;
-    facts::run()?;
+    run(|host| exercise(host, Kind::HttpRead))?;
     native_shutdown::verify_http_completed().map_err(|error| failure(&error.to_string()))
 }
 
 #[test]
 #[ignore = "The real five-second fallback terminates this test process with exit 1; use the shutdown wrapper"]
 fn native_close_initiates_five_second_fallback_for_uncooperative_work() -> Result<()> {
-    REQUESTED.set(Some(Kind::Uncooperative));
-    let _scope = Scope;
-    facts::run()?;
+    run(|host| exercise(host, Kind::Uncooperative))?;
     Err(failure(
         "Uncooperative registered work did not invoke the real process fallback",
     ))
 }
 
-pub(super) fn exercise(host: &Host) -> Result<()> {
+fn exercise(host: &Host, kind: Kind) -> Result<()> {
     let window = host.window.get();
-    let result = journey(host, window);
+    let result = journey(host, window, kind);
     // SAFETY: Only this fixture's timer/window are touched, on their UI thread.
     // A successful real Exit has already destroyed both; never destroy null.
     unsafe {
@@ -56,10 +40,7 @@ pub(super) fn exercise(host: &Host) -> Result<()> {
     result
 }
 
-fn journey(host: &Host, window: HWND) -> Result<()> {
-    let kind = REQUESTED
-        .get()
-        .ok_or_else(|| failure("Shutdown check was not requested"))?;
+fn journey(host: &Host, window: HWND, kind: Kind) -> Result<()> {
     // SAFETY: Owned normal Host only. A callback-free timer bounds the ordinary
     // UI wait while readiness is polled; no worker accesses a window or UI state.
     unsafe {
@@ -151,17 +132,7 @@ fn next_message(host: &Host, closing: bool) -> Result<()> {
         if result < 0 {
             return Err(Error::from_thread());
         }
-        if !host.navigation_key(&message) {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
     }
+    dispatch(host, &message);
     Ok(())
-}
-
-fn failure(reason: &str) -> Error {
-    Error::new(E_FAIL, reason)
-}
-fn require(value: bool, reason: &str) -> Result<()> {
-    if value { Ok(()) } else { Err(failure(reason)) }
 }

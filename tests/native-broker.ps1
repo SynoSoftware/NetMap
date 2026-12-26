@@ -189,6 +189,11 @@ if ($Supervisor) {
 if ($administrator) { throw 'Run the viewer wrapper with an ordinary token; only its explicitly approved supervisor elevates.' }
 if (-not $ElevateCollector) { throw 'The reviewed broker journey requires -ElevateCollector for its one UAC supervisor launch.' }
 if (Test-Path -LiteralPath $EvidenceDirectory) { throw 'Use a new evidence directory.' }
+# The pipe is named after the product's wire version, so read it from its source.
+if ((Get-Content -LiteralPath (Join-Path $PSScriptRoot '../src/connections/pipe/wire.rs') -Raw) -notmatch 'const VERSION: u32 = (\d+);') {
+    throw 'wire.rs does not state the pipe version.'
+}
+$pipeVersion = $Matches[1]
 New-Item -ItemType Directory -Path $EvidenceDirectory | Out-Null
 $EvidenceDirectory = (Resolve-Path -LiteralPath $EvidenceDirectory).Path
 $private = Join-Path $EvidenceDirectory 'product'
@@ -215,7 +220,7 @@ $result = [ordered]@{
     ExecutableSHA256 = (Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash
     TestExecutable = $TestExecutable; TestExecutableSHA256 = (Get-FileHash -LiteralPath $TestExecutable -Algorithm SHA256).Hash
     ScriptSHA256 = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash
-    Scope = 'Ordinary native Application/Work, actual authenticated read-only broker client and production elevated collectors; controlled measured loopback to real virtual ListView, exact old selection cleared by source replacement, real ordinary production window and full-screen saver subscriptions, saver-only survival and natural last-client grace. No wrong-logon/remote-peer rejection, installed-saver activation, public HTTP, physical input, Explorer mutation or byte-conservation claim. Raw/Collector regression remains its own exact check.'
+    Scope = 'Ordinary native Application/Work, actual authenticated read-only broker client and production elevated collectors; controlled measured loopback accepted by the Application before and after source replacement, real ordinary production window and full-screen saver subscriptions, saver-only survival and natural last-client grace. No wrong-logon/remote-peer rejection, installed-saver activation, public HTTP, physical input, Explorer mutation or byte-conservation claim. Raw/Collector regression remains its own exact check.'
     Phases = @(); Sequences = @(); TimedOut = $false
 }
 Save-Json ([ordered]@{ Executable = $Executable; ExecutableSHA256 = $result.ExecutableSHA256; ScriptSHA256 = $result.ScriptSHA256; Profile = $profile; LogonSid = $logonSid }) (Join-Path $EvidenceDirectory 'input.json')
@@ -223,10 +228,6 @@ Save-Json ([ordered]@{ Executable = $Executable; ExecutableSHA256 = $result.Exec
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-[ComImport, Guid("618736E0-3C3D-11CF-810C-00AA00389B71"), InterfaceType(ComInterfaceType.InterfaceIsIDispatch)]
-interface BrokerStatusHelp {
-    [DispId(-5008)] string this[[MarshalAs(UnmanagedType.Struct)] object child] { [return: MarshalAs(UnmanagedType.BStr)] get; }
-}
 public static class BrokerWindows {
     public delegate bool Callback(IntPtr window, IntPtr data);
     [DllImport("user32.dll")] static extern bool EnumWindows(Callback callback, IntPtr data);
@@ -234,26 +235,20 @@ public static class BrokerWindows {
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr window, uint message, UIntPtr wparam, IntPtr lparam);
     [DllImport("user32.dll")] public static extern bool ShowWindowAsync(IntPtr window, int command);
     [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr window);
-    [DllImport("user32.dll")] static extern IntPtr GetDlgItem(IntPtr parent, int id);
-    [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr window, uint objectId, ref Guid interfaceId, [MarshalAs(UnmanagedType.Interface)] out BrokerStatusHelp accessible);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowExW(IntPtr parent, IntPtr after, string kind, IntPtr title);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowTextW(IntPtr window, System.Text.StringBuilder text, int count);
     [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr window, System.Text.StringBuilder text, int count);
     public static string Class(IntPtr window) { var text = new System.Text.StringBuilder(128); GetClassNameW(window, text, text.Capacity); return text.ToString(); }
     public static string Status(IntPtr parent, uint pid) {
         uint owner;
         GetWindowThreadProcessId(parent, out owner);
         if (owner != pid) throw new InvalidOperationException("Retired ordinary window");
-        var window = GetDlgItem(parent, 1001);
-        GetWindowThreadProcessId(window, out owner);
-        if (window == IntPtr.Zero || owner != pid) throw new InvalidOperationException("Owned status control retired");
-        var read = System.Threading.Tasks.Task.Run(() => {
-            var iid = typeof(BrokerStatusHelp).GUID;
-            BrokerStatusHelp accessible;
-            Marshal.ThrowExceptionForHR(AccessibleObjectFromWindow(window,0xfffffffc,ref iid,out accessible));
-            try { return accessible[0] ?? ""; }
-            finally { Marshal.ReleaseComObject(accessible); }
-        });
-        if (!read.Wait(2000)) throw new InvalidOperationException("Owned accessible status read timed out");
-        return read.GetAwaiter().GetResult();
+        // The text of the map's window holds the status that a screen reader says.
+        var map = FindWindowExW(parent, IntPtr.Zero, "NetMap.Map", IntPtr.Zero);
+        if (map == IntPtr.Zero) throw new InvalidOperationException("Owned map window retired");
+        var text = new System.Text.StringBuilder(8192);
+        GetWindowTextW(map, text, text.Capacity);
+        return text.ToString();
     }
     public static IntPtr[] Windows(uint pid) {
         var found = new System.Collections.Generic.List<IntPtr>();
@@ -341,7 +336,7 @@ try {
     } 'Ordinary release window did not show complete capture with measured transfers while controlled traffic was live.' 15
     # This probes OS access only. Snapshot/authentication decoding remains in
     # the production Rust Client used above; no PowerShell wire model exists.
-    $writeProbe = [IO.Pipes.NamedPipeClientStream]::new('.', "NetMap-$logonSid-v2", [IO.Pipes.PipeDirection]::Out)
+    $writeProbe = [IO.Pipes.NamedPipeClientStream]::new('.', "NetMap-$logonSid-v$pipeVersion", [IO.Pipes.PipeDirection]::Out)
     try {
         $denied = $false
         try { $writeProbe.Connect(1000) } catch [UnauthorizedAccessException] { $denied = $true }

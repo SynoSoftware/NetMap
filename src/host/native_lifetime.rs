@@ -1,6 +1,9 @@
 //! Application-lived Work delivery across owned native presentation replacement.
 
-use super::*;
+use super::{
+    native_support::{failure, next, pump, require, run},
+    *,
+};
 use crate::app::{
     native_checks as facts,
     work::{self, native_checks as delivery},
@@ -13,48 +16,22 @@ use std::{
 use windows::Win32::Graphics::Gdi::UpdateWindow;
 
 const TIMER: usize = 0x4e4c;
-#[derive(Clone, Copy)]
-enum Case {
-    Replies,
-    Locations,
-}
-thread_local! { static REQUESTED: Cell<Option<Case>> = const { Cell::new(None) }; }
-
-pub(super) fn requested() -> bool {
-    REQUESTED.get().is_some()
-}
 
 #[test]
 #[ignore = "Creates owned native windows and a bounded registered Work barrier; run alone with a process watchdog"]
 fn native_worker_replies_survive_target_gap_and_replacement() -> Result<()> {
-    run(Case::Replies)
+    run(|host| exercise(host, journey))
 }
 
 #[test]
 #[ignore = "Loads an isolated real city MMDB on registered Work; creates only owned native windows; requires a process watchdog"]
 fn native_local_locations_and_origin_survive_target_gap_and_replacement() -> Result<()> {
-    run(Case::Locations)
+    let _local_origin = delivery::restrict_origin_to_local();
+    run(|host| exercise(host, locations_journey))
 }
 
-fn run(case: Case) -> Result<()> {
-    struct Scope;
-    impl Drop for Scope {
-        fn drop(&mut self) {
-            REQUESTED.set(None);
-        }
-    }
-    REQUESTED.set(Some(case));
-    let _scope = Scope;
-    let _local_origin = matches!(case, Case::Locations).then(delivery::restrict_origin_to_local);
-    facts::run()
-}
-
-pub(super) fn exercise(host: &Host) -> Result<()> {
-    let result = match REQUESTED.get() {
-        Some(Case::Replies) => journey(host),
-        Some(Case::Locations) => locations_journey(host),
-        None => Err(failure("Native lifetime case was not requested")),
-    };
+fn exercise(host: &Host, journey: fn(&Host) -> Result<()>) -> Result<()> {
+    let result = journey(host);
     // SAFETY: The journey has returned outside FFI, dropping its barrier sender.
     // Retire only the fixture's timer and main HWND on their creating thread.
     let cleanup = unsafe {
@@ -447,25 +424,8 @@ fn wait_for(host: &Host, reason: &str, mut ready: impl FnMut() -> Result<bool>) 
             return Ok(());
         }
         require(Instant::now() < deadline, reason)?;
-        next_message(host)?;
+        next(host)?;
     }
-}
-
-fn next_message(host: &Host) -> Result<()> {
-    let mut message = MSG::default();
-    // SAFETY: The fixture timer bounds this native UI wait. Endpoint messages
-    // still run through the ordinary callback and Application acceptance owner.
-    unsafe {
-        let result = GetMessageW(&mut message, None, 0, 0).0;
-        if result <= 0 {
-            if result == 0 {
-                PostQuitMessage(message.wParam.0 as i32);
-            }
-            return Err(failure("Host retired while waiting for local work"));
-        }
-    }
-    dispatch(host, &message);
-    Ok(())
 }
 
 fn scene_id(reply: &work::Reply) -> Result<u64> {
@@ -508,50 +468,7 @@ fn deliver(
             Instant::now() < deadline,
             "Typed Work reply was not delivered before its bounded deadline",
         )?;
-        let mut message = MSG::default();
-        // SAFETY: The fixture timer bounds this ordinary UI message wait. Keep
-        // production navigation/dialog order; endpoint dispatch owns acceptance.
-        unsafe {
-            let result = GetMessageW(&mut message, None, 0, 0).0;
-            if result <= 0 {
-                if result == 0 {
-                    PostQuitMessage(message.wParam.0 as i32);
-                }
-                return Err(failure("Host retired while waiting for its Work endpoint"));
-            }
-        }
-        dispatch(host, &message);
-    }
-}
-
-fn pump(host: &Host) -> Result<()> {
-    for _ in 0..512 {
-        let mut message = MSG::default();
-        // SAFETY: Drain only this UI thread's messages, preserving WM_QUIT.
-        unsafe {
-            if !PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                return Ok(());
-            }
-            if message.message == WM_QUIT {
-                PostQuitMessage(message.wParam.0 as i32);
-                return Err(failure("Host retired during lifetime verification"));
-            }
-        }
-        dispatch(host, &message);
-    }
-    Err(failure(
-        "Native lifetime message queue did not quiesce within its bound",
-    ))
-}
-
-fn dispatch(host: &Host, message: &MSG) {
-    // SAFETY: Same UI thread and production dispatch order, with no global input
-    // and no direct calls to the endpoint's callback or reply acceptance owner.
-    unsafe {
-        if !host.navigation_key(message) {
-            let _ = TranslateMessage(message);
-            DispatchMessageW(message);
-        }
+        next(host)?;
     }
 }
 
@@ -588,11 +505,4 @@ fn repaint(window: HWND) -> Result<()> {
         InvalidateRect(Some(window), None, false).ok()?;
         UpdateWindow(window).ok()
     }
-}
-
-fn failure(reason: &str) -> Error {
-    Error::new(E_FAIL, reason)
-}
-fn require(value: bool, reason: &str) -> Result<()> {
-    if value { Ok(()) } else { Err(failure(reason)) }
 }

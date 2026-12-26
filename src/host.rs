@@ -40,6 +40,8 @@ mod native_foreground;
 mod native_lifetime;
 #[cfg(test)]
 mod native_shutdown;
+#[cfg(test)]
+mod native_support;
 mod navigation;
 mod painting;
 pub(crate) mod screensaver;
@@ -214,7 +216,7 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
                 return Ok(());
             }
             #[cfg(test)]
-            if let Some(result) = native_check(&host) {
+            if let Some(result) = native_support::requested(&host) {
                 return result;
             }
             host.app.allow_city_download();
@@ -250,28 +252,6 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
         }
     }
     host.failure.take().map_or(Ok(()), Err)
-}
-
-/// Runs the native check that this test process asked for, if any.
-#[cfg(test)]
-fn native_check(host: &Host) -> Option<Result<()>> {
-    Some(if native_broker::requested() {
-        native_broker::exercise(host)
-    } else if native_dataset::requested() {
-        native_dataset::exercise(host)
-    } else if native_dynamics::requested() {
-        native_dynamics::exercise(host)
-    } else if native_desktop::requested() {
-        native_desktop::exercise(host)
-    } else if native_foreground::requested() {
-        native_foreground::exercise(host)
-    } else if native_lifetime::requested() {
-        native_lifetime::exercise(host)
-    } else if native_shutdown::requested() {
-        native_shutdown::exercise(host)
-    } else {
-        return None;
-    })
 }
 
 impl Host {

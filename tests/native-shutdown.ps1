@@ -6,24 +6,11 @@ param(
     [ValidateRange(15, 60)][int] $TimeoutSeconds = 25
 )
 
-Set-StrictMode -Version Latest
-$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'common.ps1')
 $TestExecutable = (Resolve-Path -LiteralPath $TestExecutable).Path
-if (Test-Path -LiteralPath $EvidenceDirectory) { throw 'Use a new evidence directory.' }
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-try {
-    $isAdministrator = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-} finally { $identity.Dispose() }
-$fixtureProfile = Join-Path $EvidenceDirectory 'NetMap'
-New-Item -ItemType Directory -Path $fixtureProfile | Out-Null
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/preferences.txt') -Destination (Join-Path $fixtureProfile 'preferences.txt')
-$EvidenceDirectory = (Resolve-Path -LiteralPath $EvidenceDirectory).Path
-
-function Require-Event($Events, [string] $Name) {
-    $found = @($Events | Where-Object event -EQ $Name)
-    if ($found.Count -ne 1) { throw "Expected exactly one shutdown event '$Name'." }
-    $found[0]
-}
+$isAdministrator = Test-Administrator
+$EvidenceDirectory = New-EvidenceDirectory $EvidenceDirectory
+New-IsolatedProfile $EvidenceDirectory | Out-Null
 
 $tests = @(
     @{ Name = 'host::native_shutdown::native_close_cancels_an_outstanding_http_body_read'; Kind = 'http'; Exit = 0 },
@@ -48,16 +35,9 @@ try {
         $stderr = Join-Path $EvidenceDirectory "$index.stderr.txt"
         $check = [ordered]@{ Name = $test.Name; Kind = $test.Kind; TimedOut = $false; Passed = $false }
         $results.Checks += $check
-        $process = Start-Process -FilePath $TestExecutable -ArgumentList @('--ignored', '--exact', $test.Name, '--nocapture', '--test-threads=1') `
-            -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
-        $check.ProcessId = $process.Id
+        $process = Start-Test $TestExecutable $test.Name $stdout $stderr $check
         $started = $process.StartTime.ToUniversalTime()
-        $check.StartedUtc = $started.ToString('o')
-        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
-            $check.TimedOut = $true
-            if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit(5000) | Out-Null }
-            throw "Native shutdown check timed out: $($test.Name)"
-        }
+        Wait-Test $process $TimeoutSeconds $check "Native shutdown check timed out: $($test.Name)"
         $check.ExitObservedTickMs = [Environment]::TickCount64
         $check.ExitCode = $process.ExitCode
         $events = @(Get-Content -LiteralPath $stderr | ForEach-Object {
@@ -136,7 +116,7 @@ try {
     throw
 } finally {
     if ($null -ne $process) {
-        if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit(5000) | Out-Null }
+        Stop-Test $process
         $process.Dispose()
     }
     $env:LOCALAPPDATA = $savedData

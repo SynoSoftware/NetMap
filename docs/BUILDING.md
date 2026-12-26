@@ -73,13 +73,11 @@ These scripts are run by hand. Use the test executable that Cargo reports.
 | --- | --- |
 | `native-host-integration.ps1` | The window, the map and drawing that stops behind a full-screen program |
 | `native-map-resources.ps1` | Memory and other resources of the map, against a reference capture |
-| `native-city-data.ps1` | City data download, cancellation and restart. It presses controls that NetMap no longer has, so it fails until someone adapts it |
 
 ```powershell
 cargo test --locked --release --no-run
 pwsh -File .\tests\native-host-integration.ps1 -TestExecutable <built-test.exe> -Application <built-netmap.exe> -EvidenceDirectory <new-output-directory>
 pwsh -File .\tests\native-map-resources.ps1 -Executable <built-test.exe> -ReferenceDirectory <source-capture-directory> -EvidenceDirectory <new-output-directory> -Offscreen -NativeOnly
-pwsh -File .\tests\native-city-data.ps1 -Executable <built-netmap.exe> -ProfileDirectory <new-temporary-directory>
 ```
 
 `-NativeOnly` measures NetMap alone. Omit it to compare with the complete

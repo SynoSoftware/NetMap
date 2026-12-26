@@ -149,6 +149,7 @@ NetMap/
 |           |-- extent.rs         # Boxes in map coordinates
 |           `-- texts.rs          # The speeds, counts, help and hint in DirectWrite
 |-- tests/
+|   |-- common.ps1                # What the native check scripts share
 |   `-- fixtures/                 # Deterministic map and collection inputs
 |-- installer/
 |   |-- netmap.iss                 # Inno Setup sources; Cargo supplies the version

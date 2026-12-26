@@ -1,6 +1,9 @@
 //! Real Desktop discovery, preference saves and hosting race regression.
 
-use super::*;
+use super::{
+    native_support::{failure, next, pump, require, run},
+    *,
+};
 use crate::{
     app::{native_checks as facts, work::native_desktop as discovery},
     map::{Command, Direction, viewport::Viewport},
@@ -8,31 +11,15 @@ use crate::{
 use std::time::{Duration, Instant};
 
 const TIMER: usize = 0x4e44;
-thread_local! {
-    static REQUESTED: Cell<bool> = const { Cell::new(false) };
-    static TICKS: Cell<u32> = const { Cell::new(0) };
-}
-
-pub(super) fn requested() -> bool {
-    REQUESTED.get()
-}
+thread_local! { static TICKS: Cell<u32> = const { Cell::new(0) }; }
 
 #[test]
 #[ignore = "Uses real Explorer discovery and owned-map attachment with isolated preference saves; run alone with a process watchdog"]
 fn native_desktop_disable_and_recovery_preserve_current_intent() -> Result<()> {
-    struct Scope;
-    impl Drop for Scope {
-        fn drop(&mut self) {
-            REQUESTED.set(false);
-            TICKS.set(0);
-        }
-    }
-    REQUESTED.set(true);
-    let _scope = Scope;
-    facts::run()
+    run(exercise)
 }
 
-pub(super) fn exercise(host: &Host) -> Result<()> {
+fn exercise(host: &Host) -> Result<()> {
     let result = journey(host);
     // Take the owned map off the desktop before destroying the main HWND, also
     // on failure. No Explorer window is destroyed and no worker is joined here.
@@ -46,11 +33,12 @@ pub(super) fn exercise(host: &Host) -> Result<()> {
 }
 
 fn journey(host: &Host) -> Result<()> {
-    // SAFETY: Only the owned main HWND is shown. A callback-free timer keeps the
-    // ordinary message pump bounded while discovery workers wait at their gate.
+    // SAFETY: Only the owned main HWND is shown. The timer keeps the ordinary
+    // message pump bounded while discovery workers wait at their gate, and its
+    // callback only counts.
     unsafe {
         let _ = ShowWindow(host.window.get(), SW_SHOWNORMAL);
-        if SetTimer(Some(host.window.get()), TIMER, 20, None) == 0 {
+        if SetTimer(Some(host.window.get()), TIMER, 20, Some(tick)) == 0 {
             return Err(Error::from_thread());
         }
     }
@@ -329,6 +317,10 @@ fn command(host: &Host, id: u16) -> Result<()> {
     pump(host)
 }
 
+unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
+    TICKS.set(TICKS.get() + 1);
+}
+
 fn heartbeat(host: &Host) -> Result<()> {
     let before = TICKS.get();
     wait(
@@ -346,61 +338,10 @@ fn wait(host: &Host, reason: &str, mut ready: impl FnMut() -> Result<bool>) -> R
             return Ok(());
         }
         require(Instant::now() < deadline, reason)?;
-        let mut message = MSG::default();
-        // SAFETY: The owned timer bounds this ordinary UI message wait.
-        unsafe {
-            let result = GetMessageW(&mut message, None, 0, 0).0;
-            if result <= 0 {
-                if result == 0 {
-                    PostQuitMessage(message.wParam.0 as i32);
-                }
-                return Err(failure("Owned Host retired before Desktop acceptance"));
-            }
-        }
-        dispatch(host, &message);
-    }
-}
-
-fn pump(host: &Host) -> Result<()> {
-    for _ in 0..512 {
-        let mut message = MSG::default();
-        // SAFETY: Drain this UI thread only, preserving its normal quit signal.
-        unsafe {
-            if !PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                return Ok(());
-            }
-            if message.message == WM_QUIT {
-                PostQuitMessage(message.wParam.0 as i32);
-                return Err(failure("Host retired during Desktop race acceptance"));
-            }
-        }
-        dispatch(host, &message);
-    }
-    Err(failure(
-        "Desktop fixture queue did not quiesce within its bound",
-    ))
-}
-
-fn dispatch(host: &Host, message: &MSG) {
-    if message.hwnd == host.window.get() && message.message == WM_TIMER && message.wParam.0 == TIMER
-    {
-        TICKS.set(TICKS.get() + 1);
-    }
-    // SAFETY: Production dispatch order on the owning thread.
-    unsafe {
-        if !host.navigation_key(message) {
-            let _ = TranslateMessage(message);
-            DispatchMessageW(message);
-        }
+        next(host)?;
     }
 }
 
 fn native_error(error: std::io::Error) -> Error {
     failure(&error.to_string())
-}
-fn failure(reason: &str) -> Error {
-    Error::new(E_FAIL, reason)
-}
-fn require(value: bool, reason: &str) -> Result<()> {
-    if value { Ok(()) } else { Err(failure(reason)) }
 }

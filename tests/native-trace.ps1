@@ -7,12 +7,9 @@ param(
     [switch] $External
 )
 
-Set-StrictMode -Version Latest
-$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'common.ps1')
 $Executable = (Resolve-Path -LiteralPath $Executable).Path
-if (Test-Path -LiteralPath $EvidenceDirectory) { throw 'Use a new evidence directory.' }
-New-Item -ItemType Directory -Path $EvidenceDirectory | Out-Null
-$EvidenceDirectory = (Resolve-Path -LiteralPath $EvidenceDirectory).Path
+$EvidenceDirectory = New-EvidenceDirectory $EvidenceDirectory
 $checks = [ordered]@{
     Raw = 'native_trace_preserves_loopback_bytes_raw_qpc_and_callback_lifetime'
     Collector = 'native_collector_preserves_short_processes_directional_bytes_and_rates'

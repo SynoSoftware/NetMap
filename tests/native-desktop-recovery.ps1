@@ -6,23 +6,14 @@ param(
     [ValidateRange(30, 180)][int] $TimeoutSeconds = 90
 )
 
-Set-StrictMode -Version Latest
-$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'common.ps1')
 $TestExecutable = (Resolve-Path -LiteralPath $TestExecutable).Path
-if (Test-Path -LiteralPath $EvidenceDirectory) { throw 'Use a new evidence directory and isolated profile.' }
-New-Item -ItemType Directory -Path $EvidenceDirectory | Out-Null
-$EvidenceDirectory = (Resolve-Path -LiteralPath $EvidenceDirectory).Path
-$fixtureProfile = Join-Path $EvidenceDirectory 'NetMap'
-New-Item -ItemType Directory -Path $fixtureProfile | Out-Null
-$preferences = Join-Path $fixtureProfile 'preferences.txt'
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/preferences.txt') -Destination $preferences
+$EvidenceDirectory = New-EvidenceDirectory $EvidenceDirectory
+$preferences = Join-Path (New-IsolatedProfile $EvidenceDirectory) 'preferences.txt'
 $stdout = Join-Path $EvidenceDirectory 'stdout.txt'
 $stderr = Join-Path $EvidenceDirectory 'stderr.txt'
 $test = 'host::native_desktop::native_desktop_disable_and_recovery_preserve_current_intent'
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-try {
-    $isAdministrator = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-} finally { $identity.Dispose() }
+$isAdministrator = Test-Administrator
 
 function Read-Phases {
     if (-not (Test-Path -LiteralPath $stdout)) { return }
@@ -48,14 +39,8 @@ $process = $null
 try {
     if ($isAdministrator) { throw 'Desktop race acceptance requires an ordinary Windows token.' }
     $env:LOCALAPPDATA = $EvidenceDirectory
-    $process = Start-Process -FilePath $TestExecutable -ArgumentList @('--ignored', '--exact', $test, '--nocapture', '--test-threads=1') `
-        -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
-    $result.ProcessId = $process.Id
-    $result.StartedUtc = $process.StartTime.ToUniversalTime().ToString('o')
-    if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
-        $result.TimedOut = $true
-        throw 'Owned Desktop race test exceeded its process watchdog.'
-    }
+    $process = Start-Test $TestExecutable $test $stdout $stderr $result
+    Wait-Test $process $TimeoutSeconds $result 'Owned Desktop race test exceeded its process watchdog.'
     $result.ExitCode = $process.ExitCode
     $text = Get-Content -LiteralPath $stdout -Raw
     if ($process.ExitCode -ne 0 -or $text -notmatch 'running 1 test' -or $text -notmatch '1 passed; 0 failed') {

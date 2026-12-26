@@ -1,6 +1,9 @@
 //! Real foreground delivery and presentation gating, absent from product builds.
 
-use super::*;
+use super::{
+    native_support::{failure, next, require, run},
+    *,
+};
 use crate::{app::native_checks as facts, connections::Rates, map::Presentations};
 use std::{
     ffi::OsString,
@@ -22,26 +25,13 @@ use windows::{
 const TIMER: usize = 0x4e46;
 const HOLD: Duration = Duration::from_millis(600);
 thread_local! {
-    static REQUESTED: Cell<bool> = const { Cell::new(false) };
     static DRIVER: RefCell<Option<Driver>> = const { RefCell::new(None) };
-}
-
-pub(super) fn requested() -> bool {
-    REQUESTED.get()
 }
 
 #[test]
 #[ignore = "Creates owned Host and real /s child; requires an interactive desktop and process watchdog"]
 fn native_host_pauses_presentations_for_actual_saver() -> Result<()> {
-    struct Scope;
-    impl Drop for Scope {
-        fn drop(&mut self) {
-            REQUESTED.set(false);
-        }
-    }
-    REQUESTED.set(true);
-    let _scope = Scope;
-    facts::run()
+    run(exercise)
 }
 
 enum Phase {
@@ -69,7 +59,7 @@ struct Driver {
     failure: Option<Error>,
 }
 
-pub(super) fn exercise(host: &Host) -> Result<()> {
+fn exercise(host: &Host) -> Result<()> {
     let result = journey(host);
     // SAFETY: All timer callbacks have returned. Destroy
     // only this fixture's normal presentation; ordinary Host cleanup follows.
@@ -80,7 +70,7 @@ pub(super) fn exercise(host: &Host) -> Result<()> {
 fn journey(host: &Host) -> Result<()> {
     let app_path = std::env::var_os("NETMAP_NATIVE_APP")
         .filter(|path| PathBuf::from(path).is_absolute())
-        .ok_or_else(|| incomplete("NETMAP_NATIVE_APP must name the built production executable"))?;
+        .ok_or_else(|| failure("NETMAP_NATIVE_APP must name the built production executable"))?;
     require(
         host.foreground.borrow().is_some(),
         "Native foreground hook is unavailable",
@@ -111,14 +101,14 @@ fn journey(host: &Host) -> Result<()> {
         DRIVER.with(|state| state.borrow_mut().take());
         return Err(Error::from_thread());
     }
-    let result = pump(host);
+    let result = drive(host);
     // SAFETY: No callback can run concurrently on this same UI thread.
     unsafe {
         let _ = KillTimer(Some(host.window.get()), TIMER);
     }
     let mut driver = DRIVER
         .with(|state| state.borrow_mut().take())
-        .ok_or_else(|| incomplete("Native foreground driver was retired unexpectedly"))?;
+        .ok_or_else(|| failure("Native foreground driver was retired unexpectedly"))?;
     result?;
     if let Some(error) = driver.failure.take() {
         return Err(error);
@@ -145,7 +135,8 @@ fn accept_scene(host: &Host, at: u64, newer: bool) -> std::sync::Arc<crate::map:
     facts::scene(&host.app, &snapshot, false)
 }
 
-fn pump(host: &Host) -> Result<()> {
+/// Runs the message loop until the driver is done.
+fn drive(host: &Host) -> Result<()> {
     loop {
         if DRIVER.with(|state| {
             state
@@ -155,22 +146,7 @@ fn pump(host: &Host) -> Result<()> {
         }) {
             return Ok(());
         }
-        let mut message = MSG::default();
-        // SAFETY: The normal Host's native message order is preserved. Its
-        // 20ms scoped timer bounds progress; no worker or foreign HWND is pumped.
-        unsafe {
-            let result = GetMessageW(&mut message, None, 0, 0).0;
-            if result <= 0 {
-                if result == 0 {
-                    PostQuitMessage(message.wParam.0 as i32);
-                }
-                return Err(incomplete("Host retired during foreground verification"));
-            }
-            if !host.navigation_key(&message) {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-        }
+        next(host)?;
     }
 }
 
@@ -187,10 +163,10 @@ unsafe extern "system" fn tick(window: HWND, _: u32, _: usize, _: u32) {
             let pointer = unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) } as *const Host;
             // SAFETY: The same scoped timer cannot outlive this Host context.
             let host =
-                unsafe { pointer.as_ref() }.ok_or_else(|| incomplete("Host context retired"))?;
+                unsafe { pointer.as_ref() }.ok_or_else(|| failure("Host context retired"))?;
             driver.step(host)
         }))
-        .unwrap_or_else(|_| Err(incomplete("Foreground callback panicked")));
+        .unwrap_or_else(|_| Err(failure("Foreground callback panicked")));
         if let Err(error) = result {
             driver.failure = Some(error);
             driver.phase = Phase::Done;
@@ -230,7 +206,7 @@ impl Driver {
                     .observations
                     .latest
                     .get()
-                    .ok_or_else(|| incomplete("No successful baseline Present was observed"))?;
+                    .ok_or_else(|| failure("No successful baseline Present was observed"))?;
                 self.before_revision = frame.revision;
                 self.child = Some(SaverChild::launch(&self.app_path)?);
                 self.phase = Phase::Cover;
@@ -320,7 +296,7 @@ impl Driver {
                     .observations
                     .latest
                     .get()
-                    .ok_or_else(|| incomplete("No resumed successful frame was observed"))?;
+                    .ok_or_else(|| failure("No resumed successful frame was observed"))?;
                 let expected =
                     std::sync::Arc::as_ptr(self.expected_model.as_ref().unwrap()) as usize;
                 require(
@@ -393,7 +369,7 @@ impl SaverChild {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|error| incomplete(&format!("Start owned production /s child: {error}")))?;
+            .map_err(|error| failure(&format!("Start owned production /s child: {error}")))?;
         let child = Self {
             process,
             exited: false,
@@ -451,7 +427,7 @@ impl SaverChild {
         if let Some(status) = self
             .process
             .try_wait()
-            .map_err(|error| incomplete(&error.to_string()))?
+            .map_err(|error| failure(&error.to_string()))?
         {
             self.exited = true;
             require(status.success(), "Owned production /s child failed")?;
@@ -480,16 +456,4 @@ impl Drop for SaverChild {
             let _ = self.process.kill();
         }
     }
-}
-
-fn require(value: bool, reason: &str) -> Result<()> {
-    if value {
-        Ok(())
-    } else {
-        Err(incomplete(reason))
-    }
-}
-
-fn incomplete(reason: &str) -> Error {
-    Error::new(E_FAIL, reason)
 }

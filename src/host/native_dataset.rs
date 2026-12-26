@@ -1,6 +1,9 @@
 //! Real dataset transaction boundaries, and restart readers.
 
-use super::*;
+use super::{
+    native_support::{failure, next, require, run},
+    *,
+};
 use crate::{
     app::{
         native_checks as facts,
@@ -17,47 +20,36 @@ use crate::{
 use std::time::{Duration, Instant};
 
 const TIMER: usize = 0x4e44;
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum Mode {
     Rollback,
     Fallback,
     Restart,
 }
 thread_local! {
-    static REQUESTED: Cell<Option<Mode>> = const { Cell::new(None) };
     static HELD: RefCell<Option<Control>> = const { RefCell::new(None) };
 }
 
-pub(super) fn requested() -> bool {
-    REQUESTED.get().is_some()
-}
 struct Scope;
 impl Drop for Scope {
     fn drop(&mut self) {
-        REQUESTED.set(None);
         HELD.with(|slot| slot.borrow_mut().take());
         work::clear();
     }
 }
 
-fn run(mode: Mode) -> Result<()> {
-    REQUESTED.set(Some(mode));
-    let _scope = Scope;
-    if mode == Mode::Fallback {
-        native_shutdown::observe(Kind::DatasetFallback);
-    }
-    facts::run()
-}
-
 #[test]
 #[ignore = "Uses owned MMDB copies and real installer rollback; run with the dataset wrapper"]
 fn native_dataset_reopen_failure_rolls_back_and_retry_installs() -> Result<()> {
-    run(Mode::Rollback)
+    let _scope = Scope;
+    run(|host| exercise(host, Mode::Rollback))
 }
 #[test]
 #[ignore = "Real fallback terminates this process after replacement and before reopen; use the dataset wrapper"]
 fn native_dataset_replacement_survives_host_fallback() -> Result<()> {
-    run(Mode::Fallback)?;
+    let _scope = Scope;
+    native_shutdown::observe(Kind::DatasetFallback);
+    run(|host| exercise(host, Mode::Fallback))?;
     Err(failure(
         "Held real dataset install did not reach process fallback",
     ))
@@ -65,11 +57,12 @@ fn native_dataset_replacement_survives_host_fallback() -> Result<()> {
 #[test]
 #[ignore = "Reads an interrupted owned profile and its flushed backup; use the dataset wrapper"]
 fn native_dataset_restart_reads_replacement_and_recoverable_backup() -> Result<()> {
-    run(Mode::Restart)
+    let _scope = Scope;
+    run(|host| exercise(host, Mode::Restart))
 }
 
-pub(super) fn exercise(host: &Host) -> Result<()> {
-    let result = journey(host);
+fn exercise(host: &Host, mode: Mode) -> Result<()> {
+    let result = journey(host, mode);
     let window = host.window.get();
     if !window.is_invalid() {
         // SAFETY: Retire only this owned Host timer.
@@ -89,10 +82,7 @@ pub(super) fn exercise(host: &Host) -> Result<()> {
     result.and(cleanup)
 }
 
-fn journey(host: &Host) -> Result<()> {
-    let mode = REQUESTED
-        .get()
-        .ok_or_else(|| failure("Dataset check was not requested"))?;
+fn journey(host: &Host, mode: Mode) -> Result<()> {
     // SAFETY: Callback-free owned timer bounds each native message wait.
     if unsafe { SetTimer(Some(host.window.get()), TIMER, 20, None) } == 0 {
         return Err(Error::from_thread());
@@ -277,31 +267,10 @@ fn wait_for<T>(host: &Host, mut ready: impl FnMut() -> Result<Option<T>>) -> Res
             Instant::now() < deadline,
             "Registered dataset operation exceeded its native observation bound",
         )?;
-        let mut message = MSG::default();
-        // SAFETY: Preserve ordinary UI-thread dispatch while workers own all
-        // disk/reader waits. The owned timer wakes this bounded observation loop.
-        unsafe {
-            let result = GetMessageW(&mut message, None, 0, 0).0;
-            if result <= 0 {
-                if result == 0 {
-                    PostQuitMessage(message.wParam.0 as i32);
-                }
-                return Err(failure("Host retired during dataset observation"));
-            }
-            if !host.navigation_key(&message) {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-        }
+        next(host)?;
     }
 }
 
 fn native(error: std::io::Error) -> Error {
     failure(&error.to_string())
-}
-fn failure(reason: &str) -> Error {
-    Error::new(E_FAIL, reason)
-}
-fn require(value: bool, reason: &str) -> Result<()> {
-    if value { Ok(()) } else { Err(failure(reason)) }
 }

@@ -1,6 +1,9 @@
 //! Bounded production-path map journeys, absent from product builds.
 
-use super::*;
+use super::{
+    native_support::{failure, require, run},
+    *,
+};
 use crate::{
     app::native_checks as facts,
     connections::{Highlight, Life, Observation, ObservationId, Rates, Snapshot, TcpState},
@@ -24,12 +27,6 @@ use windows::Win32::{
 use windows_numerics::Vector2;
 
 #[derive(Clone, Copy)]
-enum Case {
-    Navigation,
-    Temporal,
-}
-
-#[derive(Clone, Copy)]
 enum Wake {
     Idle,
     Again,
@@ -37,27 +34,18 @@ enum Wake {
 }
 
 thread_local! {
-    static REQUESTED: Cell<Option<Case>> = const { Cell::new(None) };
     static WAKE: Cell<Option<Wake>> = const { Cell::new(None) };
     static CAPTURE: Cell<u64> = const { Cell::new(0) };
 }
 
-pub(super) fn requested() -> bool {
-    REQUESTED.get().is_some()
-}
-
 pub(super) fn capture_requested(id: u64) {
-    if requested() {
-        CAPTURE.set(id);
-    }
+    CAPTURE.set(id);
 }
 
 // This is the paint result before Host applies its ordinary EndPaint/timer
 // handling. Presentations independently observes successful actual Presents.
 pub(super) fn painted(result: &Result<Frame>) {
-    if requested()
-        && let Ok(frame) = result
-    {
+    if let Ok(frame) = result {
         WAKE.set(Some(match frame {
             Frame::Idle => Wake::Idle,
             Frame::Again => Wake::Again,
@@ -69,78 +57,35 @@ pub(super) fn painted(result: &Result<Frame>) {
 #[test]
 #[ignore = "Owned Host navigation, capture, accepted facts and native images; use native-map-dynamics.ps1"]
 fn native_map_navigation_updates_and_rebases_during_capture() -> Result<()> {
-    run(Case::Navigation)
+    require_optimized()?;
+    run(|host| exercise(host, navigation))
 }
 
 #[test]
 #[ignore = "Waits through real default 10/20-second map highlight ages; use native-map-dynamics.ps1"]
 fn native_map_temporal_policy_and_retained_resources() -> Result<()> {
-    run(Case::Temporal)
+    require_optimized()?;
+    run(|host| exercise(host, temporal))
 }
 
-fn run(case: Case) -> Result<()> {
-    struct Scope;
-    impl Drop for Scope {
-        fn drop(&mut self) {
-            REQUESTED.set(None);
-            WAKE.set(None);
-            CAPTURE.set(0);
-        }
-    }
-    if cfg!(debug_assertions) {
-        return Err(failure(
-            "Dynamic acceptance requires an optimized test executable",
-        ));
-    }
-    REQUESTED.set(Some(case));
-    let _scope = Scope;
-    facts::run()
+fn require_optimized() -> Result<()> {
+    require(
+        !cfg!(debug_assertions),
+        "Dynamic acceptance requires an optimized test executable",
+    )
 }
 
-pub(super) fn exercise(host: &Host) -> Result<()> {
-    let result = match REQUESTED.get() {
-        Some(Case::Navigation) => navigation(host),
-        Some(Case::Temporal) => temporal(host),
-        None => Err(failure("No dynamic journey requested")),
-    };
+fn exercise(host: &Host, journey: fn(&Host) -> Result<()>) -> Result<()> {
+    let result = journey(host);
     // SAFETY: Only this fixture's main window, outside every FFI callback.
     let cleanup = unsafe { DestroyWindow(host.window.get()) };
     result.and(cleanup)
 }
 
-fn failure(reason: &str) -> Error {
-    Error::new(E_FAIL, reason)
-}
-
-fn require(value: bool, reason: &str) -> Result<()> {
-    if value { Ok(()) } else { Err(failure(reason)) }
-}
-
+/// Handles the messages that wait now, and reports a failure of the window.
 fn pump(host: &Host) -> Result<()> {
-    for _ in 0..512 {
-        if let Some(error) = host.failure.borrow().as_ref() {
-            return Err(error.clone());
-        }
-        let mut message = MSG::default();
-        // SAFETY: Ordinary dispatch on the owning UI thread. No global input.
-        unsafe {
-            if !PeekMessageW(&mut message, None, 0, 0, PM_REMOVE).as_bool() {
-                return Ok(());
-            }
-            if message.message == WM_QUIT {
-                PostQuitMessage(message.wParam.0 as i32);
-                return Err(failure("Host retired before the journey completed"));
-            }
-            if host.navigation_key(&message) {
-                continue;
-            }
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
-        }
-    }
-    Err(failure(
-        "Dynamic journey message dispatch exceeded its bound",
-    ))
+    native_support::pump(host)?;
+    host.failure.borrow().clone().map_or(Ok(()), Err)
 }
 
 // These waits run in the ignored driver, outside all window callbacks. They

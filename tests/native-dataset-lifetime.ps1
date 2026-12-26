@@ -7,20 +7,14 @@ param(
     [ValidateRange(30, 180)][int] $TimeoutSeconds = 90
 )
 
-Set-StrictMode -Version Latest
-$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'common.ps1')
 $TestExecutable = (Resolve-Path -LiteralPath $TestExecutable).Path
 $CityDatabase = (Resolve-Path -LiteralPath $CityDatabase).Path
-if (Test-Path -LiteralPath $EvidenceDirectory) { throw 'Use a new evidence directory.' }
 $sourceHash = (Get-FileHash -LiteralPath $CityDatabase -Algorithm SHA256).Hash
 if ($sourceHash -ne '9E250F02722D1AD1780F88192F0E908AF285478A33E76B88B349C9181AE9D0F5' -or
     (Get-Item -LiteralPath $CityDatabase).Length -ne 126998165) { throw 'Use the retained validated city source specified for this batch.' }
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-try {
-    $isAdministrator = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-} finally { $identity.Dispose() }
-New-Item -ItemType Directory -Path $EvidenceDirectory | Out-Null
-$EvidenceDirectory = (Resolve-Path -LiteralPath $EvidenceDirectory).Path
+$isAdministrator = Test-Administrator
+$EvidenceDirectory = New-EvidenceDirectory $EvidenceDirectory
 $result = [ordered]@{
     TestExecutable = $TestExecutable
     TestExecutableSHA256 = (Get-FileHash -LiteralPath $TestExecutable -Algorithm SHA256).Hash
@@ -37,11 +31,6 @@ $tests = @(
     @{ Name = 'host::native_dataset::native_dataset_restart_reads_replacement_and_recoverable_backup'; Mode = 'restart'; Profile = 'interrupted'; Seed = $false; Exit = 0 }
 )
 
-function Require-Event($Events, [string] $Name) {
-    $found = @($Events | Where-Object event -EQ $Name)
-    if ($found.Count -ne 1) { throw "Expected one dataset event '$Name'." }
-    $found[0]
-}
 function Check-CityFile([string] $Path) {
     if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $sourceHash) {
         throw "Owned dataset content differs from the validated source: $Path"
@@ -58,8 +47,7 @@ try {
         $profileRoot = Join-Path $EvidenceDirectory $test.Profile
         $data = Join-Path $profileRoot 'NetMap'
         if ($test.Mode -ne 'restart') {
-            New-Item -ItemType Directory -Path $data | Out-Null
-            Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/preferences.txt') -Destination (Join-Path $data 'preferences.txt')
+            New-IsolatedProfile $profileRoot | Out-Null
             if ($test.Seed) { Copy-Item -LiteralPath $CityDatabase -Destination (Join-Path $data 'city.mmdb') }
         }
         $env:LOCALAPPDATA = $profileRoot
@@ -67,16 +55,9 @@ try {
         $stderr = Join-Path $EvidenceDirectory "$($test.Mode).stderr.txt"
         $check = [ordered]@{ Name = $test.Name; Mode = $test.Mode; Profile = $profileRoot; TimedOut = $false; Passed = $false }
         $result.Checks += $check
-        $process = Start-Process -FilePath $TestExecutable -ArgumentList @('--ignored', '--exact', $test.Name, '--nocapture', '--test-threads=1') `
-            -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
-        $check.ProcessId = $process.Id
+        $process = Start-Test $TestExecutable $test.Name $stdout $stderr $check
         $started = $process.StartTime.ToUniversalTime()
-        $check.StartedUtc = $started.ToString('o')
-        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
-            $check.TimedOut = $true
-            if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit(5000) | Out-Null }
-            throw "Dataset lifetime check timed out: $($test.Mode)"
-        }
+        Wait-Test $process $TimeoutSeconds $check "Dataset lifetime check timed out: $($test.Mode)"
         $check.ExitObservedTickMs = [Environment]::TickCount64
         $check.ExitCode = $process.ExitCode
         $output = Get-Content -LiteralPath $stdout -Raw
@@ -158,7 +139,7 @@ try {
     throw
 } finally {
     if ($null -ne $process) {
-        if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit(5000) | Out-Null }
+        Stop-Test $process
         $process.Dispose()
     }
     $env:LOCALAPPDATA = $savedData

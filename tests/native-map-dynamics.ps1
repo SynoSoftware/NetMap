@@ -6,18 +6,10 @@ param(
     [ValidateSet('All', 'Navigation', 'Temporal')][string] $Mode = 'All'
 )
 
-Set-StrictMode -Version Latest
-$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'common.ps1')
 $TestExecutable = (Resolve-Path -LiteralPath $TestExecutable).Path
-if (Test-Path -LiteralPath $EvidenceDirectory) { throw 'Use a new evidence directory.' }
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-try {
-    if ([Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        throw 'This journey requires an ordinary Windows token.'
-    }
-} finally { $identity.Dispose() }
-New-Item -ItemType Directory -Path $EvidenceDirectory | Out-Null
-$EvidenceDirectory = (Resolve-Path -LiteralPath $EvidenceDirectory).Path
+if (Test-Administrator) { throw 'This journey requires an ordinary Windows token.' }
+$EvidenceDirectory = New-EvidenceDirectory $EvidenceDirectory
 $cases = if ($Mode -eq 'All') { @('Navigation', 'Temporal') } else { @($Mode) }
 $result = [ordered]@{
     Schema = 1
@@ -36,9 +28,7 @@ $process = $null
 try {
     foreach ($case in $cases) {
         $directory = Join-Path $EvidenceDirectory $case
-        $profile = Join-Path $directory 'NetMap'
-        New-Item -ItemType Directory -Path $profile | Out-Null
-        Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/preferences.txt') -Destination (Join-Path $profile 'preferences.txt')
+        New-IsolatedProfile $directory | Out-Null
         $test = if ($case -eq 'Navigation') {
             'host::native_dynamics::native_map_navigation_updates_and_rebases_during_capture'
         } else {
@@ -51,14 +41,8 @@ try {
         $env:NETMAP_NATIVE_DYNAMICS_DIRECTORY = $directory
         $stdout = Join-Path $directory 'stdout.txt'
         $stderr = Join-Path $directory 'stderr.txt'
-        $process = Start-Process -FilePath $TestExecutable -ArgumentList @('--ignored', '--exact', $test, '--nocapture', '--test-threads=1') `
-            -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
-        $entry.ProcessId = $process.Id
-        $entry.StartedUtc = $process.StartTime.ToUniversalTime().ToString('o')
-        if (-not $process.WaitForExit($bound * 1000)) {
-            $entry.TimedOut = $true
-            throw "The owned $case journey exceeded its watchdog."
-        }
+        $process = Start-Test $TestExecutable $test $stdout $stderr $entry
+        Wait-Test $process $bound $entry "The owned $case journey exceeded its watchdog."
         $entry.ExitCode = $process.ExitCode
         $output = Get-Content -LiteralPath $stdout -Raw
         if ($entry.ExitCode -ne 0 -or $output -notmatch 'running 1 test' -or $output -notmatch '1 passed; 0 failed') {
@@ -110,7 +94,7 @@ try {
     # The wrapper owns exactly these child process handles. Never enumerate or
     # terminate by process name, directory or someone else's window identity.
     if ($null -ne $process) {
-        if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit(5000) | Out-Null }
+        Stop-Test $process
         $process.Dispose()
     }
     $env:LOCALAPPDATA = $savedData

@@ -1,6 +1,9 @@
 //! Real ordinary-token source acceptance; the external wrapper owns elevation.
 
-use super::*;
+use super::{
+    native_support::{failure, next, require, run},
+    *,
+};
 use crate::{
     app::work::Source,
     connections::{Coverage, Life, TcpState},
@@ -20,7 +23,6 @@ use windows::{
 };
 
 const TIMER: usize = 0x4e42;
-thread_local! { static REQUESTED: Cell<bool> = const { Cell::new(false) }; }
 
 #[derive(Default)]
 struct Sequences {
@@ -45,17 +47,12 @@ pub(crate) fn received(epoch: GUID, sequence: u64) {
     }
 }
 
-pub(super) fn requested() -> bool {
-    REQUESTED.get()
-}
-
 #[test]
 #[ignore = "Requires the reviewed ordinary-token broker wrapper and its owned elevated production collectors"]
 fn native_elevated_broker_sources_reach_the_viewer() -> Result<()> {
     struct Scope;
     impl Drop for Scope {
         fn drop(&mut self) {
-            REQUESTED.set(false);
             *SEQUENCES.lock().unwrap() = None;
         }
     }
@@ -63,10 +60,9 @@ fn native_elevated_broker_sources_reach_the_viewer() -> Result<()> {
         std::env::var_os("NETMAP_BROKER_EVENTS").is_some(),
         "Use tests/native-broker.ps1",
     )?;
-    REQUESTED.set(true);
     *SEQUENCES.lock().unwrap() = Some(Sequences::default());
     let _scope = Scope;
-    crate::app::native_checks::run()
+    run(exercise)
 }
 
 struct Event(HANDLE);
@@ -91,7 +87,7 @@ impl Drop for Event {
     }
 }
 
-pub(super) fn exercise(host: &Host) -> Result<()> {
+fn exercise(host: &Host) -> Result<()> {
     let result = journey(host);
     // SAFETY: Cleanup occurs outside FFI on this Host's creating thread.
     let cleanup = unsafe {
@@ -296,28 +292,6 @@ fn wait(
             return Ok(());
         }
         require(Instant::now() < deadline, reason)?;
-        let mut message = MSG::default();
-        // SAFETY: The owned 20ms timer bounds this normal UI-thread wait. Work
-        // replies use the production Endpoint and ordinary dispatch order.
-        unsafe {
-            let result = GetMessageW(&mut message, None, 0, 0).0;
-            if result <= 0 {
-                if result == 0 {
-                    PostQuitMessage(message.wParam.0 as i32);
-                }
-                return Err(failure("Broker fixture Host retired unexpectedly"));
-            }
-            if !host.navigation_key(&message) {
-                let _ = TranslateMessage(&message);
-                DispatchMessageW(&message);
-            }
-        }
+        next(host)?;
     }
-}
-
-fn require(value: bool, reason: &str) -> Result<()> {
-    if value { Ok(()) } else { Err(failure(reason)) }
-}
-fn failure(reason: &str) -> Error {
-    Error::new(E_FAIL, reason)
 }

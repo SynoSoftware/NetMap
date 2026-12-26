@@ -20,8 +20,7 @@ param(
     )
 )
 
-Set-StrictMode -Version Latest
-$ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'common.ps1')
 $TestExecutable = (Resolve-Path -LiteralPath $TestExecutable).Path
 $Application = (Resolve-Path -LiteralPath $Application).Path
 $localLocationsTest = 'host::native_lifetime::native_local_locations_and_origin_survive_target_gap_and_replacement'
@@ -35,15 +34,9 @@ if ($usesCity) {
         throw 'Local-location source MMDB size/hash differs from the retained reviewed dataset.'
     }
 }
-if (Test-Path -LiteralPath $EvidenceDirectory) { throw 'Use a new evidence directory.' }
-$identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-try {
-    $isAdministrator = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-} finally { $identity.Dispose() }
-$fixtureProfile = Join-Path $EvidenceDirectory 'NetMap'
-New-Item -ItemType Directory -Path $fixtureProfile | Out-Null
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'fixtures/preferences.txt') -Destination (Join-Path $fixtureProfile 'preferences.txt')
-$EvidenceDirectory = (Resolve-Path -LiteralPath $EvidenceDirectory).Path
+$isAdministrator = Test-Administrator
+$EvidenceDirectory = New-EvidenceDirectory $EvidenceDirectory
+$fixtureProfile = New-IsolatedProfile $EvidenceDirectory
 
 function Close-OwnedSavers([string] $Stderr) {
     $outcomes = @()
@@ -100,16 +93,9 @@ try {
         $stderr = Join-Path $EvidenceDirectory "$index.stderr.txt"
         $check = [ordered]@{ Name = $tests[$index]; TimedOut = $false; Passed = $false; Cleanup = @() }
         $results.Checks += $check
-        $process = Start-Process -FilePath $TestExecutable -ArgumentList @('--ignored', '--exact', $tests[$index], '--nocapture', '--test-threads=1') `
-            -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
-        $check.ProcessId = $process.Id
-        $check.StartedUtc = $process.StartTime.ToUniversalTime().ToString('o')
-        if (-not $process.WaitForExit($TimeoutSeconds * 1000)) {
-            $check.TimedOut = $true
-            $check.Cleanup += @(Close-OwnedSavers $stderr)
-            if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit(5000) | Out-Null }
-            throw "Native check timed out: $($tests[$index])"
-        }
+        $process = Start-Test $TestExecutable $tests[$index] $stdout $stderr $check
+        # On a timeout, `finally` closes the savers before it stops the test.
+        Wait-Test $process $TimeoutSeconds $check "Native check timed out: $($tests[$index])"
         $check.ExitCode = $process.ExitCode
         $check.Cleanup += @(Close-OwnedSavers $stderr)
         $text = Get-Content -LiteralPath $stdout -Raw
@@ -162,7 +148,7 @@ try {
         try { $check.Cleanup += @(Close-OwnedSavers $stderr) }
         catch { $results.CleanupError = $_.Exception.Message }
         finally {
-            if (-not $process.HasExited) { $process.Kill(); $process.WaitForExit(5000) | Out-Null }
+            Stop-Test $process
             $process.Dispose()
         }
     }
