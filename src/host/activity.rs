@@ -1,3 +1,4 @@
+use super::desktop::{class_is, is_desktop};
 use windows::Win32::{
     Foundation::{HANDLE, HWND, LPARAM, WPARAM},
     System::{
@@ -96,21 +97,15 @@ unsafe extern "system" fn foreground_changed(
     });
 }
 
-fn foreground_is(name: &str) -> bool {
-    let mut class = [0u16; 64];
-    // SAFETY: Non-messaging identity queries; no foreign process data or input.
-    let length = unsafe { GetClassNameW(GetForegroundWindow(), &mut class) }.max(0) as usize;
-    class[..length].iter().copied().eq(name.encode_utf16())
-}
-
 pub(super) fn saver_foreground() -> bool {
-    foreground_is("NetMap.ScreenSaver")
+    // SAFETY: Reads which window is in front.
+    class_is(unsafe { GetForegroundWindow() }, "NetMap.ScreenSaver")
 }
 
-/// Whether the person is on the desktop. Explorer puts its icons in either of
-/// these windows.
+/// Whether the person is on the desktop.
 pub(super) fn desktop_foreground() -> bool {
-    foreground_is("Progman") || foreground_is("WorkerW")
+    // SAFETY: Reads which window is in front.
+    is_desktop(unsafe { GetForegroundWindow() })
 }
 
 /// Whether another program's window is in front.

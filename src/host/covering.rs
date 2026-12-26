@@ -2,7 +2,7 @@
 //! this for a window under Explorer's icons, and does not stop the drawing of one
 //! that others cover.
 
-use super::desktop::work_area;
+use super::desktop::{is_desktop, work_area};
 use std::mem::size_of;
 use windows::{
     Win32::{
@@ -189,16 +189,8 @@ fn cloaked(window: HWND) -> bool {
 /// have one of these styles, and the desktop itself is a window too.
 fn opaque(window: HWND) -> bool {
     let clear = WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
-    let mut class = [0u16; 16];
-    // SAFETY: These calls only read the window into local values.
-    let length = unsafe {
-        if GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & clear.0 != 0 {
-            return false;
-        }
-        GetClassNameW(window, &mut class).max(0) as usize
-    };
-    !cloaked(window)
-        && !["Progman", "WorkerW"]
-            .iter()
-            .any(|desktop| class[..length].iter().copied().eq(desktop.encode_utf16()))
+    // SAFETY: Only reads the window.
+    let style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32;
+    // The cheapest test comes first, because this runs for every window.
+    style & clear.0 == 0 && !cloaked(window) && !is_desktop(window)
 }

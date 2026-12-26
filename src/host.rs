@@ -88,10 +88,7 @@ struct Host {
     choosing: Cell<bool>,
     /// The view to restore once the map has the size it starts with.
     saved_view: Cell<Option<crate::map::View>>,
-    /// The displays that the open menu lists.
-    displays: RefCell<Vec<desktop::Monitor>>,
-    /// The menu that opened last, and whether the map opened it.
-    menu: Cell<(HWND, bool)>,
+    menu: RefCell<Option<hosting::OpenedMenu>>,
     /// Whether NetMap may still ask once for the right to measure speeds.
     may_measure: Cell<bool>,
     /// The maps behind the icons, with the main display's first.
@@ -129,8 +126,7 @@ pub fn run(app: Rc<Application>, opens: bool) -> Result<()> {
         hotkey: Default::default(),
         choosing: Cell::new(false),
         saved_view: Cell::new(None),
-        displays: RefCell::default(),
-        menu: Cell::default(),
+        menu: RefCell::default(),
         may_measure: Cell::new(false),
         desktops: RefCell::default(),
         tray: RefCell::default(),
@@ -932,6 +928,7 @@ unsafe extern "system" fn main_proc(
                 host.apply_hosting_preferences();
                 host.accept_desktop();
                 host.measure_speeds();
+                host.refresh_menu();
                 host.refresh_key();
                 host.refresh_status();
                 let map = host.map_window.get();

@@ -375,15 +375,9 @@ unsafe extern "system" fn find_window(window: HWND, parameter: LPARAM) -> BOOL {
         if process != search.process {
             return BOOL(1);
         }
-        let mut class = [0u16; 64];
-        let length = GetClassNameW(window, &mut class).max(0) as usize;
-        if class[..length]
-            .iter()
-            .copied()
-            .eq("NetMap.ScreenSaver".encode_utf16())
-        {
-            search.windows.push(window);
-        }
+    }
+    if desktop::class_is(window, "NetMap.ScreenSaver") {
+        search.windows.push(window);
     }
     BOOL(1)
 }

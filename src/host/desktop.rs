@@ -146,6 +146,18 @@ pub(crate) fn discover() -> Result<Attachment> {
     }
 }
 
+pub(super) fn class_is(window: HWND, name: &str) -> bool {
+    let mut class = [0; 64];
+    // SAFETY: Reads the class into the local buffer. No window has no class.
+    let length = unsafe { GetClassNameW(window, &mut class) }.max(0) as usize;
+    class[..length].iter().copied().eq(name.encode_utf16())
+}
+
+/// Whether a window is the desktop. Explorer puts its icons in either of these.
+pub(super) fn is_desktop(window: HWND) -> bool {
+    class_is(window, "Progman") || class_is(window, "WorkerW")
+}
+
 struct Search {
     process: u32,
     found: Option<(HWND, HWND)>,

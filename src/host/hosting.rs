@@ -1,4 +1,8 @@
-use super::{desktop::Monitor, menu::Tick, *};
+use super::{
+    desktop::Monitor,
+    menu::{Menu, Tick},
+    *,
+};
 use crate::{
     app::{
         MEASURE_CONNECTIONS, UPDATE_CITIES,
@@ -6,6 +10,7 @@ use crate::{
     },
     map::{DotSpeed, Dots, Input},
 };
+use std::rc::Weak;
 use windows::Win32::{
     Foundation::POINT,
     UI::Shell::{NIN_SELECT, NINF_KEY},
@@ -35,6 +40,16 @@ static THEMES: [(u16, &str, Theme); 3] = [
 const EXPLORER_WAIT: Duration = Duration::from_secs(15);
 /// How long a map stays on the desktop before an error there is a new one.
 const STEADY: Duration = Duration::from_secs(5);
+
+/// The menu that opened last.
+pub(super) struct OpenedMenu {
+    /// Gone when the menu is closed.
+    menu: Weak<Menu>,
+    /// Whether the map opened it, and not the icon.
+    on_map: bool,
+    /// The displays that it lists.
+    displays: Vec<Monitor>,
+}
 
 impl Host {
     pub(super) fn background_enabled(&self) -> bool {
@@ -140,7 +155,12 @@ impl Host {
             ids::IDM_CAPTURE => self.app.start_capture(true),
             ids::IDM_GET_CITY => self.app.download_city(),
             ids::IDM_DISPLAY_FIRST..=ids::IDM_DISPLAY_LAST => {
-                let displays = self.displays.borrow().clone();
+                // The menu can close before its last command arrives here.
+                let displays = self
+                    .menu
+                    .borrow()
+                    .as_ref()
+                    .map_or_else(Vec::new, |opened| opened.displays.clone());
                 let index = usize::from(id - ids::IDM_DISPLAY_FIRST);
                 let Some(display) = displays.get(index) else {
                     return true;
@@ -209,7 +229,6 @@ impl Host {
             }
             self.show_saved_view();
             self.refresh_activity();
-            self.refresh_menu();
         } else {
             self.leave_desktop();
         }
@@ -438,30 +457,47 @@ impl Host {
         self.app.hover_map(None);
         self.refresh_card();
         // Read once, because each row stands for a place in this list.
-        self.displays.replace(desktop::monitors().0);
+        let (displays, _) = desktop::monitors();
         let opened = menu::open(
             self.window.get(),
             Rc::clone(&self.accessibility),
             self.surface(),
-            self.menu_items(on_map),
+            self.menu_items(on_map, &displays),
             at,
         );
         match opened {
-            Ok(menu) => self.menu.set((menu, on_map)),
+            Ok(menu) => {
+                self.menu.replace(Some(OpenedMenu {
+                    menu,
+                    on_map,
+                    displays,
+                }));
+            }
             Err(error) => self.hosting_error("The menu couldn't open", &error.to_string()),
         }
     }
 
-    /// Shows the person's choices in a menu that stayed open.
+    /// Shows the person's choices, and what they can do now, in a menu that is
+    /// still open.
     pub(super) fn refresh_menu(&self) {
-        let (menu, on_map) = self.menu.get();
-        menu::refresh(menu, self.surface(), || self.menu_items(on_map));
+        // The borrow ends before the menu changes, which can send messages here.
+        let (menu, items) = {
+            let opened = self.menu.borrow();
+            let Some(opened) = opened.as_ref() else {
+                return;
+            };
+            let Some(menu) = opened.menu.upgrade() else {
+                return;
+            };
+            (menu, self.menu_items(opened.on_map, &opened.displays))
+        };
+        menu.refresh(self.surface(), items);
     }
 
     /// The menu's rows. The map's own menu has what changes the map in sight, and
     /// the icon's has all of NetMap. In each, the rows stay the same, and what has
     /// nothing to do now is disabled.
-    fn menu_items(&self, on_map: bool) -> Vec<menu::Item> {
+    fn menu_items(&self, on_map: bool, displays: &[Monitor]) -> Vec<menu::Item> {
         let chosen = self.app.preferences().chosen();
         let item = |id, label: &str, shortcut: &str, tick, enabled| menu::Item::Command {
             id,
@@ -472,17 +508,13 @@ impl Host {
         };
         let command = |id, label: &str, enabled| item(id, label, "", Tick::None, enabled);
 
-        let displays = self.displays.borrow();
-        let background = if numbers_screens(&displays) {
-            let shown = shown(&chosen, &displays);
+        let background = if numbers_screens(displays) {
+            let shown = shown(&chosen, displays);
             let ids = ids::IDM_DISPLAY_FIRST..=ids::IDM_DISPLAY_LAST;
-            let screens = ids
-                .zip(&*displays)
-                .enumerate()
-                .map(|(index, (id, display))| {
-                    let tick = Tick::Check(shown.contains(&display));
-                    item(id, &display.label(index + 1), "", tick, true)
-                });
+            let screens = ids.zip(displays).enumerate().map(|(index, (id, display))| {
+                let tick = Tick::Check(shown.contains(&display));
+                item(id, &display.label(index + 1), "", tick, true)
+            });
             menu::Item::Submenu {
                 label: "Desktop background",
                 items: screens.collect(),

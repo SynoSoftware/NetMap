@@ -8,7 +8,7 @@ use super::{
 };
 use std::{
     cell::{Cell, OnceCell, RefCell},
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 use windows::{
     Win32::{
@@ -17,7 +17,7 @@ use windows::{
             BeginPaint, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, EndPaint,
             InvalidateRect, MONITOR_DEFAULTTONEAREST, MonitorFromPoint, PAINTSTRUCT,
         },
-        System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+        System::LibraryLoader::GetModuleHandleW,
         UI::{
             HiDpi::GetDpiForMonitor,
             Input::KeyboardAndMouse::{
@@ -109,6 +109,7 @@ impl Item {
     }
 }
 
+/// Its window holds it, until Windows destroys that window.
 pub(super) struct Menu {
     window: Cell<HWND>,
     owner: HWND,
@@ -169,7 +170,7 @@ pub(super) fn open(
     surface: Surface,
     items: Vec<Item>,
     at: POINT,
-) -> Result<HWND> {
+) -> Result<Weak<Menu>> {
     let mut dpi = (96, 96);
     // SAFETY: Reads the monitor under a point into local values.
     unsafe {
@@ -196,7 +197,8 @@ pub(super) fn open(
         right: at.x,
         bottom: at.y,
     };
-    let window = Menu::create(owner, None, items.into(), style, anchor)?;
+    let menu = Menu::create(owner, None, items.into(), style, anchor)?;
+    let window = menu.window.get();
     // SAFETY: The person asked for this menu, so it takes the foreground. From
     // the notification area, Windows would otherwise leave it without the keys.
     unsafe {
@@ -204,36 +206,7 @@ pub(super) fn open(
         let _ = SetForegroundWindow(window);
         let _ = SetFocus(Some(window));
     }
-    Ok(window)
-}
-
-/// Shows what the person's choice changed, if the menu `window` is still open.
-/// `items` has the rows that the menu opened with.
-pub(super) fn refresh(window: HWND, surface: Surface, items: impl FnOnce() -> Vec<Item>) {
-    let mut class = [0u16; 16];
-    // SAFETY: Windows can give the number of a closed menu to another window, so
-    // the class and the thread show first that this one is a menu of ours.
-    let menu = unsafe {
-        let length = GetClassNameW(window, &mut class).max(0) as usize;
-        if GetWindowThreadProcessId(window, None) != GetCurrentThreadId()
-            || !class[..length]
-                .iter()
-                .copied()
-                .eq("NetMap.Menu".encode_utf16())
-        {
-            return;
-        }
-        state(window).as_ref()
-    };
-    if let Some(menu) = menu {
-        if menu.style.surface.replace(surface) != surface {
-            surface.apply(window);
-            if let Some((_, submenu)) = menu.submenu.get() {
-                surface.apply(submenu);
-            }
-        }
-        menu.update(items().into());
-    }
+    Ok(Rc::downgrade(&menu))
 }
 
 impl Menu {
@@ -244,7 +217,7 @@ impl Menu {
         items: Rc<[Item]>,
         style: Rc<Style>,
         anchor: RECT,
-    ) -> Result<HWND> {
+    ) -> Result<Rc<Self>> {
         let (size, bounds) = arrange(&items, &style);
         let at = acrylic::beside(anchor, size, parent.is_some());
         let mut pointer = POINT::default();
@@ -253,7 +226,7 @@ impl Menu {
         unsafe {
             let _ = GetCursorPos(&mut pointer);
         }
-        let mut menu = Some(Box::new(Self {
+        let menu = Rc::new(Self {
             window: Cell::default(),
             owner,
             parent,
@@ -263,9 +236,11 @@ impl Menu {
             submenu: Cell::new(None),
             pointer: Cell::new(pointer),
             style,
-        }));
-        // SAFETY: WM_NCCREATE takes the Box out of `menu`, which outlives the
-        // call; WM_NCDESTROY drops it. A failure before that leaves it here.
+        });
+        let mut held = Some(Rc::clone(&menu));
+        // SAFETY: WM_NCCREATE takes the window's reference out of `held`, which
+        // outlives the call; WM_NCDESTROY drops it. A failure before that leaves
+        // it here.
         unsafe {
             let instance: HINSTANCE = GetModuleHandleW(None)?.into();
             let window = CreateWindowExW(
@@ -280,17 +255,14 @@ impl Menu {
                 Some(parent.unwrap_or(owner)),
                 None,
                 Some(instance),
-                Some((&mut menu as *mut Option<Box<Self>>).cast()),
+                Some((&mut held as *mut Option<Rc<Self>>).cast()),
             )?;
-            let filled = state(window)
-                .as_ref()
-                .map_or(Ok(()), |menu| menu.fill(instance));
-            if let Err(error) = filled {
+            if let Err(error) = menu.fill(instance) {
                 let _ = DestroyWindow(window);
                 return Err(error);
             }
-            Ok(window)
         }
+        Ok(menu)
     }
 
     /// Creates the row windows and shows the surface behind them.
@@ -338,24 +310,46 @@ impl Menu {
         Rc::clone(&self.items.borrow())
     }
 
+    /// Shows the menu as it is now. `items` has the rows that it opened with.
+    pub(super) fn refresh(&self, surface: Surface, items: Vec<Item>) {
+        if self.style.surface.replace(surface) != surface {
+            surface.apply(self.window.get());
+            if let Some((_, submenu)) = self.submenu.get() {
+                surface.apply(submenu);
+            }
+        }
+        self.update(items.into());
+    }
+
     /// Shows the same rows with their ticks and commands as they are now.
     fn update(&self, items: Rc<[Item]>) {
         // The map can stop moving meanwhile, and the menu then has other rows.
         if items.len() != self.bounds.len() {
             return;
         }
-        self.items.replace(Rc::clone(&items));
-        for (index, item) in items.iter().enumerate() {
-            if let Some(row) = self.row(index) {
+        let earlier = self.items.replace(Rc::clone(&items));
+        for (index, (item, before)) in items.iter().zip(&*earlier).enumerate() {
+            let name = item.name();
+            let renamed = name != before.name();
+            let toggled = item.enabled() != before.enabled();
+            if (renamed || toggled)
+                && let Some(row) = self.row(index)
+            {
                 // SAFETY: The row is a live child of this menu, and Windows
                 // copies its name. No borrow is held.
                 unsafe {
-                    let _ = SetWindowTextW(row, &item.name());
-                    // A disabled row would keep the keys from the menu.
-                    if !item.enabled() && GetFocus() == row {
-                        let _ = SetFocus(Some(self.window.get()));
+                    // Screen readers hear of each name that is set, also of
+                    // the same one.
+                    if renamed {
+                        let _ = SetWindowTextW(row, &name);
                     }
-                    let _ = EnableWindow(row, item.enabled());
+                    if toggled {
+                        // A disabled row would keep the keys from the menu.
+                        if !item.enabled() && GetFocus() == row {
+                            let _ = SetFocus(Some(self.window.get()));
+                        }
+                        let _ = EnableWindow(row, item.enabled());
+                    }
                 }
             }
         }
@@ -464,7 +458,7 @@ impl Menu {
                     anchor.top += corner.y - scale(PADDING, self.style.dpi);
                     anchor.bottom += corner.y;
                 }
-                let Ok(window) = Self::create(
+                let Ok(submenu) = Self::create(
                     self.owner,
                     Some(self.window.get()),
                     Rc::clone(items),
@@ -473,6 +467,7 @@ impl Menu {
                 ) else {
                     return;
                 };
+                let window = submenu.window.get();
                 self.submenu.set(Some((index, window)));
                 // SAFETY: Shows our new window; the pointer or the keyboard
                 // decides below whether it takes the focus.
@@ -738,7 +733,8 @@ fn arrange(items: &[Item], style: &Style) -> (SIZE, Vec<RECT>) {
 /// # Safety
 /// `window` is a live window of the class NetMap.Menu on this thread.
 unsafe fn state(window: HWND) -> *const Menu {
-    // SAFETY: The caller's contract; the slot is null outside the Box's life.
+    // SAFETY: The caller's contract; the slot is null while the window holds no
+    // menu.
     unsafe { GetWindowLongPtrW(window, GWLP_USERDATA) as *const Menu }
 }
 
@@ -749,14 +745,14 @@ unsafe extern "system" fn menu_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     if message == WM_NCCREATE {
-        // SAFETY: `create` passes a live Option that holds the menu's Box. This
-        // window owns the Box from here.
+        // SAFETY: `create` passes a live Option with a reference to the menu. This
+        // window owns that reference from here.
         unsafe {
             let creation = &*(lparam.0 as *const CREATESTRUCTW);
-            let menu = &mut *(creation.lpCreateParams as *mut Option<Box<Menu>>);
+            let menu = &mut *(creation.lpCreateParams as *mut Option<Rc<Menu>>);
             if let Some(menu) = menu.take() {
                 menu.window.set(window);
-                SetWindowLongPtrW(window, GWLP_USERDATA, Box::into_raw(menu) as isize);
+                SetWindowLongPtrW(window, GWLP_USERDATA, Rc::into_raw(menu) as isize);
             }
         }
     }
@@ -799,12 +795,13 @@ unsafe extern "system" fn menu_proc(
                 }
             }
             WM_NCDESTROY => {
-                // SAFETY: The rows are gone. The slot is cleared before the Box
-                // that WM_NCCREATE took over is dropped, and no use follows.
+                // SAFETY: The rows are gone. The slot is cleared before the
+                // reference that WM_NCCREATE took over is dropped, and no use
+                // follows.
                 unsafe {
-                    let menu = SetWindowLongPtrW(window, GWLP_USERDATA, 0) as *mut Menu;
+                    let menu = SetWindowLongPtrW(window, GWLP_USERDATA, 0) as *const Menu;
                     let result = DefWindowProcW(window, message, wparam, lparam);
-                    drop(Box::from_raw(menu));
+                    drop(Rc::from_raw(menu));
                     return result;
                 }
             }
